@@ -293,6 +293,139 @@ fn mcp_level_lookup_tracks_reindexed_levels_after_reload() {
 }
 
 #[test]
+fn fields_and_size_follow_editor_rules_across_external_save_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fields.ldtk");
+    let mut project = Project::new();
+    let key = project.level_keys()[0];
+    project.add_layer("Actors", "Entities", 16).unwrap();
+    let zone = project.add_entity_def("Guide", 16, 16).unwrap();
+    project
+        .update_entity_definition(
+            zone,
+            &json!({
+                "resizableX":true, "resizableY":true, "minWidth":16, "maxWidth":128
+            }),
+        )
+        .unwrap();
+    project
+        .add_enum_definition("Direction", &["Auto", "Left", "Right"])
+        .unwrap();
+    project
+        .add_field_definition(Some(zone), "GameId", "String", false)
+        .unwrap();
+    let direction = project
+        .add_field_definition(Some(zone), "Direction", "LocalEnum.Direction", false)
+        .unwrap();
+    project.set_field_default(direction, json!("Auto")).unwrap();
+    project
+        .add_field_definition(Some(zone), "Route", "Point", true)
+        .unwrap();
+    project
+        .add_field_definition(Some(zone), "Target", "EntityRef", false)
+        .unwrap();
+    project
+        .add_field_definition(None, "Spawn", "Point", false)
+        .unwrap();
+    assert!(project.add_entity(key, 0, zone, 0, 0).unwrap());
+    project.set_external_levels(true).unwrap();
+    project.save(&path).unwrap();
+    let level = &project.level(key).unwrap()["iid"];
+    let layer = &project.layer(key, 0).unwrap()["iid"];
+    let target = &project.layer(key, 0).unwrap()["entityInstances"][0]["iid"];
+    let mut client = Client::start(&path);
+    client.initialize(PROTOCOL);
+    client.initialized();
+    let list = client.request("tools/list", json!({}));
+    for name in ["set_entity_fields", "set_level_fields", "resize_entity"] {
+        let tool = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+    let placed = client.tool(
+        "add_entity",
+        json!({
+            "level_iid":level, "layer_iid":layer, "def_uid":zone, "x":32, "y":48,
+            "width":96, "height":32, "fields":{"GameId":"climb", "Direction":"Right"}
+        }),
+    );
+    let id = &placed["entity_iid"];
+    let read = json!({"entity_iid":id});
+    let initial = client.tool("get_entity", read.clone());
+    assert_eq!(initial["entity"]["width"], 96);
+    assert_eq!(initial["entity"]["height"], 32);
+    assert_eq!(initial["entity"]["fieldInstances"][1]["__value"], "Right");
+    let patch = |fields: Value| json!({"level_iid":level,"layer_iid":layer,"entity_iid":id,"fields":fields});
+    let edit = patch(json!({
+        "Direction":"Left","Route":[{"cx":3,"cy":4},{"cx":5,"cy":6}],"Target":target
+    }));
+    assert_eq!(
+        client.tool("set_entity_fields", edit.clone())["changed"],
+        true
+    );
+    let size = json!({"level_iid":level,"layer_iid":layer,"entity_iid":id,"width":180,"height":64});
+    let resized = client.tool("resize_entity", size.clone());
+    assert_eq!(resized["width"], 128);
+    assert_eq!(resized["height"], 64);
+    let spawn = json!({"level_iid":level,"fields":{"Spawn":{"cx":4,"cy":3}}});
+    assert_eq!(
+        client.tool("set_level_fields", spawn.clone())["changed"],
+        true
+    );
+    let current = client.tool("get_entity", read.clone());
+    assert_eq!(current["entity"]["px"], initial["entity"]["px"]);
+    let fields = &current["entity"]["fieldInstances"];
+    assert_eq!(fields[0]["__value"], "climb");
+    assert_eq!(fields[1]["__value"], "Left");
+    assert_eq!(fields[1]["realEditorValues"][0]["params"][0], "Left");
+    assert_eq!(fields[2]["__value"], edit["fields"]["Route"]);
+    assert_eq!(fields[3]["__value"]["entityIid"], *target);
+    assert_eq!(fields[3]["__value"]["layerIid"], *layer);
+    assert_eq!(client.tool("save_project", json!({}))["saved"], true);
+    client.tool("reload_project", json!({}));
+    assert_eq!(client.tool("get_entity", read.clone()), current);
+    assert_eq!(
+        client.tool("get_level", json!({"level_iid":level}))["field_instances"][0]["__value"],
+        spawn["fields"]["Spawn"]
+    );
+    for (tool, args) in [
+        ("resize_entity", size),
+        ("set_entity_fields", edit),
+        ("set_level_fields", spawn),
+    ] {
+        let result = client.tool(tool, args);
+        assert_eq!(result["changed"], false);
+        assert_eq!(result["dirty"], false);
+    }
+    for bad in [
+        json!({}),
+        json!([]),
+        json!({"GameId":"bad","Direction":"Typo"}),
+        json!({"GameId":"bad","Spawn":1}),
+        json!({"Route":[{"cx":3}]}),
+        json!({"Target":"missing"}),
+    ] {
+        let result = client.call("set_entity_fields", patch(bad));
+        assert_eq!(result["isError"], true, "{result}");
+    }
+    assert_eq!(client.tool("get_entity", read.clone()), current);
+    assert_eq!(client.tool("project_info", json!({}))["dirty"], false);
+    let reset = patch(json!({"Direction":null,"Target":null}));
+    assert_eq!(client.tool("set_entity_fields", reset)["changed"], true);
+    let updated = client.tool("get_entity", read);
+    let fields = &updated["entity"]["fieldInstances"];
+    assert_eq!(fields[1]["__value"], "Auto");
+    assert_eq!(fields[1]["realEditorValues"], json!([]));
+    assert!(fields[3]["__value"].is_null());
+    client.close();
+}
+
+#[test]
 fn entity_lookup_tracks_placement_limits_removals_and_external_reload() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("entities.ldtk");
@@ -329,6 +462,21 @@ fn entity_lookup_tracks_placement_limits_removals_and_external_reload() {
         client.tool("get_entity", read_marker.clone())["entity"]["iid"],
         *marker_iid
     );
+    // A failed placement must also undo MoveLastOne's cross-level removal.
+    for options in [
+        json!({"fields":{"Unknown":1}}),
+        json!({"width":32,"height":32}),
+        json!({"width":32}),
+    ] {
+        let mut add =
+            json!({"level_iid":second_iid,"layer_iid":layer_iid,"def_uid":actor,"x":16,"y":32});
+        add.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        assert_eq!(client.call("add_entity", add)["isError"], true);
+        assert_eq!(client.tool("get_entity", read.clone())["entity"], *original);
+        assert_eq!(client.tool("project_info", json!({}))["dirty"], false);
+    }
     let placed = client.tool(
         "add_entity",
         json!({
@@ -1606,4 +1754,286 @@ fn check_external_path_collision(indexed: bool) {
             normalized.file_name().unwrap().to_str().unwrap()
         )
     );
+}
+#[test]
+fn definitions_and_conversion_preserve_ids_fields_and_references_across_external_levels() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("definitions.ldtk");
+    let mut p = Project::new();
+    let first = p.level_keys()[0];
+    let second = p.add_level(None, "Second", 96, 96).unwrap();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    let old = p.add_entity_def("Legacy", 16, 16).unwrap();
+    p.add_field_definition(Some(old), "Name", "String", false)
+        .unwrap();
+    let link = p
+        .add_field_definition(Some(old), "Link", "EntityRef", false)
+        .unwrap();
+    p.add_entity(first, 0, old, 16, 32).unwrap();
+    p.add_entity(first, 0, old, 48, 32).unwrap();
+    p.add_entity(second, 0, old, 48, 32).unwrap();
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+    let level = &p.level(first).unwrap()["iid"];
+    let layer = &p.layer(first, 0).unwrap()["iid"];
+    let iid = &p.layer(first, 0).unwrap()["entityInstances"][0]["iid"];
+    let other = &p.layer(second, 0).unwrap()["entityInstances"][0]["iid"];
+    let mut c = Client::start(&path);
+    c.initialize(PROTOCOL);
+    c.initialized();
+    let read = json!({"entity_iid":iid});
+    let convert =
+        |uid: &Value| json!({"level_iid":level,"layer_iid":layer,"entity_iid":iid,"def_uid":uid});
+    let create = json!({"identifier":"Device","width":32,"height":16,"properties":{"pivotX":0.5,"color":"#aabbcc"}});
+    let uid = c.tool("add_entity_definition", create.clone())["def_uid"].clone();
+    assert_eq!(c.call("add_entity_definition", create)["isError"], true);
+    c.tool(
+        "set_entity_fields",
+        json!({"level_iid":level,"layer_iid":layer,"entity_iid":iid,"fields":{"Name":"stable"}}),
+    );
+    c.tool("set_entity_fields",json!({"level_iid":p.level(second).unwrap()["iid"],"layer_iid":p.layer(second,0).unwrap()["iid"],"entity_iid":other,"fields":{"Link":iid}}));
+    let expected =
+        json!({"checks":{"expected_fields":[{"entity_iid":iid,"fields":{"Name":"stable"}}]}});
+    assert_eq!(c.tool("validate_project", expected.clone())["valid"], true);
+    let before = c.tool("get_entity", read.clone());
+    assert_eq!(c.call("convert_entity", convert(&uid))["isError"], true);
+    let name = c.tool(
+        "add_field_definition",
+        json!({"def_uid":uid,"identifier":"Name","type":"String"}),
+    )["field_uid"]
+        .clone();
+    // Inbound OnlySame must block a conversion even after the fields match.
+    assert_eq!(c.call("convert_entity", convert(&uid))["isError"], true);
+    assert_eq!(c.tool("get_entity", read.clone()), before);
+    c.tool(
+        "update_field_definition",
+        json!({"field_uid":link,"properties":{"allowedRefs":"Any"}}),
+    );
+    let e = c.tool(
+        "add_enum_definition",
+        json!({"identifier":"Skill","values":["Jump","Dash"],"colors":{"Dash":65535}}),
+    )["enum_uid"]
+        .clone();
+    let defs = c.tool("get_definitions", json!({}));
+    let mut field = json!({"def_uid":uid,"identifier":"Type","type":"LocalEnum.Skill","default":"Typo","properties":{"editorDisplayMode":"ValueOnly","editorAlwaysShow":true}});
+    assert_eq!(
+        c.call("add_field_definition", field.clone())["isError"],
+        true
+    );
+    assert_eq!(c.tool("get_definitions", json!({})), defs);
+    field["default"] = json!("Jump");
+    let skill = c.tool("add_field_definition", field)["field_uid"].clone();
+    let mut args = convert(&uid);
+    args["fields"] = json!({"Type":"Dash"});
+    assert_eq!(c.tool("convert_entity", args)["entity_iid"], *iid);
+    c.tool(
+        "update_enum_definition",
+        json!({"enum_uid":e,"values":["Jump","Dash","Hook"]}),
+    );
+    c.tool(
+        "rename_enum_value",
+        json!({"enum_uid":e,"old":"Dash","new":"Run"}),
+    );
+    assert_eq!(
+        c.call(
+            "update_enum_definition",
+            json!({"enum_uid":e,"values":["Jump"]})
+        )["isError"],
+        true
+    );
+    c.tool(
+        "update_enum_definition",
+        json!({"enum_uid":e,"identifier":"Ability"}),
+    );
+    c.tool(
+        "update_entity_definition",
+        json!({"def_uid":uid,"properties":{"identifier":"Machine","width":48}}),
+    );
+    c.tool(
+        "update_field_definition",
+        json!({"field_uid":name,"properties":{"identifier":"Code"}}),
+    );
+    assert_eq!(
+        c.tool("validate_project", expected)["issues"][0]["code"],
+        "unexpected_value"
+    );
+    c.tool("save_project", json!({"validate":true}));
+    c.tool("reload_project", json!({}));
+    let defs = c.tool("get_definitions", json!({}));
+    let options = &defs["enums"][0]["values"];
+    assert_eq!(options[1]["id"], "Run");
+    assert_eq!(options[1]["color"], 65535);
+    assert_eq!(options[2]["id"], "Hook");
+    let after = c.tool("get_entity", read.clone());
+    let obj = &after["entity"];
+    assert_eq!(obj["px"], before["entity"]["px"]);
+    assert_eq!(obj["__identifier"], "Machine");
+    assert_eq!(obj["width"], 48);
+    assert_eq!(obj["__pivot"][0], 0.5);
+    assert_eq!(obj["fieldInstances"][0]["__identifier"], "Code");
+    assert_eq!(obj["fieldInstances"][0]["__value"], "stable");
+    assert_eq!(obj["fieldInstances"][1]["__type"], "LocalEnum.Ability");
+    assert_eq!(obj["fieldInstances"][1]["__value"], "Run");
+    assert_eq!(
+        c.tool("get_layer", json!({"level_iid":level,"layer_iid":layer}))["layer"]["entityInstances"]
+            [0]["iid"],
+        *iid
+    );
+    let referring = c.tool("get_entity", json!({"entity_iid":other}));
+    assert_eq!(
+        referring["entity"]["fieldInstances"][1]["__value"]["entityIid"],
+        *iid
+    );
+    assert_eq!(c.tool("validate_project", json!({}))["valid"], true);
+    for (tool, args) in [
+        ("remove_enum_definition", json!({"enum_uid":e})),
+        ("remove_field_definition", json!({"field_uid":skill})),
+        ("remove_entity_definition", json!({"def_uid":uid})),
+        (
+            "update_entity_definition",
+            json!({"def_uid":uid,"properties":{"fieldDefs":[]}}),
+        ),
+        (
+            "update_field_definition",
+            json!({"field_uid":skill,"properties":{"type":"Int"}}),
+        ),
+        (
+            "update_field_definition",
+            json!({"field_uid":skill,"properties":{"editorDisplayMode":"TYPO"}}),
+        ),
+        (
+            "update_entity_definition",
+            json!({"def_uid":uid,"properties":{"width":0}}),
+        ),
+        (
+            "update_entity_definition",
+            json!({"def_uid":uid,"properties":{"pivotX":2}}),
+        ),
+        (
+            "add_enum_definition",
+            json!({"identifier":"Other","values":["a","a"]}),
+        ),
+    ] {
+        assert_eq!(c.call(tool, args)["isError"], true, "{tool}");
+    }
+    assert_eq!(c.tool("project_info", json!({}))["dirty"], false);
+    let mut revert = convert(&json!(old));
+    revert["allow_field_loss"] = json!(true);
+    c.tool("convert_entity", revert);
+    c.tool("remove_field_definition", json!({"field_uid":skill}));
+    c.tool("remove_enum_definition", json!({"enum_uid":e}));
+    c.tool("remove_entity_definition", json!({"def_uid":uid}));
+    assert_eq!(
+        c.tool("get_entity", read)["entity"]["__identifier"],
+        "Legacy"
+    );
+    c.close();
+}
+
+#[test]
+fn batch_and_preflight_are_atomic_across_levels_and_preserve_unsaved_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.ldtk");
+    let mut p = Project::new();
+    let first = p.level_keys()[0];
+    let second = p.add_level(None, "Second", 96, 96).unwrap();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+    let disk = fs::read(&path).unwrap();
+    let mut c = Client::start(&path);
+    c.initialize(PROTOCOL);
+    c.initialized();
+    let zone=c.tool("add_entity_definition",json!({"identifier":"Zone","width":16,"height":16,"properties":{"resizableX":true,"pivotX":0,"pivotY":0}}))["def_uid"].clone();
+    c.tool(
+        "add_field_definition",
+        json!({"def_uid":zone,"identifier":"Key","type":"String"}),
+    );
+    c.tool(
+        "add_field_definition",
+        json!({"identifier":"Area","type":"String"}),
+    );
+    for (level, area) in [(first, "east"), (second, "west")] {
+        c.tool(
+            "set_level_fields",
+            json!({"level_iid":p.level(level).unwrap()["iid"],"fields":{"Area":area}}),
+        );
+    }
+    let add = |level, x: i32, name: &str| {
+        json!({"tool":"add_entity","arguments":{
+            "level_iid":p.level(level).unwrap()["iid"],"layer_iid":p.layer(level,0).unwrap()["iid"],
+            "x":x,"y":16,"def_uid":zone,"fields":{"Key":name}
+        }})
+    };
+    let checks = json!({"unique_fields":["Key"],"group_by_level_field":"Area","grid_aligned":["Zone"],"non_overlapping":["Zone"]});
+    let batch = json!({"operations":[add(first,16,"same"),add(first,32,"next"),add(second,16,"same")],"checks":checks});
+    let placed = c.tool("edit_entities", batch);
+    let id = &placed["results"][0]["entity_iid"];
+    let read = json!({"entity_iid":id});
+    let original = c.tool("get_entity", read.clone());
+    assert_eq!(original["entity"]["fieldInstances"][0]["__value"], "same");
+    assert_eq!(
+        c.tool(
+            "validate_project",
+            json!({"checks":{"unique_fields":["Key"]}})
+        )["valid"],
+        false
+    );
+    assert_eq!(
+        c.tool("validate_project", json!({"checks":checks}))["valid"],
+        true
+    );
+    let change = json!({"tool":"set_entity_fields","arguments":{"level_iid":original["level_iid"],"layer_iid":original["layer_iid"],"entity_iid":id,"fields":{"Key":"rollback"}}});
+    let mut invalid = add(second, 48, "broken");
+    invalid["arguments"]["fields"] = json!({"NoSuchField":1});
+    for args in [
+        json!({"operations":[]}),
+        json!({"operations":[change,{"tool":"save_project","arguments":{}}]}),
+        json!({"operations":[change,add(first,64,"test"),invalid]}),
+        json!({"operations":[change,add(first,16,"overlap")],"checks":checks}),
+        json!({"operations":[change,add(first,65,"misaligned")],"checks":checks}),
+        json!({"operations":[change,add(first,64,"next")],"checks":checks}),
+    ] {
+        let err = c.call("edit_entities", args);
+        assert_eq!(err["isError"], true, "{err}");
+        assert_eq!(c.tool("get_entity", read.clone()), original);
+        assert_eq!(
+            c.tool(
+                "get_layer",
+                json!({"level_iid":original["level_iid"],"layer_iid":original["layer_iid"]})
+            )["layer"]["entityInstances"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    assert_eq!(c.tool("project_info", json!({}))["dirty"], true);
+    let extra = c.tool("add_entity", add(first, 17, "next")["arguments"].clone());
+    let report = c.tool("validate_project", json!({"checks":checks}));
+    for code in ["overlap", "duplicate_value", "grid_alignment"] {
+        assert!(
+            report["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == code && i["entity_iid"] == extra["entity_iid"]),
+            "{report}"
+        );
+    }
+    assert_eq!(
+        c.call("save_project", json!({"checks":checks}))["isError"],
+        true
+    );
+    assert_eq!(fs::read(&path).unwrap(), disk);
+    c.tool("remove_entity",json!({"level_iid":original["level_iid"],"layer_iid":original["layer_iid"],"entity_iid":extra["entity_iid"]}));
+    c.tool("save_project", json!({"checks":checks}));
+    c.tool("reload_project", json!({}));
+    assert_eq!(c.tool("get_entity", read.clone()), original);
+    assert_eq!(
+        c.call("edit_entities", json!({"operations":[change,invalid]}))["isError"],
+        true
+    );
+    assert_eq!(c.tool("project_info", json!({}))["dirty"], false);
+    c.close();
 }

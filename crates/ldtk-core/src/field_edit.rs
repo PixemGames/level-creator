@@ -736,64 +736,139 @@ impl Project {
     ) -> Result<()> {
         self.edit_document(|p| {
             let d = field_def(p, uid)?;
-            let mut values = if array(&d) {
-                let a = value
-                    .as_array()
-                    .ok_or_else(|| invalid("array field requires an array"))?;
-                if enforce_length
-                    && (d["arrayMinLength"]
-                        .as_u64()
-                        .is_some_and(|n| a.len() < (n as usize))
-                        || d["arrayMaxLength"]
-                            .as_u64()
-                            .is_some_and(|n| a.len() > (n as usize)))
-                {
-                    return Err(invalid("array length outside definition limits"));
-                }
-                a.clone()
-            } else {
-                vec![value]
-            };
-            for v in &mut values {
-                if base(&d) == "FilePath"
-                    && let (Some(path), Some(base)) =
-                        (v.as_str(), p.path.as_ref().and_then(|p| p.parent()))
-                    && std::path::Path::new(path.trim()).is_absolute()
-                {
-                    *v = json!(crate::project::relative_to(
-                        std::path::Path::new(path.trim()),
-                        base
-                    )?);
-                }
-                *v = normalize_input(&d, v.clone(), true)?;
-            }
-            if base(&d) == "EntityRef" {
-                validate_refs(p, key, entity, &d, &values)?;
-            }
-            let wrappers = values
-                .iter()
-                .map(|v| wrapper(&d, v, 2))
-                .collect::<Result<Vec<_>>>()?;
-            let mut f = fields_at_mut(p, key, entity)?
-                .iter()
-                .find(|f| f["defUid"] == uid)
-                .cloned()
-                .ok_or_else(|| invalid("field instance not found"))?;
-            let old = f.clone();
-            f["realEditorValues"] = json!(wrappers);
-            *fields_at_mut(p, key, entity)?
-                .iter_mut()
-                .find(|f| f["defUid"] == uid)
-                .expect("validated field") = f.clone();
-            if base(&d) == "EntityRef"
-                && d["symmetricalRef"] == true
-                && let Some(source) = entity
-            {
-                symmetry(p, source, &d, &old, &f)?;
-            }
+            let wrappers = p.field_wrappers(key, entity, &d, value, enforce_length)?;
+            p.write_field_wrappers(key, entity, &d, wrappers)?;
             refresh_fields(p)
         })
     }
+
+    /// Set existing instance fields together by exact identifier. Null removes
+    /// the override. Invalid names, enum IDs or values reject the whole edit.
+    pub fn set_field_values(
+        &mut self,
+        key: LevelKey,
+        entity: Option<&str>,
+        fields: &serde_json::Map<String, Value>,
+    ) -> Result<bool> {
+        self.edit_document(|p| {
+            let changed = p.apply_field_values(key, entity, fields)?;
+            if changed {
+                refresh_fields(p)?;
+            }
+            Ok(changed)
+        })
+    }
+
+    /// Caller owns the edit transaction and final refresh.
+    pub(crate) fn apply_field_values(
+        &mut self,
+        key: LevelKey,
+        entity: Option<&str>,
+        fields: &serde_json::Map<String, Value>,
+    ) -> Result<bool> {
+        let mut changed = false;
+        for (name, value) in fields {
+            let uid = fields_at_mut(self, key, entity)?
+                .iter()
+                .find(|f| f["__identifier"] == name.as_str())
+                .and_then(|f| f["defUid"].as_i64())
+                .ok_or_else(|| invalid(&format!("unknown field: {name}")))?;
+            let d = field_def(self, uid)?;
+            let wrappers = if value.is_null() {
+                Vec::new()
+            } else {
+                // Refresh drops stale enum selections when definitions change.
+                // Catch typos here before that can silently select a default.
+                if base(&d).contains("Enum.") {
+                    let enums = FieldEnums::from_project(self);
+                    let values = value
+                        .as_array()
+                        .map_or(std::slice::from_ref(value), Vec::as_slice);
+                    for v in values.iter().filter(|v| !v.is_null()) {
+                        if enums.field_value(&d, v).is_none_or(|item| item["id"] != *v) {
+                            return Err(invalid(&format!("unknown enum value for {name}: {v}")));
+                        }
+                    }
+                }
+                self.field_wrappers(key, entity, &d, value.clone(), true)
+                    .map_err(|err| invalid(&format!("field {name}: {err}")))?
+            };
+            changed |= self.write_field_wrappers(key, entity, &d, wrappers)?;
+        }
+        Ok(changed)
+    }
+
+    fn field_wrappers(
+        &self,
+        key: LevelKey,
+        entity: Option<&str>,
+        d: &Value,
+        value: Value,
+        enforce_length: bool,
+    ) -> Result<Vec<Value>> {
+        let mut values = if array(d) {
+            let a = value
+                .as_array()
+                .ok_or_else(|| invalid("array field requires an array"))?;
+            if enforce_length
+                && (d["arrayMinLength"]
+                    .as_u64()
+                    .is_some_and(|n| a.len() < (n as usize))
+                    || d["arrayMaxLength"]
+                        .as_u64()
+                        .is_some_and(|n| a.len() > (n as usize)))
+            {
+                return Err(invalid("array length outside definition limits"));
+            }
+            a.clone()
+        } else {
+            vec![value]
+        };
+        for v in &mut values {
+            if base(d) == "FilePath"
+                && let (Some(path), Some(base)) =
+                    (v.as_str(), self.path.as_ref().and_then(|p| p.parent()))
+                && std::path::Path::new(path.trim()).is_absolute()
+            {
+                *v = json!(crate::project::relative_to(
+                    std::path::Path::new(path.trim()),
+                    base
+                )?);
+            }
+            *v = normalize_input(d, v.clone(), true)?;
+        }
+        if base(d) == "EntityRef" {
+            validate_refs(self, key, entity, d, &values)?;
+        }
+        values.iter().map(|v| wrapper(d, v, 2)).collect()
+    }
+
+    fn write_field_wrappers(
+        &mut self,
+        key: LevelKey,
+        entity: Option<&str>,
+        d: &Value,
+        wrappers: Vec<Value>,
+    ) -> Result<bool> {
+        let f = fields_at_mut(self, key, entity)?
+            .iter_mut()
+            .find(|f| f["defUid"] == d["uid"])
+            .ok_or_else(|| invalid("field instance not found"))?;
+        if f["realEditorValues"].as_array() == Some(&wrappers) {
+            return Ok(false);
+        }
+        let old = f.clone();
+        f["realEditorValues"] = Value::Array(wrappers);
+        if base(d) == "EntityRef"
+            && d["symmetricalRef"] == true
+            && let Some(source) = entity
+        {
+            let new = f.clone();
+            symmetry(self, source, d, &old, &new)?;
+        }
+        Ok(true)
+    }
+
     /// Source-compatible form diagnostics; invalid semantic values remain editable.
     pub fn field_value_errors(
         &self,
@@ -976,6 +1051,45 @@ impl Project {
             }))
     }
 
+    // Check incoming and outgoing references before refresh can prune an
+    // incompatible target. Other unresolved references are unrelated to the edit.
+    pub(crate) fn check_converted_references(&self, iid: &str) -> Result<()> {
+        let check = |key, owner: Option<&str>, instance: &Value| -> Result<()> {
+            for f in instance["fieldInstances"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|f| base(f) == "EntityRef")
+            {
+                let ids: Vec<_> = wrapper_ids(f)
+                    .into_iter()
+                    .filter(|id| owner == Some(iid) || id == iid)
+                    .map(Value::String)
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let d = field_def(self, f["defUid"].as_i64().unwrap_or(-1))?;
+                if d["symmetricalRef"] == true {
+                    return Err(invalid(
+                        "disconnect symmetrical references before conversion",
+                    ));
+                }
+                validate_refs(self, key, owner, &d, &ids)?;
+            }
+            Ok(())
+        };
+        for key in self.iter_level_keys() {
+            if let Some(level) = self.level(key) {
+                check(key, None, level)?;
+            }
+        }
+        for found in self.iter_entities() {
+            check(found.level, found.entity["iid"].as_str(), found.entity)?;
+        }
+        Ok(())
+    }
+
     pub fn reset_field_value(
         &mut self,
         key: LevelKey,
@@ -984,19 +1098,7 @@ impl Project {
     ) -> Result<()> {
         self.edit_document(|p| {
             let d = field_def(p, uid)?;
-            let f = fields_at_mut(p, key, entity)?
-                .iter_mut()
-                .find(|f| f["defUid"] == uid)
-                .ok_or_else(|| invalid("field instance not found"))?;
-            let old = f.clone();
-            f["realEditorValues"] = json!([]);
-            let new = f.clone();
-            if base(&d) == "EntityRef"
-                && d["symmetricalRef"] == true
-                && let Some(source) = entity
-            {
-                symmetry(p, source, &d, &old, &new)?;
-            }
+            p.write_field_wrappers(key, entity, &d, Vec::new())?;
             refresh_fields(p)
         })
     }
@@ -1117,9 +1219,11 @@ impl Project {
                     }
                 }
             }
+            let mut affects_tiles = false;
             if let Some(layers) = p.json["defs"]["layers"].as_array_mut() {
                 for layer in layers {
                     if layer["biomeFieldUid"] == uid {
+                        affects_tiles = true;
                         layer["biomeFieldUid"] = Value::Null;
                         if let Some(groups) = layer["autoRuleGroups"].as_array_mut() {
                             for group in groups {
@@ -1130,7 +1234,11 @@ impl Project {
                     }
                 }
             }
-            p.refresh_auto_and_derived()
+            if affects_tiles {
+                p.refresh_auto_and_derived()
+            } else {
+                refresh_fields(p)
+            }
         })
     }
     /// Conversions available in original FieldTypeConverter; `round` chooses rounding over truncation.
@@ -1322,8 +1430,7 @@ impl Project {
                     }
                 });
             }
-            update_enum_uses(p, uid, &uids, old, Some(new));
-            p.refresh_auto_and_derived()?;
+            update_enum_uses(p, uid, &uids, old, Some(new))?;
             // The panel leaves the invalid default in the definition until the next tidy.
             // Derived instance values already reflect its absence.
             for (uid, default) in preserved_defaults {
@@ -1427,8 +1534,7 @@ impl Project {
                     }
                 });
             }
-            update_enum_uses(p, uid, &uids, value, None);
-            p.refresh_auto_and_derived()
+            update_enum_uses(p, uid, &uids, value, None)
         })
     }
 }
@@ -1825,12 +1931,20 @@ impl Project {
         })
     }
 }
-fn update_enum_uses(p: &mut Project, enum_uid: i64, fields: &[i64], old: &str, new: Option<&str>) {
+fn update_enum_uses(
+    p: &mut Project,
+    enum_uid: i64,
+    fields: &[i64],
+    old: &str,
+    new: Option<&str>,
+) -> Result<()> {
+    let mut affects_tiles = false;
     if let Some(layers) = p.json["defs"]["layers"].as_array_mut() {
         for layer in layers {
             if !fields.iter().any(|uid| layer["biomeFieldUid"] == *uid) {
                 continue;
             }
+            affects_tiles = true;
             if let Some(groups) = layer["autoRuleGroups"].as_array_mut() {
                 for group in groups {
                     if let Some(values) = group["requiredBiomeValues"].as_array_mut() {
@@ -1865,6 +1979,11 @@ fn update_enum_uses(p: &mut Project, enum_uid: i64, fields: &[i64], old: &str, n
                 }
             }
         }
+    }
+    if affects_tiles {
+        p.refresh_auto_and_derived()
+    } else {
+        refresh_fields(p)
     }
 }
 fn tidy_symmetric_refs(p: &mut Project, uid: i64, touched: &BTreeSet<String>) -> Result<()> {

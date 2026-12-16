@@ -917,7 +917,13 @@ impl Project {
                     clear_tileset_references(l, uid);
                 }
             }
-            p.refresh_auto_and_derived()
+            // Removing an entity cannot affect tile rules. Enum removal has
+            // already refreshed any layers that lost their biome field.
+            if matches!(kind, "entities" | "enums" | "externalEnums") {
+                p.refresh_derived_data()
+            } else {
+                p.refresh_auto_and_derived()
+            }
         })
     }
     fn entity_reference_index(&self, keys: &[LevelKey]) -> Result<EntityReferences> {

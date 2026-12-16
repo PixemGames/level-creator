@@ -713,6 +713,39 @@ fn active_rules<'a>(
 impl Project {
     /// Order the loaded cache as LDtk draws it, keeping the tile's cached opacity.
     pub fn reconcile_cached_auto_tiles(&mut self) {
+        self.order_cached_tiles(false);
+    }
+
+    pub(crate) fn reconcile_auto_tiles_for_save(&mut self) {
+        self.order_cached_tiles(true);
+    }
+
+    // A rule-major sort of a valid, cell-major cache can rewrite every level
+    // after a single field edit. Keep it when no two sprites can overlap.
+    fn disjoint_auto_tiles(&self, layer: &Value, tiles: &[Value]) -> bool {
+        let Some(grid) = layer["__gridSize"].as_i64().filter(|n| *n > 0) else {
+            return false;
+        };
+        let Some(size) = layer["__tilesetDefUid"]
+            .as_i64()
+            .and_then(|uid| self.definition("tilesets", uid))
+            .and_then(|def| def["tileGridSize"].as_i64())
+        else {
+            return false;
+        };
+        if size <= 0 || size > grid {
+            return false;
+        }
+        let mut occupied = std::collections::HashSet::with_capacity(tiles.len());
+        tiles.iter().all(
+            |tile| match (tile["px"][0].as_i64(), tile["px"][1].as_i64()) {
+                (Some(x), Some(y)) => x % grid == 0 && y % grid == 0 && occupied.insert((x, y)),
+                _ => false,
+            },
+        )
+    }
+
+    fn order_cached_tiles(&mut self, preserve_disjoint: bool) {
         for key in self.level_keys() {
             let Some(level) = self.level(key) else {
                 continue;
@@ -760,6 +793,13 @@ impl Project {
                         .enumerate()
                         .filter_map(|(index, tile)| Some((sort_key(tile)?, index)))
                         .collect();
+                    // Missing or inactive rules must still be filtered.
+                    if preserve_disjoint
+                        && sorted.len() == tiles.len()
+                        && self.disjoint_auto_tiles(layer, tiles)
+                    {
+                        return None;
+                    }
                     sorted.sort_by_key(|(key, _)| *key);
                     Some((index, sorted))
                 })

@@ -123,7 +123,7 @@ macOS 应用包中的可执行文件是 `/Applications/Level Editor.app/Contents
 1. 用 `project_info`、`get_definitions`、`list_worlds`、`list_levels` 了解项目，再用 `get_level` 和 `get_layer` 确认关卡、图层和实体的 IID。
 2. `paint_int_grid` 用图层网格坐标写入一个格子，值为 `0` 时清空。`paint_tile`、`erase_tile` 使用同样的网格坐标。`add_entity`、`move_entity` 使用相对于关卡原点的像素坐标，`remove_entity` 按实体 IID 删除。
    `get_layer` 返回 LDtk 原始数据，其中实体的 `px` 相对于图层原点。读取实体在关卡中的位置时，将 `px` 的两个分量分别加上图层的 `__pxTotalOffsetX` 和 `__pxTotalOffsetY`。
-   已知实体 IID 时，可直接用 `get_entity` 传入 `entity_iid` 读取该实例及其自定义字段。返回的 `level_iid` 和 `layer_iid` 可用于移动或删除实体，`entity.px` 加上 `layer_offset_px` 即为关卡内的像素坐标。读取包含当前会话中尚未保存的修改。
+   已知实体 IID 时，可直接用 `get_entity` 传入 `entity_iid` 读取该实例及其自定义字段。返回的 `level_iid` 和 `layer_iid` 可用于[编辑实例](#用-mcp-修改自定义字段和实体尺寸)，`entity.px` 加上 `layer_offset_px` 即为关卡内的像素坐标。读取包含当前会话中尚未保存的修改。
    读取局部 IntGrid 可用 `get_int_grid_region`。传入 `level_iid`、`layer_iid`、从 0 开始的网格坐标 `x` 和 `y`，以及以格为单位的 `width` 和 `height`。每次最多读取 4096 格，`values` 从左到右、从上到下排列，包含会话内尚未保存的修改。
    同一 IntGrid 图层可调用 `paint_int_grid_cells`，传入 `level_iid`、`layer_iid` 和 `cells`（每项含 `x`、`y`、`value`）。重复坐标以最后一个值为准，任何无效格子都会使整批失败。`changed_cells` 返回实际改变的格子数。
    手工瓦片图层可调用 `paint_tile_cells` 或 `erase_tile_cells`，同样传入两个 IID 和 `cells`。绘制项含 `x`、`y`、`tile_id`、`src_x`、`src_y` 和可选的 `flips`（默认 `0`）。绘制按输入顺序覆盖，擦除项只需 `x`、`y`，会移除该格的所有叠放瓦片。任何无效项都会使整批失败。
@@ -132,6 +132,40 @@ macOS 应用包中的可执行文件是 `/Applications/Level Editor.app/Contents
 4. 如果桌面编辑器同时打开了该工程，MCP 保存后可在外部修改提示中选择「从磁盘重新加载」查看结果。有未保存的桌面编辑时，编辑器会先询问是否保存。
 
 MCP 保存使用工程的备份设置，范围为 LDtk 项目文档及其外部关卡。工具列表和参数以客户端查询到的 MCP schema 为准。
+
+### 用 MCP 修改自定义字段和实体尺寸
+
+| 工具 | 必填参数 | 用途 |
+| --- | --- | --- |
+| `set_entity_fields` | `level_iid`、`layer_iid`、`entity_iid`、`fields` | 修改指定实体的已有字段。 |
+| `set_level_fields` | `level_iid`、`fields` | 修改关卡自身的已有字段。 |
+| `resize_entity` | `level_iid`、`layer_iid`、`entity_iid`、`width`、`height` | 保持轴心位置，按实体定义限制尺寸，返回生效的像素宽高。 |
+| `add_entity` | `level_iid`、`layer_iid`、`def_uid`、`x`、`y` | 可同时传入 `fields` 和一对像素尺寸 `width`、`height`。 |
+
+`fields` 至少包含一个字段，键名须与定义中的 `identifier` 完全一致。省略的字段保持原样，传入 `null` 可恢复默认值。枚举使用区分大小写的选项 ID，Point 使用 `{"cx":3,"cy":4}`，EntityRef 可直接传目标实体的 IID，数组字段传完整数组。可用 `get_definitions` 查看工程的字段类型和枚举选项。
+
+假设工程定义了含有 `GameId` 和 `Direction` 的教学区域，可以向 `set_entity_fields` 传入以下参数，将示例 IID 替换为实际值。
+
+```json
+{
+  "level_iid": "<level>",
+  "layer_iid": "<layer>",
+  "entity_iid": "<entity>",
+  "fields": { "GameId": "wall_jump", "Direction": "Right" }
+}
+```
+
+字段名、枚举值或类型有误，或试图改变固定尺寸的轴时，本次调用整体撤回。即使新增实体会因数量限制移走旧实例，失败时也会保留旧实例。可用 `get_entity` 或 `get_level` 核对结果，再调用 `save_project`。
+
+### 管理工程定义、转换类型和批量编辑
+
+[完整参数和调用示例](docs/mcp-editing.md)包括创建枚举和自定义字段、原地转换旧实体、批量放置教学区以及保存前校验。独立模式和桌面托管模式使用同一组工具。
+
+- `convert_entity` 保留实体的 IID、轴心位置、绘制顺序和兼容字段。需要更换实体类型时优先用它。
+- `edit_entities` 可跨关卡提交多条实例操作。任一操作失败会撤回整批，保留之前尚未保存的编辑。
+- `validate_project` 检查当前会话。向 `save_project` 或 `edit_entities` 传入 `validate: true` 或 `checks`，可以在校验失败时阻止保存或撤回本批修改。
+
+保存时，互不重叠且规则有效的整格自动瓦片保留原顺序。失效的规则仍会清理，叠放瓦片仍按绘制顺序处理。
 
 ## Godot 地图导入
 

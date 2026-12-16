@@ -2873,3 +2873,30 @@ fn legacy_world_layout_migration_and_missing_external_rollback() {
     assert_eq!(broken.json, before);
     assert!(broken.external_levels.is_empty());
 }
+
+#[test]
+fn saving_unrelated_edits_preserves_disjoint_auto_tiles_but_sorts_overlaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Order.ldtk");
+    let mut p = Project::new();
+    p.add_layer("Walls", "IntGrid", 16).unwrap();
+    p.json["defs"]["layers"][0]["autoRuleGroups"] = json!([
+        {"uid": 10, "rules": [{"uid":11}, {"uid":12}]}
+    ]);
+    p.json["defs"]["tilesets"] = json!([{"uid":31,"tileGridSize":16}]);
+    let key = p.level_keys()[0];
+    let cached = json!([
+        {"d":[11,0],"px":[0,0],"t":1,"a":1},
+        {"d":[12,1],"px":[16,0],"t":2,"a":1}
+    ]);
+    let layer = p.layer_mut(key, 0).unwrap();
+    layer["__tilesetDefUid"] = json!(31);
+    layer["autoLayerTiles"] = cached.clone();
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+    let mut reopened = Project::load(&path).unwrap();
+    assert_eq!(reopened.layer(key, 0).unwrap()["autoLayerTiles"], cached);
+    reopened.layer_mut(key, 0).unwrap()["autoLayerTiles"][1]["px"] = json!([0, 0]);
+    reopened.save(&path).unwrap();
+    assert_eq!(reopened.layer(key, 0).unwrap()["autoLayerTiles"][0]["t"], 2);
+}

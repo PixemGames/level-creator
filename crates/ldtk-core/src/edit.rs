@@ -877,41 +877,7 @@ impl Project {
     ) -> Result<EntityPlacement> {
         self.edit_document(|p| p.add_entity_inner(key, layer_index, def_uid, cursor, position))
     }
-    fn add_entity_inner(
-        &mut self,
-        key: LevelKey,
-        layer_index: usize,
-        def_uid: i64,
-        cursor: [i32; 2],
-        position: [i32; 2],
-    ) -> Result<EntityPlacement> {
-        let layer = self
-            .layer(key, layer_index)
-            .ok_or_else(|| invalid("layer not found"))?;
-        if layer["__type"] != "Entities" {
-            return Err(invalid("entity placement requires an Entities layer"));
-        }
-        let (_, _, grid) = dimensions(layer)?;
-        layer
-            .get("entityInstances")
-            .and_then(Value::as_array)
-            .ok_or_else(|| invalid("entityInstances must be an array"))?;
-        let definition = self
-            .definition("entities", def_uid)
-            .ok_or_else(|| invalid("entity definition not found"))?
-            .clone();
-        let level = self.level(key).expect("validated level");
-        let width = integer(level, "pxWid")?;
-        let height = integer(level, "pxHei")?;
-        if width <= 0 || height <= 0 {
-            return Err(invalid("level dimensions must be positive"));
-        }
-        let [click_x, click_y] = cursor;
-        if click_x < 0 || click_y < 0 || i64::from(click_x) >= width || i64::from(click_y) >= height
-        {
-            return Ok(EntityPlacement::Ignored);
-        }
-        let [x, y] = position;
+    pub fn layer_accepts_entity(&self, layer: &Value, definition: &Value) -> bool {
         if let Some(layer_def) = layer
             .get("layerDefUid")
             .and_then(Value::as_i64)
@@ -933,9 +899,19 @@ impl Project {
                 .and_then(Value::as_array)
                 .is_some_and(|tags| !tags.is_empty());
             if (requires_tags && !intersects("requiredTags")) || intersects("excludedTags") {
-                return Ok(EntityPlacement::Ignored);
+                return false;
             }
         }
+        true
+    }
+
+    fn placement_matches(
+        &self,
+        key: LevelKey,
+        layer_index: usize,
+        definition: &Value,
+    ) -> Result<Vec<(LevelKey, usize, usize)>> {
+        let def_uid = integer(definition, "uid")?;
         let max = definition
             .get("maxCount")
             .and_then(Value::as_i64)
@@ -975,6 +951,141 @@ impl Project {
                 }
             }
         }
+        Ok(matches)
+    }
+
+    /// Convert in place so references, draw order, position and instance metadata
+    /// survive. Conversion must never evict another entity to satisfy a limit.
+    pub fn convert_entity(
+        &mut self,
+        key: LevelKey,
+        layer_index: usize,
+        index: usize,
+        def_uid: i64,
+        fields: Option<&serde_json::Map<String, Value>>,
+        allow_field_loss: bool,
+    ) -> Result<bool> {
+        self.edit_document(|p| {
+            let layer = p
+                .layer(key, layer_index)
+                .ok_or_else(|| invalid("layer not found"))?;
+            let entity = layer["entityInstances"]
+                .get(index)
+                .ok_or_else(|| invalid("entity not found"))?;
+            let iid = entity["iid"]
+                .as_str()
+                .ok_or_else(|| invalid("missing entity IID"))?
+                .to_owned();
+            if entity["defUid"] == def_uid {
+                return match fields {
+                    Some(fields) => p.set_field_values(key, Some(&iid), fields),
+                    None => Ok(false),
+                };
+            }
+            let d = p
+                .definition("entities", def_uid)
+                .ok_or_else(|| invalid("entity definition not found"))?;
+            if !p.layer_accepts_entity(layer, d) {
+                return Err(invalid("entity tags not allowed on layer"));
+            }
+            let max = d["maxCount"].as_i64().unwrap_or(0);
+            if max > 0 && p.placement_matches(key, layer_index, d)?.len() as i64 >= max {
+                return Err(invalid("target entity count limit reached"));
+            }
+            let next = p.converted_fields(entity, d, allow_field_loss)?;
+            let initial = ["width", "height"].map(|k| d[k].as_i64().unwrap_or(1) as i32);
+            let requested = ["width", "height"].map(|k| entity[k].as_i64().unwrap_or(1) as i32);
+            let [width, height] = crate::constrained_entity_size(d, requested, initial, None);
+            let layer = p.layer_mut(key, layer_index).expect("resolved layer");
+            let converted = &mut layer["entityInstances"][index];
+            converted["defUid"] = json!(def_uid);
+            converted["width"] = json!(width);
+            converted["height"] = json!(height);
+            converted["fieldInstances"] = Value::Array(next);
+            if let Some(fields) = fields {
+                p.apply_field_values(key, Some(&iid), fields)?;
+            }
+            p.check_converted_references(&iid)?;
+            p.refresh_derived_data()?;
+            Ok(true)
+        })
+    }
+
+    fn converted_fields(
+        &self,
+        entity: &Value,
+        d: &Value,
+        allow_field_loss: bool,
+    ) -> Result<Vec<Value>> {
+        let mut next = d["fieldDefs"]
+            .as_array()
+            .ok_or_else(|| invalid("missing field definitions"))?
+            .iter()
+            .map(|f| self.make_field_instance(f))
+            .collect::<Result<Vec<_>>>()?;
+        for old in entity["fieldInstances"]
+            .as_array()
+            .ok_or_else(|| invalid("missing entity fields"))?
+        {
+            if let Some(target) = next
+                .iter_mut()
+                .find(|f| f["__identifier"] == old["__identifier"] && f["__type"] == old["__type"])
+            {
+                target["realEditorValues"] = old["realEditorValues"].clone();
+            } else if !allow_field_loss
+                && old["realEditorValues"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            {
+                let name = &old["__identifier"];
+                return Err(invalid(&format!(
+                    "would discard {name}. Set allow_field_loss=true to discard unmatched values"
+                )));
+            }
+        }
+        Ok(next)
+    }
+
+    fn add_entity_inner(
+        &mut self,
+        key: LevelKey,
+        layer_index: usize,
+        def_uid: i64,
+        cursor: [i32; 2],
+        position: [i32; 2],
+    ) -> Result<EntityPlacement> {
+        let layer = self
+            .layer(key, layer_index)
+            .ok_or_else(|| invalid("layer not found"))?;
+        if layer["__type"] != "Entities" {
+            return Err(invalid("entity placement requires an Entities layer"));
+        }
+        let (_, _, grid) = dimensions(layer)?;
+        layer
+            .get("entityInstances")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("entityInstances must be an array"))?;
+        let definition = self
+            .definition("entities", def_uid)
+            .ok_or_else(|| invalid("entity definition not found"))?
+            .clone();
+        let level = self.level(key).expect("validated level");
+        let width = integer(level, "pxWid")?;
+        let height = integer(level, "pxHei")?;
+        if width <= 0 || height <= 0 {
+            return Err(invalid("level dimensions must be positive"));
+        }
+        let [click_x, click_y] = cursor;
+        if click_x < 0 || click_y < 0 || i64::from(click_x) >= width || i64::from(click_y) >= height
+        {
+            return Ok(EntityPlacement::Ignored);
+        }
+        let [x, y] = position;
+        if !self.layer_accepts_entity(layer, &definition) {
+            return Ok(EntityPlacement::Ignored);
+        }
+        let max = definition["maxCount"].as_i64().unwrap_or(0);
+        let matches = self.placement_matches(key, layer_index, &definition)?;
         let mut entity = build_entity(self, &definition, def_uid)?;
         let limit_reached = max > 0 && matches.len() as i64 >= max;
         let behavior = definition

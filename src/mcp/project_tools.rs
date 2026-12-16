@@ -1,3 +1,7 @@
+#[path = "definitions.rs"]
+mod definitions;
+#[path = "validation.rs"]
+mod validation;
 use super::tools::MAX_INT_GRID_REGION_CELLS;
 use ldtk_core::{FilesystemSnapshot, LevelKey, Project, TilePaint};
 use serde_json::{Map, Value, json};
@@ -175,7 +179,15 @@ impl Session {
             }
             "get_entity" => return self.get_entity(args["entity_iid"].as_str().unwrap()),
             "get_int_grid_region" => return self.get_int_grid_region(args),
-            "save_project" => self.save(),
+            "validate_project" => self.validate(args),
+            "save_project" => {
+                self.preflight(args)?;
+                self.save()
+            }
+            "edit_entities" => self.edit_entities(args),
+            name if name.ends_with("_definition") || name == "rename_enum_value" => {
+                self.edit_definition(name, args)
+            }
             _ => self.edit(name, args),
         }?;
         Ok(ToolPayload::Owned(value))
@@ -379,7 +391,49 @@ impl Session {
         })
     }
 
+    fn edit_entities(&mut self, args: &Arguments) -> ToolResult {
+        let original = self.project.clone();
+        let was_dirty = self.dirty;
+        let result = self.apply_entity_edits(args);
+        if result.is_err() {
+            self.project = original;
+            self.dirty = was_dirty;
+            self.reset_lookup_indexes();
+        }
+        result
+    }
+
+    fn apply_entity_edits(&mut self, args: &Arguments) -> ToolResult {
+        let mut results = Vec::new();
+        let mut changed = false;
+        for (index, op) in items(&args["operations"]).enumerate() {
+            let name = op["tool"].as_str().expect("validated edit");
+            let args = op["arguments"].as_object().expect("validated arguments");
+            let result = self
+                .edit(name, args)
+                .map_err(|err| format!("operations[{index}] {name}: {err}"))?;
+            if name == "add_entity" && result["changed"] == false {
+                return Err(format!(
+                    "operations[{index}]: placement rejected by layer filter or count limit"
+                ));
+            }
+            changed |= result["changed"] == true;
+            results.push(result);
+        }
+        self.preflight(args)?;
+        Ok(json!({"changed":changed,"dirty":self.dirty,"results":results}))
+    }
+
     fn edit(&mut self, name: &str, args: &Arguments) -> ToolResult {
+        if name == "set_level_fields" {
+            let key = self.level_key(args["level_iid"].as_str().unwrap())?;
+            let changed = self
+                .project
+                .set_field_values(key, None, args["fields"].as_object().unwrap())
+                .map_err(|error| error.to_string())?;
+            self.dirty |= changed;
+            return Ok(json!({"changed":changed, "dirty":self.dirty}));
+        }
         let (key, index) = self.layer_key(args)?;
         if matches!(
             name,
@@ -390,6 +444,7 @@ impl Session {
         let layer = self.project.layer(key, index).expect("resolved layer");
         let coordinates = || (integer(args, "x"), integer(args, "y"));
         let mut placed_iid = None;
+        let mut size = None;
         let changed = match name {
             "paint_int_grid" => {
                 let (x, y) = coordinates();
@@ -414,40 +469,76 @@ impl Session {
                 let level = self.project.level(key).expect("resolved level");
                 in_bounds(dimensions(level, ["pxWid", "pxHei"]), x, y)?;
                 let position = layer_local_position(layer, x, y)?;
-                let changed = self.project.place_entity(
-                    key,
-                    index,
-                    args["def_uid"].as_i64().unwrap(),
-                    [x, y],
-                    position,
-                );
+                let changed = place_entity(&mut self.project, key, index, args, [x, y], position);
                 if matches!(changed, Ok(true)) {
                     let updated = self.project.layer(key, index).expect("resolved layer");
-                    placed_iid = items(&updated["entityInstances"])
-                        .last()
-                        .map(|e| e["iid"].clone());
+                    let placed = items(&updated["entityInstances"])
+                        .next_back()
+                        .expect("placed entity");
+                    placed_iid = Some(placed["iid"].clone());
+                    if args.contains_key("width") {
+                        size = Some(dimensions(placed, ["width", "height"]));
+                    }
                 }
                 changed
             }
-            "move_entity" | "remove_entity" => {
+            "move_entity" | "remove_entity" | "resize_entity" | "set_entity_fields"
+            | "convert_entity" => {
                 let iid = args["entity_iid"].as_str().unwrap();
                 let (entity_index, entity) = items(&layer["entityInstances"])
                     .enumerate()
                     .find(|(_, entity)| entity["iid"] == iid)
                     .ok_or_else(|| format!("Entity IID not found: {iid}"))?;
-                if name == "remove_entity" {
-                    self.project.remove_entity(key, index, entity_index)
-                } else {
-                    let (x, y) = coordinates();
-                    let level = self.project.level(key).expect("resolved level");
-                    in_bounds(dimensions(level, ["pxWid", "pxHei"]), x, y)?;
-                    let [local_x, local_y] = layer_local_position(layer, x, y)?;
-                    if entity["px"] == json!([local_x, local_y]) {
-                        Ok(false)
-                    } else {
+                match name {
+                    "convert_entity" => {
+                        placed_iid = Some(entity["iid"].clone());
+                        self.project.convert_entity(
+                            key,
+                            index,
+                            entity_index,
+                            args["def_uid"].as_i64().unwrap(),
+                            args.get("fields").and_then(Value::as_object),
+                            args.get("allow_field_loss") == Some(&Value::Bool(true)),
+                        )
+                    }
+                    "remove_entity" => self.project.remove_entity(key, index, entity_index),
+                    "set_entity_fields" => self.project.set_field_values(
+                        key,
+                        Some(iid),
+                        args["fields"].as_object().unwrap(),
+                    ),
+                    "resize_entity" => {
+                        let initial = dimensions(entity, ["width", "height"]);
                         self.project
-                            .move_entity(key, index, entity_index, local_x, local_y)
-                            .map(|()| true)
+                            .resize_entity(
+                                key,
+                                index,
+                                entity_index,
+                                integer(args, "width"),
+                                integer(args, "height"),
+                            )
+                            .map(|()| {
+                                let layer = self.project.layer(key, index).expect("resolved layer");
+                                let actual = dimensions(
+                                    &layer["entityInstances"][entity_index],
+                                    ["width", "height"],
+                                );
+                                size = Some(actual);
+                                actual != initial
+                            })
+                    }
+                    _ => {
+                        let (x, y) = coordinates();
+                        let level = self.project.level(key).expect("resolved level");
+                        in_bounds(dimensions(level, ["pxWid", "pxHei"]), x, y)?;
+                        let [local_x, local_y] = layer_local_position(layer, x, y)?;
+                        if entity["px"] == json!([local_x, local_y]) {
+                            Ok(false)
+                        } else {
+                            self.project
+                                .move_entity(key, index, entity_index, local_x, local_y)
+                                .map(|()| true)
+                        }
                     }
                 }
             }
@@ -460,6 +551,10 @@ impl Session {
         }
         self.dirty |= changed;
         let mut result = json!({"changed":changed,"dirty":self.dirty});
+        if let Some([width, height]) = size {
+            result["width"] = json!(width);
+            result["height"] = json!(height);
+        }
         if let Some(iid) = placed_iid {
             result["entity_iid"] = iid;
         }
@@ -573,6 +668,50 @@ fn tile_values(args: &Arguments) -> (i32, [i32; 2], i32) {
         [integer(args, "src_x"), integer(args, "src_y")],
         args.get("flips").and_then(Value::as_i64).unwrap_or(0) as i32,
     )
+}
+
+fn place_entity(
+    project: &mut Project,
+    key: LevelKey,
+    index: usize,
+    args: &Arguments,
+    cursor: [i32; 2],
+    position: [i32; 2],
+) -> ldtk_core::Result<bool> {
+    let def_uid = args["def_uid"].as_i64().unwrap();
+    let place = |p: &mut Project| p.place_entity(key, index, def_uid, cursor, position);
+    let fields = args.get("fields").and_then(Value::as_object);
+    let resize = args.contains_key("width");
+    if fields.is_none() && !resize {
+        return place(project);
+    }
+    // A count limit may move an existing entity across levels. Roll back the
+    // entire placement, including reference changes, if any override fails.
+    project.edit_document(|p| {
+        if !place(p)? {
+            return Ok(false);
+        }
+        let layer = p.layer(key, index).expect("resolved layer");
+        let entities = layer["entityInstances"].as_array().expect("placed entity");
+        let last = entities.len() - 1;
+        let iid = entities[last]["iid"]
+            .as_str()
+            .expect("entity IID")
+            .to_owned();
+        if resize {
+            p.resize_entity(
+                key,
+                index,
+                last,
+                integer(args, "width"),
+                integer(args, "height"),
+            )?;
+        }
+        if let Some(fields) = fields {
+            p.set_field_values(key, Some(&iid), fields)?;
+        }
+        Ok(true)
+    })
 }
 
 fn layer_local_position(layer: &Value, x: i32, y: i32) -> Result<[i32; 2], &'static str> {
