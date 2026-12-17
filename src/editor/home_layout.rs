@@ -36,6 +36,21 @@ fn paint_contained(
     );
 }
 
+fn paint_pixem_logo(ui: &egui::Ui, bounds: Rect) {
+    // pixem.games splits the width 33/3/64 and lifts Ember by three of its 24 rows.
+    let ember = Vec2::splat(33.);
+    let wordmark = egui::vec2(100., 44.) * 0.64;
+    let size = egui::vec2(100., ember.y * (0.5 + 3. / 24.) + wordmark.y * 0.5);
+    let scale = (bounds.size() / size).min_elem();
+    let logo = Rect::from_center_size(bounds.center(), size * scale);
+    egui::Image::new(egui::include_image!("../../assets/img/pixem-ember.svg"))
+        .paint_at(ui, Rect::from_min_size(logo.min, ember * scale));
+    egui::Image::new(egui::include_image!("../../assets/img/pixem-wordmark.svg")).paint_at(
+        ui,
+        egui::Align2::RIGHT_BOTTOM.align_size_within_rect(wordmark * scale, logo),
+    );
+}
+
 fn button(
     ui: &mut egui::Ui,
     width: f32,
@@ -527,32 +542,25 @@ impl EditorApp {
         let deepnight = footer_item(129., 111., 40.);
         let ldtk_icon = footer_item(258., 38., 38.);
         let ldtk_wordmark = footer_item(300., 69., 40.);
-        let studio_logo = (
-            "home-pixem",
-            include_bytes!("../../assets/img/pixem_games.png").as_slice(),
-            studio,
-        );
-        let upstream_logos = [
-            #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+        paint_pixem_logo(parent, studio);
+        #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+        for (id, bytes, rect) in [
             (
                 "home-deepnight",
                 include_bytes!("../../assets/img/deepnight.png").as_slice(),
                 deepnight,
             ),
-            #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
             (
                 "home-ldtk-icon",
                 include_bytes!("../../assets/appIcon.png").as_slice(),
                 ldtk_icon,
             ),
-            #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
             (
                 "home-logo",
                 include_bytes!("../../assets/img/LDtk-shine-1024.png").as_slice(),
                 ldtk_wordmark,
             ),
-        ];
-        for (id, bytes, rect) in std::iter::once(studio_logo).chain(upstream_logos) {
+        ] {
             if let Some(texture) = self.assets.builtin(ctx, id, bytes) {
                 paint_contained(
                     parent.painter(),
@@ -1298,37 +1306,35 @@ impl EditorApp {
                 };
                 ui.painter_at(rect).add(shadow.as_shape(header, corners));
                 ui.painter().rect_filled(header, corners, Color32::BLACK);
-                let logo = match page {
-                    HomeAbout::Pixem => Some((
-                        "home-pixem",
-                        include_bytes!("../../assets/img/pixem_games.png").as_slice(),
-                    )),
+                let inset = egui::vec2(header.width() * 0.085, header.height() * 0.09);
+                let logo = header.shrink2(inset);
+                match page {
+                    HomeAbout::Pixem => paint_pixem_logo(ui, logo),
                     #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
-                    HomeAbout::Support => Some((
-                        "home-deepnight",
-                        include_bytes!("../../assets/img/deepnight.png").as_slice(),
-                    )),
+                    HomeAbout::Support => {
+                        if let Some(texture) = self.assets.builtin(
+                            ctx,
+                            "home-deepnight",
+                            include_bytes!("../../assets/img/deepnight.png"),
+                        ) {
+                            paint_contained(
+                                ui.painter(),
+                                &texture,
+                                logo,
+                                egui::Align2::CENTER_CENTER,
+                            );
+                        }
+                    }
                     #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
-                    HomeAbout::Support => None,
-                };
-                if let Some((name, bytes)) = logo {
-                    if let Some(texture) = self.assets.builtin(ctx, name, bytes) {
-                        let inset = egui::vec2(header.width() * 0.085, header.height() * 0.09);
-                        paint_contained(
-                            ui.painter(),
-                            &texture,
-                            header.shrink2(inset),
+                    HomeAbout::Support => {
+                        ui.painter().text(
+                            header.center(),
                             egui::Align2::CENTER_CENTER,
+                            "LDtk by Sébastien Bénard",
+                            FontId::new(30., egui::FontFamily::Name("heading".into())),
+                            theme::ACCENT,
                         );
                     }
-                } else {
-                    ui.painter().text(
-                        header.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "LDtk by Sébastien Bénard",
-                        FontId::new(30., egui::FontFamily::Name("heading".into())),
-                        theme::ACCENT,
-                    );
                 }
                 let close =
                     Rect::from_min_size(rect.right_top() + egui::vec2(-32., 4.), Vec2::splat(28.));
@@ -1380,6 +1386,22 @@ mod tests {
                 });
             },
         )
+    }
+
+    fn logo_rect(ctx: &egui::Context, output: &egui::FullOutput, name: &str) -> Rect {
+        let textures = ctx.tex_manager();
+        let textures = textures.read();
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let texture = textures.meta(shape.shape.texture_id())?;
+                texture
+                    .name
+                    .ends_with(name)
+                    .then(|| shape.shape.visual_bounding_rect())
+            })
+            .unwrap_or_else(|| panic!("missing logo: {name}"))
     }
 
     fn text_rect(output: &egui::FullOutput, needle: &str) -> Rect {
@@ -1562,38 +1584,15 @@ mod tests {
             assert!(text_rect(&output, "LDtk").top() > 810.);
         }
         let logos = [
-            (
-                "home-pixem",
-                include_bytes!("../../assets/img/pixem_games.png").as_slice(),
-            ),
-            (
-                "home-deepnight",
-                include_bytes!("../../assets/img/deepnight.png").as_slice(),
-            ),
-            (
-                "home-ldtk-icon",
-                include_bytes!("../../assets/appIcon.png").as_slice(),
-            ),
-            (
-                "home-logo",
-                include_bytes!("../../assets/img/LDtk-shine-1024.png").as_slice(),
-            ),
+            "pixem-ember.svg",
+            "pixem-wordmark.svg",
+            "home-deepnight",
+            "home-ldtk-icon",
+            "home-logo",
         ]
         .into_iter()
-        .take(if MAC_APP_STORE { 1 } else { 4 })
-        .map(|(id, bytes)| {
-            let texture = app.assets.builtin(&ctx, id, bytes).unwrap();
-            output
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id() => {
-                        Some(mesh.calc_bounds())
-                    }
-                    _ => None,
-                })
-                .expect("branding texture should be painted")
-        })
+        .take(if MAC_APP_STORE { 2 } else { 5 })
+        .map(|name| logo_rect(&ctx, &output, name))
         .collect::<Vec<_>>();
         assert!(
             logos
@@ -2037,6 +2036,11 @@ mod tests {
                                 _ => None,
                             })
                             .expect("Pixem logo panel");
+                        let ember = logo_rect(&ctx, &output, "pixem-ember.svg");
+                        let wordmark = logo_rect(&ctx, &output, "pixem-wordmark.svg");
+                        assert!(header.contains_rect(ember.union(wordmark)));
+                        assert!(ember.right() < wordmark.left());
+                        assert!(ember.center().y < wordmark.center().y);
                         // Wrapped system-font text determines the remaining logo height.
                         assert!(
                             header.height() > 0.

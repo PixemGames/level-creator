@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" shape-rendering="crispEdges">
+  <title>Pixem · Ember</title>
+  <path fill="#ff941d" d="M8 6H16V7H19V9H21V11H22V18H21V20H19V22H17V23H7V22H5V20H3V18H2V11H3V9H5V7H8Z"/>
+  <path fill="#ffc332" d="M6 3H9V4H12V5H16V6H18V7H19V9H21V11H22V17H21V19H19V21H16V22H8V21H5V19H3V17H2V11H3V9H5V7H8V5H6Z"/>
+  <path fill="#ffeb70" d="M6 3h2v1h2v2h3v1h4v1h2v2h2v2h1v4h-1v2h-2v2h-3v1H8v-1H5v-2H3v-2H2v-4h1v-2h2V8h2V7h1V5H6z"/>
+  <path fill="#fffbc1" d="M7 7h4v1h-1v1H8v1H7v2H5V9h1V8h1z"/>
+  <rect fill="#fffbc1" x="4" y="2" width="1" height="1"/>
+  <path fill="#211c39" d="M10 12h2v4h-2zM17 12h2v4h-2z"/>
+</svg>
