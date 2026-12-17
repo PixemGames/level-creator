@@ -1,6 +1,6 @@
 [package]
 name = "level-editor"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2024"
 license = "MIT"
 description = "Level Editor, a native Rust port of the LDtk level editor"
