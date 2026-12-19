@@ -1622,3 +1622,49 @@ fn willow_lake_terrain_brushes_join_and_retile_without_changing_water() {
     assert_ne!(tile(&p, 4, 13).unwrap(), lawn);
     assert_eq!(p.layer(key, water).unwrap(), &water_before);
 }
+
+#[test]
+fn sparse_flipped_rules_keep_lock_precedence_across_word_and_brush_boundaries() {
+    let (mut p, k) = fixture();
+    p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"] = json!([
+        {"uid":4,"size":3,"pattern":[0,0,0,1,1,0,0,0,0],"flipX":true,
+         "tileRectsIds":[[2]],"breakOnMatch":true,"active":true},
+        {"uid":5,"size":1,"pattern":[1],"tileRectsIds":[[3]],"active":true}
+    ]);
+    let mut grid = vec![0; 130];
+    for id in [1, 2, 63, 64, 129] {
+        grid[id] = 1;
+    }
+    let layer = &mut p.level_mut(k).unwrap()["layerInstances"][0];
+    layer["__cWid"] = json!(130);
+    layer["__cHei"] = json!(1);
+    layer["intGridCsv"] = json!(grid);
+    p.rebuild_auto_layers(k).unwrap();
+    let cells = |p: &Project| {
+        tiles(p, k)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["d"][1].as_i64().unwrap(),
+                    t["t"].as_i64().unwrap(),
+                    t["f"].as_i64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        cells(&p),
+        [(129, 3, 0), (1, 2, 1), (2, 2, 0), (63, 2, 1), (64, 2, 0)]
+    );
+    for id in [63, 64] {
+        p.level_mut(k).unwrap()["layerInstances"][0]["intGridCsv"][id] = json!(0);
+        let mut full = p.clone();
+        full.rebuild_auto_layers(k).unwrap();
+        p.rebuild_auto_layers_area(k, 1, [id as i32, 0, 1, 1])
+            .unwrap();
+        assert_eq!(tiles(&p, k), tiles(&full, k));
+    }
+    assert_eq!(cells(&p), [(129, 3, 0), (1, 2, 1), (2, 2, 0)]);
+}

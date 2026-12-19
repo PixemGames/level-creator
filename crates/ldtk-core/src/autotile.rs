@@ -450,9 +450,15 @@ type AutoTilesByCell = BTreeMap<i32, Vec<AutoTile>>;
 
 struct Rule<'a> {
     json: &'a Value,
-    pattern: Vec<i32>,
+    // Non-wildcard conditions in source order, relative to the rule center.
+    pattern: Vec<[i32; 3]>,
+    center: i32,
+    outside: Option<i32>,
     rects: Vec<Vec<Option<i32>>>,
     random_span: [i32; 2],
+    tile_offset: [i64; 2],
+    alpha: f64,
+    stamp: bool,
     size: i32,
     uid: i32,
     flip_x: bool,
@@ -557,9 +563,22 @@ impl<'a> Rule<'a> {
         });
         Ok(Self {
             json: v,
-            pattern,
+            center: pattern[pattern.len() / 2],
+            pattern: pattern
+                .into_iter()
+                .enumerate()
+                .filter(|(i, p)| *p != 0 && *i != (size * size / 2) as usize)
+                .map(|(i, p)| [i as i32 % size - size / 2, i as i32 / size - size / 2, p])
+                .collect(),
+            outside: v["outOfBoundsValue"].as_i64().map(|v| v as i32),
             rects,
             random_span,
+            tile_offset: [
+                i64::from(int(v, "tileXOffset", 0)) + i64::from(int(v, "tileRandomXMin", 0)),
+                i64::from(int(v, "tileYOffset", 0)) + i64::from(int(v, "tileRandomYMin", 0)),
+            ],
+            alpha: float(v, "alpha", 1.),
+            stamp: v["tileMode"] == "Stamp",
             size,
             uid: int(v, "uid", 0),
             flip_x: flag(v, "flipX", false) && !sym_x,
@@ -594,7 +613,39 @@ struct Engine<'a> {
     sh: i32,
     grid_size: i32,
     atlas_width: i32,
+    atlas_padding: i64,
+    atlas_stride: i64,
     seed: i32,
+}
+
+// A bit per cell avoids a tree lookup per candidate on full rebuilds.
+// Partial strokes and unusually large layers only allocate for actual locks.
+enum CellLocks {
+    Dense(Vec<u64>),
+    Sparse(BTreeSet<i32>),
+}
+impl CellLocks {
+    fn new(full: bool, count: usize) -> Self {
+        if full && count <= 8 * 1024 * 1024 {
+            Self::Dense(vec![0; count.div_ceil(64)])
+        } else {
+            Self::Sparse(BTreeSet::new())
+        }
+    }
+    fn contains(&self, id: i32) -> bool {
+        match self {
+            Self::Dense(bits) => bits[id as usize / 64] & (1 << (id % 64)) != 0,
+            Self::Sparse(ids) => ids.contains(&id),
+        }
+    }
+    fn insert(&mut self, id: i32) {
+        match self {
+            Self::Dense(bits) => bits[id as usize / 64] |= 1 << (id % 64),
+            Self::Sparse(ids) => {
+                ids.insert(id);
+            }
+        }
+    }
 }
 
 /// Union of clipped, half-open cell rectangles.
@@ -897,6 +948,8 @@ impl<'a> Engine<'a> {
             sh,
             grid_size,
             atlas_width,
+            atlas_padding: i64::from(padding),
+            atlas_stride: i64::from(atlas_size) + i64::from(spacing),
             seed: int(li, "seed", 0),
         })
     }
@@ -959,57 +1012,64 @@ impl<'a> Engine<'a> {
         }
         killed
     }
-    fn relevant(&self, r: &Rule, x: i32, y: i32) -> bool {
-        for &v in &r.pattern {
-            if v > 0 && v != 1000001 {
-                let Some(areas) = self.areas.get(&v) else {
-                    return false;
-                };
-                let rad = if r.size == 1 { 0 } else { r.size / 2 };
-                if ![
-                    (x - rad, y - rad),
-                    (x + rad, y - rad),
-                    (x + rad, y + rad),
-                    (x - rad, y + rad),
-                ]
-                .iter()
-                .any(|(a, b)| areas.contains(&(a / 10 + (b / 10) * 10000)))
-                {
-                    return false;
-                }
-            }
+    // Bind each distinct positive requirement once. No source bucket means
+    // this rule cannot generate tiles, even when rebuilding a partial region.
+    fn required_areas(&self, r: &Rule) -> Option<Vec<&BTreeSet<i32>>> {
+        let mut values: Vec<_> = r
+            .pattern
+            .iter()
+            .map(|entry| entry[2])
+            .chain(std::iter::once(r.center))
+            .filter(|&p| p > 0 && p != 1000001)
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        values.into_iter().map(|v| self.areas.get(&v)).collect()
+    }
+    fn relevant(required: &[&BTreeSet<i32>], rad: i32, x: i32, y: i32) -> bool {
+        if required.is_empty() {
+            return true;
         }
-        true
+        let left = (x - rad) / 10;
+        let right = (x + rad) / 10;
+        let top = (y - rad) / 10 * 10000;
+        let bottom = (y + rad) / 10 * 10000;
+        required.iter().all(|areas| {
+            areas.contains(&(top + left))
+                || (left != right && areas.contains(&(top + right)))
+                || (top != bottom
+                    && (areas.contains(&(bottom + left))
+                        || (left != right && areas.contains(&(bottom + right)))))
+        })
+    }
+    fn matches_value(&self, r: &Rule, sx: i32, sy: i32, p: i32) -> bool {
+        let v = if sx >= 0 && sy >= 0 && sx < self.sw && sy < self.sh {
+            self.grid.get(sx + sy * self.sw)
+        } else {
+            match r.outside {
+                Some(v) => v,
+                None => return false,
+            }
+        };
+        let equal = if p.abs() == 1000001 {
+            v != 0
+        } else if p.abs() > 999 {
+            self.groups
+                .get(&v)
+                .is_some_and(|g| *g == p.abs() / 1000 - 1)
+        } else {
+            v == p.abs()
+        };
+        (p > 0) == equal
     }
     fn matches(&self, r: &Rule, x: i32, y: i32, flips: i32) -> bool {
-        for py in 0..r.size {
-            for px in 0..r.size {
-                let p = r.pattern[(px + py * r.size) as usize];
-                if p == 0 {
-                    continue;
-                }
-                let sx = x + (px - r.size / 2) * if flips & 1 == 0 { 1 } else { -1 };
-                let sy = y + (py - r.size / 2) * if flips & 2 == 0 { 1 } else { -1 };
-                let v = if sx >= 0 && sy >= 0 && sx < self.sw && sy < self.sh {
-                    self.grid.get(sx + sy * self.sw)
-                } else {
-                    match r.json["outOfBoundsValue"].as_i64() {
-                        Some(v) => v as i32,
-                        None => return false,
-                    }
-                };
-                let equal = if p.abs() == 1000001 {
-                    v != 0
-                } else if p.abs() > 999 {
-                    self.groups
-                        .get(&v)
-                        .is_some_and(|g| *g == p.abs() / 1000 - 1)
-                } else {
-                    v == p.abs()
-                };
-                if (p > 0) != equal {
-                    return false;
-                }
+        let dx = if flips & 1 == 0 { 1 } else { -1 };
+        let dy = if flips & 2 == 0 { 1 } else { -1 };
+        for &[px, py, p] in &r.pattern {
+            let sx = x + px * dx;
+            let sy = y + py * dy;
+            if !self.matches_value(r, sx, sy, p) {
+                return false;
             }
         }
         true
@@ -1084,7 +1144,7 @@ impl<'a> Engine<'a> {
             }
         }
         let mut output = Vec::with_capacity(self.rules.len());
-        let mut locked = BTreeSet::new();
+        let mut locked = CellLocks::new(area.is_none(), (self.width * self.height) as usize);
         let opaque = self.atlas["cachedPixelData"]["opaqueTiles"]
             .as_str()
             .unwrap_or("")
@@ -1092,6 +1152,14 @@ impl<'a> Engine<'a> {
         for r in &self.rules {
             let mut cells = preserved.remove(&r.uid).unwrap_or_default();
             let j = r.json;
+            let chance = float(j, "chance", 1.);
+            let Some(required) = self
+                .required_areas(r)
+                .filter(|_| !r.rects.is_empty() && chance > 0.)
+            else {
+                output.push(cells);
+                continue;
+            };
             let xm = int(j, "xModulo", 1);
             let ym = int(j, "yModulo", 1);
             let x_offset = int(j, "xOffset", 0).rem_euclid(xm);
@@ -1102,10 +1170,9 @@ impl<'a> Engine<'a> {
                 "Vertical" if ym == 1 => "Horizontal",
                 mode => mode,
             };
-            let chance = float(j, "chance", 1.);
             let perlin_active = flag(j, "perlinActive", false);
             let break_on_match = flag(j, "breakOnMatch", false);
-            let lock_on_opaque = float(j, "alpha", 1.) >= 1.
+            let lock_on_opaque = r.alpha >= 1.
                 && [
                     "tileXOffset",
                     "tileYOffset",
@@ -1117,26 +1184,28 @@ impl<'a> Engine<'a> {
                 .iter()
                 .all(|k| int(j, k, 0) == 0);
             for (y, span) in region.spans() {
+                if checker != "Vertical" && (y - y_offset) % ym != 0 {
+                    continue;
+                }
                 for x in span {
                     let id = x + y * self.width;
-                    if locked.contains(&id)
+                    if locked.contains(id)
                         || killed.contains(&(x, y))
-                        || r.rects.is_empty()
-                        || !self.relevant(r, x, y)
+                        // The center is invariant under all four flips.
+                        || (r.center != 0 && !self.matches_value(r,x,y,r.center))
+                        || !Self::relevant(&required, r.size / 2, x, y)
                     {
                         continue;
                     }
-                    if (checker != "Vertical" && (y - y_offset) % ym != 0)
-                        || (checker == "Vertical" && (y + (x / xm) % 2) % ym != 0)
+                    if (checker == "Vertical" && (y + (x / xm) % 2) % ym != 0)
                         || (checker != "Horizontal" && (x - x_offset) % xm != 0)
                         || (checker == "Horizontal" && (x + (y / ym) % 2) % xm != 0)
                     {
                         continue;
                     }
-                    if chance <= 0.
-                        || (chance < 1.
-                            && noise::random(self.seed as f64 + r.uid as f64, x, y, 100) as f64
-                                >= chance * 100.)
+                    if chance < 1.
+                        && noise::random(self.seed as f64 + r.uid as f64, x, y, 100) as f64
+                            >= chance * 100.
                     {
                         continue;
                     }
@@ -1180,24 +1249,26 @@ impl<'a> Engine<'a> {
         let rect =
             &r.rects[noise::random(seed + flips as f64, x, y, r.rects.len() as i32) as usize];
         let ids = rect.iter().flatten().copied();
-        let left = ids.clone().map(|t| t % self.atlas_width).min().unwrap_or(0);
-        let right = ids.clone().map(|t| t % self.atlas_width).max().unwrap_or(0);
-        let top = ids.clone().map(|t| t / self.atlas_width).min().unwrap_or(0);
-        let bottom = ids.clone().map(|t| t / self.atlas_width).max().unwrap_or(0);
+        // Single-tile rules have no stamp bounds or pivot to compute.
+        let (left, right, top, bottom) = if r.stamp {
+            ids.clone()
+                .fold((i32::MAX, 0, i32::MAX, 0), |(l, r, t, b), tid| {
+                    let tx = tid % self.atlas_width;
+                    let ty = tid / self.atlas_width;
+                    (l.min(tx), r.max(tx), t.min(ty), b.max(ty))
+                })
+        } else {
+            (0, 0, 0, 0)
+        };
         let dx = if flips & 1 == 0 { 1_i64 } else { -1_i64 };
         let dy = if flips & 2 == 0 { 1_i64 } else { -1_i64 };
         let [random_x, random_y] = r.random_span;
-        let ox = (i64::from(int(j, "tileXOffset", 0))
-            + i64::from(noise::random(seed + f64::from(flips), x, y, random_x))
-            + i64::from(int(j, "tileRandomXMin", 0)))
+        let ox = (r.tile_offset[0]
+            + i64::from(noise::random(seed + f64::from(flips), x, y, random_x)))
             * dx;
-        let oy = (i64::from(int(j, "tileYOffset", 0))
-            + i64::from(noise::random(seed + 1., x, y, random_y))
-            + i64::from(int(j, "tileRandomYMin", 0)))
-            * dy;
-        let padding = i64::from(int(self.atlas, "padding", 0));
-        let stride = i64::from(int(self.atlas, "tileGridSize", 16))
-            + i64::from(int(self.atlas, "spacing", 0));
+        let oy = (r.tile_offset[1] + i64::from(noise::random(seed + 1., x, y, random_y))) * dy;
+        let padding = self.atlas_padding;
+        let stride = self.atlas_stride;
         let grid = i64::from(self.grid_size);
         let coordinate = |value| {
             i32::try_from(value)
@@ -1206,14 +1277,14 @@ impl<'a> Engine<'a> {
         for tid in ids {
             let tx = tid % self.atlas_width;
             let ty = tid / self.atlas_width;
-            let sx = if j["tileMode"] == "Stamp" {
+            let sx = if r.stamp {
                 ((tx - left) as f64 - float(j, "pivotX", 0.) * (right - left) as f64
                     + float(self.ld, "tilePivotX", 0.))
                     * self.grid_size as f64
             } else {
                 0.
             };
-            let sy = if j["tileMode"] == "Stamp" {
+            let sy = if r.stamp {
                 ((ty - top) as f64 - float(j, "pivotY", 0.) * (bottom - top) as f64
                     + float(self.ld, "tilePivotY", 0.))
                     * self.grid_size as f64
@@ -1230,7 +1301,7 @@ impl<'a> Engine<'a> {
             ];
             out.push(json!({
                 "px":px,"src":src,"f":flips,"t":tid,"d":[r.uid,x+y*self.width],
-                "a":number(float(j,"alpha",1.))
+                "a":number(r.alpha)
             }));
         }
         Ok(())

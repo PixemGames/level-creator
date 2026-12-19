@@ -27,6 +27,9 @@ fn js_i32(n: f64) -> i32 {
     n.trunc().rem_euclid(4294967296.) as u32 as i32
 }
 pub(super) fn random(seed: f64, x: i32, y: i32, max: i32) -> i32 {
+    if max == 1 {
+        return 0;
+    }
     let h = js_i32(seed + x as f64 * 374761393. + y as f64 * 668265263.);
     let h = js_i32((h ^ (h >> 13)) as f64 * 1274126177.);
     (h ^ (h >> 16)) % max
