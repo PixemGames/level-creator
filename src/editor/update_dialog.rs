@@ -71,31 +71,8 @@ fn download(dialog: &mut Dialog, ctx: &egui::Context) {
         .download(token, move || ctx.request_repaint());
 }
 
-fn update_button(ui: &mut egui::Ui, button: egui::Button<'_>, primary: bool) -> egui::Response {
-    ui.scope(|ui| {
-        let (fill, hover) = if primary {
-            (
-                Color32::from_rgb(227, 77, 0),
-                Color32::from_rgb(255, 93, 74),
-            )
-        } else {
-            (theme::LIGHT, Color32::from_rgb(115, 127, 157))
-        };
-        let widgets = &mut ui.visuals_mut().widgets;
-        widgets.inactive.weak_bg_fill = fill;
-        widgets.hovered.weak_bg_fill = hover;
-        widgets.active.weak_bg_fill = hover;
-        source_controls::add_sized_button(ui, [0., 32.], button.corner_radius(2))
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-    })
-    .inner
-}
-
-fn action_button(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
-    let label = RichText::new(locale::tr(ui, label))
-        .font(theme::TextRole::FormValue.font())
-        .color(Color32::WHITE);
-    update_button(ui, egui::Button::new(label), primary)
+fn banner_button(ui: &mut egui::Ui, button: egui::Button<'_>) -> egui::Response {
+    source_controls::colored_button(ui, [0., 32.], button.corner_radius(2), theme::LIGHT)
 }
 
 impl EditorApp {
@@ -250,9 +227,7 @@ impl EditorApp {
                         let title = RichText::new(title)
                             .font(theme::TextRole::NoticeTitle.font())
                             .color(color);
-                        if update_button(ui, egui::Button::image_and_text(icon, title), false)
-                            .clicked()
-                        {
+                        if banner_button(ui, egui::Button::image_and_text(icon, title)).clicked() {
                             match snapshot {
                                 State::Available(_) => {
                                     download(&mut dialog, ctx);
@@ -264,7 +239,15 @@ impl EditorApp {
                         }
                         if version.is_some()
                             && !dialog.updater.busy()
-                            && action_button(ui, "×", false).clicked()
+                            && banner_button(
+                                ui,
+                                egui::Button::new(
+                                    RichText::new("×")
+                                        .font(theme::TextRole::FormValue.font())
+                                        .color(Color32::WHITE),
+                                ),
+                            )
+                            .clicked()
                         {
                             dialog.ignored = version;
                         }
@@ -272,46 +255,13 @@ impl EditorApp {
                 });
         }
         if dialog.open {
-            let screen = ctx.content_rect();
-            let width = (screen.width() - 24.).clamp(120., 520.);
-            let modal = egui::Modal::new(id().with("dialog"))
-                .frame(project_dialogs::dialog_frame(0).stroke(Stroke::new(1_f32, theme::LIGHT)))
-                .backdrop_color(Color32::from_black_alpha(140))
-                .show(ctx, |ui| {
-                    ui.set_width(width);
-                    ui.set_max_height((screen.height() - 24.).max(0.));
-                    let body_spacing = ui.spacing().item_spacing.y;
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    project_dialogs::dialog_title(ui, "Level Editor updates", width, theme::LIGHT);
-                    ui.spacing_mut().scroll = source_controls::scroll_style();
-                    let visuals = source_controls::scroll_visuals(ui);
-                    egui::ScrollArea::vertical()
-                        .min_scrolled_height(0.)
-                        .show(ui, |ui| {
-                            *ui.visuals_mut() = visuals;
-                            egui::Frame::new()
-                                .inner_margin(egui::Margin::symmetric(
-                                    project_dialogs::DIALOG_SIDE_PADDING,
-                                    16,
-                                ))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = body_spacing;
-                                    ui.style_mut().text_styles.insert(
-                                        egui::TextStyle::Body,
-                                        theme::TextRole::DialogBody.font(),
-                                    );
-                                    self.update_dialog_body(
-                                        ui,
-                                        &mut dialog,
-                                        &snapshot,
-                                        &mut install,
-                                    )
-                                })
-                                .inner
-                        })
-                        .inner
-                });
+            let modal = project_dialogs::show_dialog(
+                ctx,
+                id().with("dialog"),
+                "Level Editor updates",
+                520.,
+                |ui| self.update_dialog_body(ui, &mut dialog, &snapshot, &mut install),
+            );
             if modal.inner || modal.should_close() {
                 dialog.open = false;
             }
@@ -470,24 +420,28 @@ impl EditorApp {
             let retry_install =
                 matches!(snapshot, State::Failed(_)) && dialog.updater.has_prepared_update();
             match snapshot {
-                State::Available(_) if action_button(ui, "Download update", true).clicked() => {
+                State::Available(_)
+                    if project_dialogs::action(ui, "Download update", true).clicked() =>
+                {
                     download(dialog, &ctx);
                 }
                 State::Ready(_)
-                    if action_button(ui, "Install update and restart", true).clicked() =>
+                    if project_dialogs::action(ui, "Install update and restart", true)
+                        .clicked() =>
                 {
                     *install = true;
                 }
                 State::Failed(_)
-                    if retry_install && action_button(ui, "Retry installation", true).clicked() =>
+                    if retry_install
+                        && project_dialogs::action(ui, "Retry installation", true).clicked() =>
                 {
                     *install = true;
                 }
-                State::Checking if action_button(ui, "Cancel check", false).clicked() => {
+                State::Checking if project_dialogs::action(ui, "Cancel check", false).clicked() => {
                     dialog.updater.cancel();
                 }
                 State::Downloading { .. }
-                    if action_button(ui, "Cancel download", false).clicked() =>
+                    if project_dialogs::action(ui, "Cancel download", false).clicked() =>
                 {
                     dialog.updater.cancel();
                 }
@@ -501,11 +455,11 @@ impl EditorApp {
                 };
                 let primary =
                     !matches!(snapshot, State::Available(_) | State::Ready(_)) && !retry_install;
-                if action_button(ui, label, primary).clicked() {
+                if project_dialogs::action(ui, label, primary).clicked() {
                     check(dialog, &ctx);
                 }
             });
-            action_button(ui, "Close", false).clicked()
+            project_dialogs::action(ui, "Close", false).clicked()
         })
         .inner
     }
@@ -615,6 +569,33 @@ mod tests {
             }],
         )
     }
+    #[test]
+    fn localized_update_actions_use_the_common_dialog_button_size() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        locale::set(&ctx, locale::Language::SimplifiedChinese);
+        let mut app = EditorApp::empty();
+        {
+            let shared = state(&ctx);
+            let mut dialog = shared.lock().unwrap();
+            dialog.open = true;
+            dialog.updater.state = State::Current("0.1.1".into());
+        }
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        for (label, fill) in [("检查更新", theme::button::PRIMARY), ("关闭", theme::LIGHT)] {
+            let at = center(&output, label);
+            assert!(
+                output.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(r) if r.fill == fill && r.rect.contains(at)
+                        && r.rect.size() == egui::vec2(112., 34.)
+                )),
+                "wrong button size for {label}"
+            );
+        }
+    }
+
     #[test]
     fn releases_link_uses_a_shared_underline_and_opens_the_release_page() {
         let ctx = egui::Context::default();

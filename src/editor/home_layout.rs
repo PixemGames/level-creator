@@ -68,13 +68,11 @@ fn button(
         },
         egui::FontFamily::Proportional,
     );
-    let response = panels::source_controls::add_sized_button(
+    let response = panels::source_controls::colored_button(
         ui,
         [width, 38.],
-        egui::Button::new("")
-            .fill(color)
-            .stroke(Stroke::NONE)
-            .corner_radius(2),
+        egui::Button::new("").corner_radius(2).stroke(Stroke::NONE),
+        color,
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
@@ -127,10 +125,10 @@ fn left_button(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
     });
     let fill = if response.hovered() {
-        if color == theme::MEDIUM {
-            theme::LIGHT
-        } else {
+        if color == PIXEM_TEAL {
             color.gamma_multiply(1.25)
+        } else {
+            theme::button::hover(color)
         }
     } else {
         color
@@ -151,10 +149,11 @@ fn left_button(
 }
 
 fn matches_search(text: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
     let text = text.to_lowercase();
-    query
-        .split_whitespace()
-        .all(|word| text.contains(&word.to_lowercase()))
+    query.split_whitespace().all(|word| text.contains(word))
 }
 
 fn path_job(
@@ -226,20 +225,6 @@ fn path_job(
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job
-}
-
-fn scrollbar(ui: &mut egui::Ui, width: f32) {
-    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    ui.spacing_mut().scroll.bar_width = width;
-    ui.spacing_mut().scroll.bar_inner_margin = 0.;
-    ui.spacing_mut().scroll.bar_outer_margin = 0.;
-    ui.visuals_mut().extreme_bg_color = theme::MEDIUM;
-    ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(115, 127, 157);
-    ui.visuals_mut().widgets.hovered.bg_fill = theme::TEXT;
-    ui.visuals_mut().widgets.active.bg_fill = theme::TEXT;
-    ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::ZERO;
-    ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::ZERO;
-    ui.visuals_mut().widgets.active.corner_radius = egui::CornerRadius::ZERO;
 }
 
 impl EditorApp {
@@ -380,9 +365,9 @@ impl EditorApp {
             let import_label = locale::tr(ui, "Import");
             let import_width = 47. + ui.fonts_mut(|fonts| fonts.layout_no_wrap(import_label.into(), import_font, Color32::WHITE).size().x);
             let flexible=(ui.available_width()-import_width-41.-if fullscreen {41.+2.} else {0.}-8.)/3.;
-            if button(ui,flexible,egui::include_image!("../../assets/icons/tutorial.svg"),"Examples",Color32::from_rgb(73,141,85)).action_tooltip(locale::tr(ui, "These examples showcase various functionalities from LDtk editor, including auto-layer rules and entities.")).clicked() { hide = !hide; }
-            if button(ui,flexible,egui::include_image!("../../assets/icons/new.svg"),"New",Color32::from_rgb(227,77,0)).clicked() { action=Some(Action::New); }
-            if button(ui,flexible,egui::include_image!("../../assets/icons/open.svg"),"Load",Color32::from_rgb(227,77,0)).clicked() { action=Some(Action::Browse); }
+            if button(ui,flexible,egui::include_image!("../../assets/icons/tutorial.svg"),"Examples",theme::button::GUIDE).action_tooltip(locale::tr(ui, "These examples showcase various functionalities from LDtk editor, including auto-layer rules and entities.")).clicked() { hide = !hide; }
+            if button(ui,flexible,egui::include_image!("../../assets/icons/new.svg"),"New",theme::button::PRIMARY).clicked() { action=Some(Action::New); }
+            if button(ui,flexible,egui::include_image!("../../assets/icons/open.svg"),"Load",theme::button::PRIMARY).clicked() { action=Some(Action::Browse); }
             let import=button(ui,import_width,egui::include_image!("../../assets/icons/open.svg"),"Import",theme::LIGHT);
             egui::Popup::menu(&import)
                 .frame(panels::source_controls::context_menu_frame(ui.style()))
@@ -405,105 +390,8 @@ impl EditorApp {
             self.settings
                 .set_ui_state_int("HideSamplesOnHome", None, i64::from(hide));
         }
-        let search_id = egui::Id::new("source-home-search");
-        let search_input = search_id.with("input");
-        let mut search = ctx
-            .data_mut(|data| data.get_temp::<String>(search_id))
-            .unwrap_or_default();
-        let search_was_focused = ctx.memory(|mem| {
-            mem.top_modal_layer().is_none()
-                && (mem.has_focus(search_input) || mem.had_focus_last_frame(search_input))
-        });
-        if search_was_focused
-            && ctx.input_mut(|input| {
-                input.focused && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-            })
-        {
-            search.clear();
-            ctx.memory_mut(|mem| mem.request_focus(search_input));
-        }
-        let search_glow = ui.painter().add(egui::Shape::Noop);
-        let search_frame = ui.painter().add(egui::Shape::Noop);
-        let cursor_stroke = ui.visuals().text_cursor.stroke;
-        ui.visuals_mut().text_cursor.stroke = Stroke::new(1_f32, Color32::WHITE);
-        let search_response = ui.add_sized(
-            [ui.available_width(), 33.],
-            panels::source_controls::form_text_box(&mut search)
-                .id(search_input)
-                .font(FontId::proportional(14.667))
-                .text_color(Color32::WHITE)
-                .hint_text(
-                    RichText::new(locale::tr(&ui, "Search..."))
-                        .color(Color32::from_rgb(117, 117, 117)),
-                )
-                .frame(false)
-                .margin(egui::Margin {
-                    left: 29,
-                    right: 36,
-                    top: 8,
-                    bottom: 8,
-                }),
-        );
-        ui.visuals_mut().text_cursor.stroke = cursor_stroke;
-        if search_response.has_focus() {
-            ui.painter().set(
-                search_glow,
-                egui::epaint::Shadow {
-                    offset: [0, 0],
-                    blur: 4,
-                    spread: 0,
-                    color: Color32::from_rgb(227, 77, 0),
-                }
-                .as_shape(search_response.rect, 16.),
-            );
-        }
-        ui.painter().set(
-            search_frame,
-            egui::epaint::RectShape::new(
-                search_response.rect,
-                16,
-                theme::DARK,
-                Stroke::new(
-                    1_f32,
-                    if search_response.has_focus() {
-                        theme::ACCENT
-                    } else {
-                        theme::LIGHT
-                    },
-                ),
-                egui::StrokeKind::Inside,
-            ),
-        );
-        egui::Image::new(egui::include_image!("../../assets/icons/search.svg")).paint_at(
-            &ui,
-            Rect::from_center_size(
-                search_response.rect.left_center() + egui::vec2(17., 0.),
-                Vec2::splat(16.),
-            ),
-        );
-        if !search.is_empty() {
-            let icon_size = 19.;
-            let rect = Rect::from_center_size(
-                search_response.rect.right_center() - egui::vec2(12. + icon_size * 0.5, 0.),
-                egui::vec2(icon_size, search_response.rect.height()),
-            );
-            let clear = ui
-                .interact(rect, search_id.with("clear"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .action_tooltip(locale::tr(&ui, "Clear"));
-            if clear.clicked() {
-                search.clear();
-                ctx.request_repaint();
-            } else {
-                egui::Image::new(egui::include_image!("../../assets/icons/clear.svg"))
-                    .tint(Color32::WHITE.gamma_multiply(if clear.hovered() { 1. } else { 0.5 }))
-                    .paint_at(
-                        &ui,
-                        Rect::from_center_size(rect.center(), Vec2::splat(icon_size)),
-                    );
-            }
-        }
-        ctx.data_mut(|data| data.insert_temp(search_id, search.clone()));
+        let width = ui.available_width();
+        let search = panels::source_controls::SearchBox::Home.show(&mut ui, width);
         let list_rect = Rect::from_min_max(ui.cursor().min, files.max);
         let column_width = (list_rect.width() - 8.) * 0.5;
         for (index, entries) in [&recent, &directories].into_iter().enumerate() {
@@ -686,12 +574,14 @@ impl EditorApp {
                         bottom: 8,
                     })
                     .show(ui, |ui| {
-                        scrollbar(ui, 15.);
+                        let content_visuals = panels::source_controls::scroll_visuals(ui);
+                        ui.spacing_mut().scroll.bar_width = 15.;
                         egui::ScrollArea::horizontal()
                             .id_salt("source-home-samples")
                             .auto_shrink([false, true])
                             .max_height(148.)
                             .show(ui, |ui| {
+                                *ui.visuals_mut() = content_visuals;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.;
                                     let samples = ctx.data_mut(|data| {
@@ -872,12 +762,13 @@ impl EditorApp {
             return;
         }
         let mut content = child(ui, rect.shrink(4.), "source-recent-inner");
-        scrollbar(&mut content, 10.);
+        let content_visuals = panels::source_controls::scroll_visuals(&mut content);
         egui::ScrollArea::vertical()
             .id_salt(if files { "files" } else { "folders" })
             .auto_shrink([false, false])
             .max_height(rect.height() - 8.)
             .show(&mut content, |ui| {
+                *ui.visuals_mut() = content_visuals;
                 ui.spacing_mut().item_spacing.y = 0.;
                 if show_title {
                     ui.add_space(3.);
@@ -950,27 +841,13 @@ impl EditorApp {
                         egui::pos2(row.right() - 26., row.top() + padding_y),
                         egui::pos2(row.right() - 8., row.bottom() - padding_y),
                     );
-                    let menu_response = ui
-                        .interact(
-                            menu_rect,
-                            ui.id().with(("recent-context", &path)),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().rect(
+                    let menu_response = ui.interact(
                         menu_rect,
-                        2.,
-                        Color32::from_black_alpha(if menu_response.hovered() { 128 } else { 26 }),
-                        Stroke::new(1_f32, Color32::from_black_alpha(51)),
-                        egui::StrokeKind::Inside,
+                        ui.id().with(("recent-context", &path)),
+                        Sense::click(),
                     );
-                    egui::Image::new(egui::include_image!("../../assets/icons/contextMenu.svg"))
-                        .paint_at(
-                            ui,
-                            Rect::from_center_size(menu_rect.center(), egui::vec2(14.667, 24.933)),
-                        );
                     let menu_frame = panels::source_controls::context_menu_frame(ui.style());
-                    egui::Popup::menu(&menu_response)
+                    let menu = egui::Popup::menu(&menu_response)
                         .frame(menu_frame)
                         .show(|ui| self.recent_path_menu(ui, &path, files, forced));
                     let mut text_right = menu_rect.left() - 8.;
@@ -1061,9 +938,15 @@ impl EditorApp {
                             }
                         }
                     }
-                    egui::Popup::context_menu(&response)
+                    let context = egui::Popup::context_menu(&response)
                         .frame(menu_frame)
                         .show(|ui| self.recent_path_menu(ui, &path, files, forced));
+                    panels::source_controls::menu_trigger(
+                        ui,
+                        menu_response,
+                        menu.is_some() || context.is_some(),
+                        "More actions",
+                    );
                 }
             });
     }
@@ -1078,7 +961,7 @@ impl EditorApp {
             40.,
             egui::include_image!("../../assets/icons/love.svg"),
             "Support my work",
-            Color32::from_rgb(42, 115, 171),
+            theme::button::BLUE,
         );
         panels::source_controls::decorate(ui, &support);
         if support.clicked() {
@@ -1241,18 +1124,17 @@ impl EditorApp {
                         ui.spacing_mut().item_spacing.x = gap;
                         for (index, (text, url)) in buttons.into_iter().enumerate() {
                             let fill = if index == 0 {
-                                Color32::from_rgb(227, 77, 0)
+                                theme::button::PRIMARY
                             } else {
-                                Color32::from_rgb(42, 115, 171)
+                                theme::button::BLUE
                             };
-                            let button = egui::Button::new(text)
-                                .fill(fill)
-                                .corner_radius(0)
-                                .stroke(Stroke::NONE);
-                            if panels::source_controls::add_sized_button(
+                            if panels::source_controls::colored_button(
                                 ui,
                                 [button_width, button_height],
-                                button,
+                                egui::Button::new(text)
+                                    .corner_radius(0)
+                                    .stroke(Stroke::NONE),
+                                fill,
                             )
                             .clicked()
                             {
@@ -1543,7 +1425,7 @@ mod tests {
                 .shapes
                 .iter()
                 .any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
-            if r.fill==Color32::from_rgb(227,77,0) && r.blur_width>0.)),
+            if r.fill==theme::button::PRIMARY && r.blur_width>0.)),
             "focused search needs the source orange glow"
         );
         let output = home_frame(
@@ -1696,7 +1578,11 @@ mod tests {
         app.settings.set_ui_state_int("HideSamplesOnHome", None, 1);
         let search = text_rect(&home_frame(&mut app, &ctx, vec![]), "Search...");
         click(&mut app, &ctx, search.center());
-        let filtered = home_frame(&mut app, &ctx, vec![egui::Event::Text("Needle".into())]);
+        let filtered = home_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("  lDtk   NEEdle  ".into())],
+        );
         text_rect(&filtered, "Needle");
         assert!(!filtered.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text)
@@ -2104,6 +1990,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         let mut app = EditorApp::empty();
+        ctx.style_mut(|style| style.animation_time = 0.);
         for (language, entrance, github, website) in [
             (
                 locale::Language::English,
@@ -2130,11 +2017,27 @@ mod tests {
             );
             home_frame(&mut app, &ctx, vec![]);
             let dialog = home_frame(&mut app, &ctx, vec![]);
-            for (label, url) in [
-                (github, "https://github.com/bugs1111/leveleditor"),
-                (website, "https://pixem.games"),
+            for (label, url, hover) in [
+                (
+                    github,
+                    "https://github.com/bugs1111/leveleditor",
+                    Color32::from_rgb(255, 93, 74),
+                ),
+                (
+                    website,
+                    "https://pixem.games",
+                    Color32::from_rgb(52, 143, 213),
+                ),
             ] {
-                let click = click(&mut app, &ctx, text_rect(&dialog, label).center());
+                let point = text_rect(&dialog, label).center();
+                let hovered = home_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(point)]);
+                assert!(
+                    hovered.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Rect(r) if r.fill == hover && r.rect.contains(point)
+                    )),
+                    "missing hover feedback for {label}"
+                );
+                let click = click(&mut app, &ctx, point);
                 assert!(click.platform_output.commands.iter().any(|cmd|
                     matches!(cmd, egui::OutputCommand::OpenUrl(link) if link.url == url && link.new_tab)
                 ));

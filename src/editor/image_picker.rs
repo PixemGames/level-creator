@@ -70,7 +70,7 @@ impl EditorApp {
         images.sort_by_cached_key(|path| (file_label(path).to_lowercase(), path.clone()));
         images.dedup();
         let mut change = None;
-        let orange = Color32::from_rgb(235, 78, 0);
+        let orange = theme::button::PRIMARY;
         let dark = ui.visuals().widgets.inactive.bg_fill;
         let field_width = ui.available_width();
         ui.horizontal(|ui| {
@@ -110,23 +110,20 @@ impl EditorApp {
                 .scope(|ui| {
                     let fill = if empty {
                         let rect = Rect::from_min_size(ui.next_widget_position(), size);
-                        if ui.is_enabled() && ui.rect_contains_pointer(rect) {
-                            Color32::from_rgb(115, 127, 157)
-                        } else {
+                        if !ui.is_enabled() || !ui.rect_contains_pointer(rect) {
                             ui.multiply_opacity(0.6);
-                            theme::LIGHT
                         }
+                        theme::LIGHT
                     } else if current.as_ref().is_some_and(|path| !path.is_file()) {
                         Color32::DARK_RED
                     } else {
                         orange
                     };
-                    source_controls::add_sized_button(
+                    source_controls::colored_button(
                         ui,
                         size,
-                        egui::Button::new(RichText::new(label).color(Color32::WHITE))
-                            .truncate()
-                            .fill(fill),
+                        egui::Button::new(RichText::new(label).color(Color32::WHITE)).truncate(),
+                        fill,
                     )
                 })
                 .inner;

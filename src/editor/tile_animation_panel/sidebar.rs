@@ -63,7 +63,7 @@ pub(super) fn show(
                         let base = a.base_tile_id;
                         let label =
                             locale::format(ui, "Base tile #{id}", &[("id", &base.to_string())]);
-                        if !label.to_lowercase().contains(&filter) {
+                        if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
                             continue;
                         }
                         matches += 1;
@@ -222,27 +222,49 @@ fn row_menu(
         }
         ui.close();
     }
-    ui.menu_button(locale::tr(ui, "Set all frame durations"), |ui| {
+    source_controls::context_submenu(ui, "Set all frame durations", |ui| {
         let key = ui.id().with(("all durations", uid, base));
-        let mut ms = ui
-            .data(|d| d.get_temp::<u64>(key))
-            .unwrap_or(a.frames[0].duration_ms);
-        ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(&mut ms).range(1..=u64::MAX));
-            ui.label("ms");
-            if source_controls::button(ui, "Apply").clicked() {
-                if a.frames.iter().any(|f| f.duration_ms != ms) {
-                    let mut updated = a.clone();
-                    updated.frames.iter_mut().for_each(|f| f.duration_ms = ms);
-                    edits.push(Edit::Set(updated));
-                    if state.base == Some(base) {
-                        state.select_frame(state.selected_frame);
-                    }
+        // Both the value and any uncommitted text belong to this opening only.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let (_, opened, mut ms) = ui
+            .data(|d| d.get_temp::<(u64, u64, u64)>(key))
+            .filter(|(last, _, _)| frame <= last + 1)
+            .unwrap_or((frame, frame, a.frames[0].duration_ms));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt((key, opened))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                let entered = source_controls::number_input_sized(
+                    ui,
+                    "ms",
+                    &ms.to_string(),
+                    source_controls::NumberStyle::IntegerSlider {
+                        min: 1.,
+                        max: u64::MAX as f64,
+                        speed: 1.,
+                        placeholder: None,
+                    },
+                    84.,
+                );
+                if let Some(value) = entered.and_then(|v| v.parse::<u64>().ok()) {
+                    ms = value.max(1);
                 }
-                ui.close();
-            }
-        });
-        ui.data_mut(|d| d.insert_temp(key, ms));
+                ui.label(RichText::new("ms").font(theme::TextRole::FormValue.font()));
+                if project_dialogs::action_with_width(ui, "Apply", true, 72.).clicked() {
+                    if a.frames.iter().any(|f| f.duration_ms != ms) {
+                        let mut updated = a.clone();
+                        updated.frames.iter_mut().for_each(|f| f.duration_ms = ms);
+                        edits.push(Edit::Set(updated));
+                        if state.base == Some(base) {
+                            state.select_frame(state.selected_frame);
+                        }
+                    }
+                    ui.close();
+                }
+            },
+        );
+        ui.data_mut(|d| d.insert_temp(key, (frame, opened, ms)));
     });
     if source_controls::context_menu_item(ui, "Delete animation").clicked() {
         edits.push(Edit::Remove(uid, base));

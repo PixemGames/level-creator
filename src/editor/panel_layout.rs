@@ -20,12 +20,13 @@ mod project_panel;
 mod world_level_panel;
 
 const LIST_WIDTH: f32 = 250.;
+const MENU_BUTTON_WIDTH: f32 = 18.;
 const TILESET_LIST_WIDTH: f32 = 300.;
 const FIELD_LIST_WIDTH: f32 = 200.;
 const FIELD_LIST_GAP: f32 = 8.;
 const FIELD_LABEL_WIDTH: f32 = 130.;
-const SOURCE_ORANGE: Color32 = Color32::from_rgb(235, 78, 0);
 use theme::GROUP_BAR;
+use theme::button::PRIMARY as SOURCE_ORANGE;
 fn active_id() -> egui::Id {
     egui::Id::new("source-panel-layout-active")
 }
@@ -191,31 +192,31 @@ fn source_panel_header(
 }
 
 fn orange(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
-    source_controls::add_sized_button(
+    source_controls::colored_button(
         ui,
         size,
         egui::Button::new(RichText::new(locale::tr(ui, label)).color(Color32::WHITE))
-            .fill(SOURCE_ORANGE)
             .corner_radius(2.),
+        SOURCE_ORANGE,
     )
 }
-fn source_menu(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(5., 6.);
-        ui.spacing_mut().interact_size.x = 18.;
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.bg_stroke =
-            Stroke::new(1_f32, Color32::from_black_alpha(45));
-        let response = ui.button(" ");
-        egui::Popup::menu(&response)
-            .frame(source_controls::context_menu_frame(ui.style()))
-            .show(body);
-        for y in [-4., 0., 4.] {
-            ui.painter()
-                .circle_filled(response.rect.center() + egui::vec2(0., y), 1., theme::TEXT);
-        }
+fn menu_button(ui: &mut egui::Ui, size: Option<Vec2>) -> egui::Response {
+    let size = size.unwrap_or_else(|| {
+        egui::vec2(
+            MENU_BUTTON_WIDTH,
+            ui.text_style_height(&egui::TextStyle::Button) + 12.,
+        )
     });
+    ui.allocate_response(size, Sense::click())
+}
+
+fn source_menu(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    let button = menu_button(ui, None);
+    let open = egui::Popup::menu(&button)
+        .frame(source_controls::context_menu_frame(ui.style()))
+        .show(body)
+        .is_some();
+    source_controls::menu_trigger(ui, button, open, "More actions");
 }
 
 pub(in crate::app) fn source_definition_menu(
@@ -224,26 +225,8 @@ pub(in crate::app) fn source_definition_menu(
     row: &egui::Response,
     body: impl FnMut(&mut egui::Ui),
 ) {
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(5., 6.);
-        ui.spacing_mut().interact_size.x = 18.;
-        let fill = if size.is_some() {
-            ui.spacing_mut().button_padding.y = 0.;
-            Color32::from_black_alpha(25)
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = fill;
-        ui.visuals_mut().widgets.inactive.bg_fill = fill;
-        ui.visuals_mut().widgets.inactive.bg_stroke =
-            Stroke::new(1_f32, Color32::from_black_alpha(45));
-        let mut button = egui::Button::new(" ");
-        if let Some(size) = size {
-            button = button.min_size(size);
-        }
-        let response = ui.add(button);
-        row_actions_menu(ui, response, Some(row), egui::RectAlign::BOTTOM_START, body);
-    });
+    let button = menu_button(ui, size);
+    row_actions_menu(ui, button, Some(row), egui::RectAlign::BOTTOM_START, body);
 }
 
 /// Returns true when the button is activated or the row is right-clicked.
@@ -270,23 +253,7 @@ fn row_actions_menu(
             .is_some()
     });
     let open = menu.is_some() || context_open;
-    let icon = if open {
-        egui::include_image!("../../assets/icons/contextMenuOpen.svg")
-    } else {
-        egui::include_image!("../../assets/icons/contextMenu.svg")
-    };
-    egui::Image::new(icon).tint(theme::TEXT).paint_at(
-        ui,
-        Rect::from_center_size(button.rect.center(), Vec2::splat(13.)),
-    );
-    let label = locale::tr(ui, "More actions");
-    button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
-    });
-    if !open {
-        use crate::app::chrome::ActionTooltip as _;
-        button.action_tooltip(label);
-    }
+    source_controls::menu_trigger(ui, button, open, "More actions");
     activated
 }
 fn tint(color: Color32, toward: Color32, ratio: f32) -> Color32 {
@@ -314,30 +281,8 @@ pub(super) fn section(
         .stroke(Stroke::new(1_f32, theme::LIGHT))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.), Sense::click());
+            let (rect, response) = source_controls::disclosure_bar(ui, open, 28., 24.);
             hovered = response.hovered();
-            // The source custom collapse cursor uses zoom-out as its native fallback.
-            let response = response.on_hover_cursor(if open {
-                egui::CursorIcon::ZoomOut
-            } else {
-                egui::CursorIcon::Cell
-            });
-            ui.painter().rect_filled(
-                rect,
-                0.,
-                if hovered {
-                    theme::ACCENT
-                } else if open {
-                    GROUP_BAR
-                } else {
-                    theme::LIGHT
-                },
-            );
-            source_controls::disclosure_icon(open).paint_at(
-                ui,
-                Rect::from_center_size(rect.left_center() + egui::vec2(12., 0.), Vec2::splat(24.)),
-            );
             let ink = if open || hovered {
                 Color32::BLACK
             } else {
@@ -576,7 +521,6 @@ impl EditorApp {
                     .show(ui, |ui| {
                         if panel == Panel::Help {
                             ui.set_height(height);
-                            ui.spacing_mut().scroll = source_controls::scroll_style();
                             let content_visuals = source_controls::scroll_visuals(ui);
                             egui::ScrollArea::both()
                                 .id_salt("source-help-panel")
@@ -672,8 +616,7 @@ impl EditorApp {
                                         ui.ctx()
                                             .data_mut(|data| data.insert_temp(active_id(), true));
                                         if world_panel {
-                                            ui.spacing_mut().scroll =
-                                                source_controls::scroll_style();
+                                            ui.spacing_mut().scroll = theme::scroll_style();
                                             ui.visuals_mut().clip_rect_margin = 0.;
                                             let scroll_height = height - header_height;
                                             // Keep animated scrollbar width inside the fixed panel.
@@ -789,7 +732,6 @@ impl EditorApp {
                                 });
                         };
                         if outer_scroll {
-                            ui.spacing_mut().scroll = source_controls::scroll_style();
                             let content_visuals = source_controls::scroll_visuals(ui);
 
                             let frame_id =

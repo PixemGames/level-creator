@@ -634,7 +634,7 @@ enum ToolbarButtonState {
     Faded,
 }
 
-const CLOSE_TOOLBAR_COLOR: Color32 = Color32::from_rgb(49, 55, 66);
+const CLOSE_TOOLBAR_COLOR: Color32 = theme::button::NEUTRAL;
 
 fn paint_toolbar_icon(ui: &egui::Ui, source: egui::ImageSource<'static>, center: egui::Pos2) {
     let icon_size = Vec2::splat(20.);
@@ -1239,12 +1239,12 @@ impl EditorApp {
                     )
                 });
                 let orange = (
-                    Color32::from_rgb(227, 77, 0),
-                    Color32::from_rgb(255, 93, 74),
+                    theme::button::PRIMARY,
+                    theme::button::hover(theme::button::PRIMARY),
                 );
                 let blue = (
-                    Color32::from_rgb(42, 115, 171),
-                    Color32::from_rgb(52, 143, 213),
+                    theme::button::BLUE,
+                    theme::button::hover(theme::button::BLUE),
                 );
                 for (index, (panel, image, fill, tip, keys)) in [
                     (
@@ -4026,6 +4026,49 @@ mod tests {
         }
         assert!(!app.random_tiles);
         assert_eq!(app.flips, 0);
+    }
+
+    #[test]
+    fn palette_search_clear_restores_rows_and_keeps_the_current_brush() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut project = Project::new();
+        project.add_layer("Palette", "Entities", 16).unwrap();
+        let player = project.add_entity_def("Player", 16, 16).unwrap();
+        project.add_entity_def("Door", 16, 16).unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        app.entity_uid = Some(player);
+        let find = |out: &egui::FullOutput, label| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        };
+        app_frame(&mut app, &ctx, vec![]);
+        let before = app_frame(&mut app, &ctx, vec![]);
+        let hint = find(&before, "Search…").unwrap();
+        let bounds = before
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.contains(hint) && r.rect.height() == 33. => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        app_click(&mut app, &ctx, hint);
+        let filtered = app_frame(&mut app, &ctx, vec![egui::Event::Text("door".into())]);
+        assert!(find(&filtered, "Door").is_some() && find(&filtered, "Player").is_none());
+        app_click(&mut app, &ctx, bounds.right_center() - egui::vec2(21., 0.));
+        let restored = app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(find(&restored, "Search…"), Some(hint));
+        assert!(find(&restored, "Player").is_some());
+        assert_eq!(app.entity_uid, Some(player));
+        assert!(!app.history.can_undo());
     }
 
     #[test]

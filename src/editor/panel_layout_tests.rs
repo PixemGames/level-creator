@@ -592,6 +592,47 @@ fn external_enum_sidebar_reveals_only_shortened_names_on_hover() {
 }
 
 #[test]
+fn definition_search_escape_clears_only_the_filter_before_closing_the_panel() {
+    let mut project = Project::new();
+    let player = project.add_entity_def("Player", 16, 16).unwrap();
+    project.add_entity_def("Door", 16, 16).unwrap();
+    let mut app = EditorApp::empty();
+    app.set_project(project);
+    app.show_panel(Some(Panel::Entities));
+    app.definition_uid = Some(player);
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    draw_select_panel(&mut app, &ctx, vec![]);
+    click_form_label(&mut app, &ctx, "Search…");
+    let filtered = draw_select_panel(&mut app, &ctx, vec![egui::Event::Text("doOr".into())]);
+    let has = |out: &egui::FullOutput, label| {
+        out.shapes
+            .iter()
+            .any(|s| text_center(&s.shape, label).is_some())
+    };
+    assert!(has(&filtered, "Door") && has(&filtered, "doOr"));
+    press_form_keys(&mut app, &ctx, &[Key::Escape]);
+    assert_eq!(app.panel, Some(Panel::Entities));
+    let restored = draw_select_panel(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(has(&restored, "Search…") && !has(&restored, "doOr"));
+    assert_eq!(app.definition_uid, Some(player));
+    assert!(!ctx.wants_keyboard_input());
+    assert!(!app.history.can_undo());
+    press_form_keys(&mut app, &ctx, &[Key::Escape]);
+    assert_eq!(app.panel, None);
+}
+
+#[test]
 fn definition_search_reveals_folded_local_and_external_matches_then_restores_groups() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Values.json");
@@ -603,6 +644,13 @@ fn definition_search_reveals_folded_local_and_external_matches_then_restores_gro
     project
         .update_entity_definition(uid, &json!({"tags":["actors"]}))
         .unwrap();
+    project.add_entity_def("Door", 16, 16).unwrap();
+    for (name, tag) in [("Floor.png", "tiles"), ("Signs.png", "icons")] {
+        let uid = project.add_tileset(Path::new(name), 16, 32, 32).unwrap();
+        project
+            .update_tileset_definition(uid, &json!({"tags":[tag]}))
+            .unwrap();
+    }
     for (name, tag) in [("LocalOak", "trees"), ("LocalFern", "plants")] {
         let uid = project.add_enum_definition(name, &["One"]).unwrap();
         project
@@ -614,6 +662,7 @@ fn definition_search_reveals_folded_local_and_external_matches_then_restores_gro
     app.set_project(project);
     let folds = json!([
         {"id":format!("{iid}_entity_tag_actors"),"val":0},
+        {"id":format!("{iid}_tileset_tag_tiles"),"val":0},
         {"id":format!("{iid}_enum_tag_trees"),"val":0},
         {"id":format!("{iid}_externalEnums_tag_Values.json"),"val":0},
     ]);
@@ -624,6 +673,8 @@ fn definition_search_reveals_folded_local_and_external_matches_then_restores_gro
     for (panel, query, expected, hidden) in [
         (Panel::Entities, "enemy", "Enemy", "No matches"),
         (Panel::Entities, "", "ACTORS", "Enemy"),
+        (Panel::Tilesets, "floor", "Floor", "Signs"),
+        (Panel::Tilesets, "", "TILES", "Floor"),
         (Panel::Enums, "  LOCAL ", "LocalOak", "ImportedValue"),
         (Panel::Enums, "imported", "ImportedValue", "No matches"),
         (Panel::Enums, "missing", "No matches", "LocalFern"),
@@ -645,8 +696,71 @@ fn definition_search_reveals_folded_local_and_external_matches_then_restores_gro
         };
         assert!(visible(expected), "missing {expected} for {query:?}");
         assert!(!visible(hidden), "unexpected {hidden} for {query:?}");
+        if matches!(expected, "Enemy" | "Floor" | "LocalOak") {
+            let center = out
+                .shapes
+                .iter()
+                .find_map(|s| text_center(&s.shape, expected))
+                .unwrap();
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.rect.contains(center)
+                    && r.rect.width() == 320. && r.stroke.color == theme::LIGHT)),
+                "the filtered group for {expected} should fill the inside of the 330 pt sidebar"
+            );
+        }
+        if !query.trim().is_empty() {
+            for heading in ["ACTORS", "TREES", "PLANTS", "UNTAGGED", "TILES", "ICONS"] {
+                assert!(!visible(heading), "unexpected {heading} for {query:?}");
+            }
+        }
         assert_eq!(app.settings.value["uiStates"], folds);
     }
+}
+
+#[test]
+fn single_entity_group_never_hides_rows_behind_a_saved_fold() {
+    let mut project = Project::new();
+    let uid = project.add_entity_def("Player", 16, 16).unwrap();
+    project
+        .update_entity_definition(uid, &json!({"tags":["actors"]}))
+        .unwrap();
+    let iid = text(&project.json, "iid", "").to_owned();
+    let mut app = EditorApp::empty();
+    app.set_project(project);
+    let fold = format!("{iid}_entity_tag_actors");
+    app.settings.set_ui_state_int(&fold, None, 0);
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let out = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.source_sidebar(ui, Panel::Entities, 330., 720.);
+        });
+    });
+    let visible = |label| {
+        out.shapes
+            .iter()
+            .any(|s| text_center(&s.shape, label).is_some())
+    };
+    assert!(visible("Player"));
+    assert!(!visible("ACTORS"));
+    let center = out
+        .shapes
+        .iter()
+        .find_map(|s| text_center(&s.shape, "Player"))
+        .unwrap();
+    assert!(
+        out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect.contains(center)
+            && r.rect.width() == 330. && r.fill == theme::DARK && r.rect.height() > 600.)),
+        "the list frame should fill the sidebar even with just one result"
+    );
+    assert!(
+        out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect.contains(center) && r.rect.width() == 312.)),
+        "the row including its menu should span the list minus both margins"
+    );
+    assert_eq!(app.settings.ui_state_int(&fold, None, 1), 0);
 }
 
 #[test]
@@ -701,6 +815,20 @@ fn entity_sidebars_keep_named_groups_independent_of_the_legacy_untagged_preferen
         ] {
             if let Some(label) = toggle {
                 let pos = center(&out, label).unwrap();
+                let hovered = draw(vec![egui::Event::PointerMoved(pos)]);
+                let cursor = if label == "UNTAGGED" {
+                    egui::CursorIcon::Cell
+                } else {
+                    egui::CursorIcon::ZoomOut
+                };
+                assert_eq!(hovered.platform_output.cursor_icon, cursor);
+                assert!(hovered.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(r) if r.rect.contains(pos) && r.fill == theme::ACCENT)));
+                if label != "UNTAGGED" {
+                    let row = center(&out, "LiteralNull").unwrap();
+                    assert!(hovered.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Rect(r) if r.rect.contains(row) && r.stroke.color == theme::ACCENT)));
+                }
                 for pressed in [true, false] {
                     draw(vec![
                         egui::Event::PointerMoved(pos),
@@ -3183,13 +3311,15 @@ fn escape_closes_anchored_field_type_cards_before_the_entity_panel() {
 fn enum_card_creates_an_array_only_after_selecting_its_enum() {
     let ctx = egui::Context::default();
     theme::configure(&ctx);
+    locale::set(&ctx, locale::Language::SimplifiedChinese);
+    ctx.style_mut(|style| style.animation_time = 0.);
     let mut app = EditorApp::empty();
     let mut project = Project::new();
     let owner = project.add_entity_def("Item", 16, 16).unwrap();
-    project.add_enum_definition("ItemType", &["Gold"]).unwrap();
+    project.add_enum_definition("Delete", &["Gold"]).unwrap();
     app.set_project(project);
     let before = app.project.as_ref().unwrap().json.clone();
-    for label in ["+ ARRAY", "Enum", "ItemType"] {
+    for label in ["+ 数组", "枚举", "Delete"] {
         draw_fields(&mut app, &ctx, owner, vec![]);
         let out = draw_fields(&mut app, &ctx, owner, vec![]);
         let pos = out
@@ -3197,13 +3327,20 @@ fn enum_card_creates_an_array_only_after_selecting_its_enum() {
             .iter()
             .find_map(|s| text_center(&s.shape, label))
             .unwrap();
+        if label == "Delete" {
+            let hover = draw_fields(&mut app, &ctx, owner, vec![egui::Event::PointerMoved(pos)]);
+            assert!(hover.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.rect.contains(pos) && r.fill == theme::ACCENT
+                    && r.rect.height() == 31.
+            )));
+        }
         assert_eq!(app.project.as_ref().unwrap().json, before);
         click_field(&mut app, &ctx, owner, pos);
     }
     assert!(app.field_type_picker.is_none());
     assert_eq!(
         app.project.as_ref().unwrap().json["defs"]["entities"][0]["fieldDefs"][0]["__type"],
-        "Array<LocalEnum.ItemType>"
+        "Array<LocalEnum.Delete>"
     );
     assert!(app.history.undo(app.project.as_mut().unwrap()));
     assert_eq!(app.project.as_ref().unwrap().json, before);

@@ -304,12 +304,7 @@ impl EditorApp {
                     ui.set_width(width + 32.);
                     ui.set_min_height(min_height + 32.);
                     ui.spacing_mut().item_spacing.y = 0.;
-                    ui.spacing_mut().scroll = egui::style::ScrollStyle {
-                        bar_width: 10.,
-                        bar_inner_margin: 0.,
-                        bar_outer_margin: 0.,
-                        ..egui::style::ScrollStyle::solid()
-                    };
+                    ui.spacing_mut().scroll = theme::scroll_style();
                     let visuals = ui.visuals_mut();
                     visuals.extreme_bg_color = theme::DARK;
                     for widget in [

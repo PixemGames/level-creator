@@ -403,12 +403,10 @@ pub(super) fn show(
         }
     });
     if let Some(rename) = ui.ctx().data(|data| data.get_temp::<Rename>(rename_id)) {
-        use crate::app::project_dialogs::{button, dialog_frame};
+        use crate::app::project_dialogs::{button, dialog_frame, modal};
         let mut choice = None;
         let mut cancel = false;
-        let modal = egui::Modal::new(rename_id)
-            .frame(dialog_frame(20))
-            .backdrop_color(Color32::from_black_alpha(140))
+        let modal = modal(rename_id, dialog_frame(20))
             .show(ui.ctx(), |ui| {
                 let width = (ui.ctx().content_rect().width() - 40.).clamp(180., 360.);
                 ui.set_width(width);

@@ -392,32 +392,36 @@ impl EditorApp {
                     (
                         "Release notes",
                         egui::include_image!("../../assets/icons/doc.svg"),
-                        Color32::from_rgb(227, 77, 0),
+                        theme::button::PRIMARY,
                         None,
                     ),
                     (
                         "Website",
                         egui::include_image!("../../assets/icons/doc.svg"),
-                        Color32::from_rgb(73, 141, 85),
+                        theme::button::GUIDE,
                         Some("https://ldtk.io/docs"),
                     ),
                     (
                         "JSON file format",
                         egui::include_image!("../../assets/icons/json.svg"),
-                        Color32::from_rgb(73, 141, 85),
+                        theme::button::GUIDE,
                         Some("https://ldtk.io/json"),
                     ),
                     (
                         "Discord",
                         egui::include_image!("../../assets/icons/discord.svg"),
-                        Color32::from_rgb(114, 137, 218),
+                        theme::button::DISCORD,
                         Some("https://ldtk.io/go/discord"),
                     ),
                 ] {
                     let label = locale::tr(ui, label);
-                    let button = egui::Button::new("").fill(fill).corner_radius(2.);
-                    let response =
-                        panels::source_controls::add_sized_button(ui, [docs_width, 43.], button);
+                    let button = egui::Button::new("").corner_radius(2.);
+                    let response = panels::source_controls::colored_button(
+                        ui,
+                        [docs_width, 43.],
+                        button,
+                        fill,
+                    );
                     let margin = response.rect.left_center();
                     egui::Image::new(icon)
                         .tint(Color32::from_white_alpha(if url.is_none() {
@@ -696,7 +700,7 @@ impl EditorApp {
                     .place(
                         Rect::from_min_size(button_pos + egui::vec2(0., 44.), button_size),
                         |ui: &mut egui::Ui| {
-                            panels::source_controls::add_sized_button(
+                            panels::source_controls::colored_button(
                                 ui,
                                 button_size,
                                 egui::Button::image(
@@ -705,8 +709,8 @@ impl EditorApp {
                                     ))
                                     .fit_to_exact_size(Vec2::splat(20.)),
                                 )
-                                .fill(Color32::from_rgb(227, 77, 0))
                                 .corner_radius(2),
+                                theme::button::PRIMARY,
                             )
                         },
                     )
@@ -736,7 +740,6 @@ impl EditorApp {
                         }
                     });
 
-                ui.spacing_mut().scroll = panels::source_controls::scroll_style();
                 let content_visuals = panels::source_controls::scroll_visuals(ui);
                 egui::ScrollArea::vertical()
                     .id_salt(("changelog-body", entry.version))

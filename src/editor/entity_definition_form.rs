@@ -5,7 +5,7 @@ impl EditorApp {
         let ctx = ui.ctx().clone();
         let key = ui.make_persistent_id(("entity-options-atlas", self.definition_uid));
         self.with_local_atlas_state(&ctx, key, |app| {
-            ui.spacing_mut().scroll = source_controls::scroll_style();
+            ui.spacing_mut().scroll = theme::scroll_style();
             ui.visuals_mut().clip_rect_margin = 0.;
             let bottom = ui.cursor().top() + height;
             let settings_max = (height - 156.).max(height * 0.5);

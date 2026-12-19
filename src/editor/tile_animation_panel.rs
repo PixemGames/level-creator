@@ -258,6 +258,8 @@ impl EditorApp {
         let mut side = child(ui, ("animation list", uid), left);
         let mut edits = Vec::new();
         diagnostics(&mut side, &records, project, Some(uid));
+        // An outside click can close the sidebar menu before the atlas sees it.
+        let atlas_editable = editable && !egui::Popup::is_any_open(ui.ctx());
         sidebar::show(&mut side, state, &definitions, &sheet, editable, &mut edits);
         let preview_size = if right.height() < 680. { 72. } else { 96. };
         let preview_box = Rect::from_min_size(
@@ -299,7 +301,8 @@ impl EditorApp {
                 .cloned()
                 .unwrap_or_else(|| new_animation(uid, base))
         });
-        if let Some(selection) = atlas::show(ui, grid, &sheet, state, animation.as_ref(), editable)
+        if let Some(selection) =
+            atlas::show(ui, grid, &sheet, state, animation.as_ref(), atlas_editable)
         {
             match selection {
                 atlas::Action::Base(id) => {

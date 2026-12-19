@@ -141,19 +141,14 @@ pub(super) fn array_field_add(ui: &mut egui::Ui, tooltip: &str) -> egui::Respons
             let size = 22.667;
             ui.spacing_mut().button_padding.y = 0.;
             ui.spacing_mut().interact_size.y = size;
-            let widgets = &mut ui.visuals_mut().widgets;
-            widgets.inactive.weak_bg_fill = Color32::from_rgb(49, 55, 66);
-            for style in [&mut widgets.hovered, &mut widgets.active] {
-                style.weak_bg_fill = theme::LIGHT;
-                style.expansion = 0.;
-            }
-            panels::source_controls::add_sized_button(
+            panels::source_controls::colored_button(
                 ui,
                 [ui.available_width(), size],
                 egui::Button::image(
                     egui::Image::new(egui::include_image!("../../assets/icons/add.svg"))
                         .fit_to_exact_size(Vec2::splat(size)),
                 ),
+                theme::button::NEUTRAL,
             )
         })
         .inner
@@ -192,13 +187,7 @@ fn reference_alert_button(
 ) -> egui::Response {
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = size.y;
-        let widgets = &mut ui.visuals_mut().widgets;
-        widgets.inactive.weak_bg_fill = Color32::from_rgb(121, 17, 5);
-        for style in [&mut widgets.hovered, &mut widgets.active] {
-            style.weak_bg_fill = Color32::from_rgb(157, 18, 2);
-            style.expansion = 0.;
-        }
-        panels::source_controls::add_sized_button(ui, size, button)
+        panels::source_controls::colored_button(ui, size, button, theme::button::DANGER)
     })
     .inner
 }
@@ -1042,34 +1031,26 @@ impl EditorApp {
                                     ui.add_space(1.);
                                     let response = ui
                                         .scope(|ui| {
-                                            let error = Color32::from_rgb(227, 77, 0);
-                                            let widgets = &mut ui.visuals_mut().widgets;
-                                            widgets.inactive.weak_bg_fill = error;
-                                            for style in [&mut widgets.hovered, &mut widgets.active]
-                                            {
-                                                style.weak_bg_fill = Color32::from_rgb(255, 93, 74);
-                                                style.expansion = 0.;
-                                            }
                                             ui.spacing_mut().button_padding = egui::vec2(1., 4.);
                                             let glow = ui.painter().add(egui::Shape::Noop);
-                                            let response =
-                                                panels::source_controls::add_sized_button(
-                                                    ui,
-                                                    [77., 38.],
-                                                    egui::Button::new(
-                                                        RichText::new(label)
-                                                            .size(13.333)
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .wrap(),
-                                                );
+                                            let response = panels::source_controls::colored_button(
+                                                ui,
+                                                [77., 38.],
+                                                egui::Button::new(
+                                                    RichText::new(label)
+                                                        .size(13.333)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .wrap(),
+                                                theme::button::PRIMARY,
+                                            );
                                             ui.painter().set(
                                                 glow,
                                                 egui::epaint::Shadow {
                                                     offset: [0, 0],
                                                     blur: 32,
                                                     spread: 0,
-                                                    color: error,
+                                                    color: theme::button::PRIMARY,
                                                 }
                                                 .as_shape(response.rect, 0.),
                                             );
@@ -1168,23 +1149,16 @@ impl EditorApp {
                     point_coordinates(value)
                         .unwrap_or_else(|| locale::tr(ui, "<No point>").to_uppercase())
                 };
-                let (fill, hover) = if required {
-                    (
-                        Color32::from_rgb(227, 77, 0),
-                        Color32::from_rgb(255, 93, 74),
-                    )
-                } else {
-                    (Color32::from_rgb(49, 55, 66), theme::LIGHT)
-                };
-                let widgets = &mut ui.visuals_mut().widgets;
-                widgets.inactive.weak_bg_fill = fill;
-                widgets.hovered.weak_bg_fill = hover;
-                widgets.active.weak_bg_fill = hover;
-                let response = panels::source_controls::add_sized_button(
+                let response = panels::source_controls::colored_button(
                     ui,
                     [pick_width.max(16.), height],
                     egui::Button::new(RichText::new(label).size(13.333).color(Color32::WHITE))
                         .truncate(),
+                    if required {
+                        theme::button::PRIMARY
+                    } else {
+                        theme::button::NEUTRAL
+                    },
                 );
                 pick_rect = Some(response.rect);
                 if response.clicked() {
@@ -1284,7 +1258,7 @@ impl EditorApp {
                         }
                     }
                     if iid.is_some() {
-                        let response = panels::source_controls::add_sized_button(
+                        let response = panels::source_controls::colored_button(
                             ui,
                             [22., 28.],
                             egui::Button::image(
@@ -1292,8 +1266,8 @@ impl EditorApp {
                                     "../../assets/icons/edit.svg"
                                 ))
                                 .fit_to_exact_size(Vec2::splat(16.)),
-                            )
-                            .fill(Color32::from_rgb(227, 77, 0)),
+                            ),
+                            theme::button::PRIMARY,
                         )
                         .action_tooltip(locale::tr(ui, "Pick from canvas"));
                         pick_rect = Some(response.rect);

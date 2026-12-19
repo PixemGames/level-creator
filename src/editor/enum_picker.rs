@@ -516,12 +516,7 @@ fn show_popup(
             } else {
                 let viewport_height = height.min(max_list_height);
                 ui.spacing_mut().item_spacing.y = 0.;
-                ui.spacing_mut().scroll = egui::style::ScrollStyle {
-                    bar_width: 10.,
-                    bar_inner_margin: 0.,
-                    bar_outer_margin: 0.,
-                    ..egui::style::ScrollStyle::solid()
-                };
+                ui.spacing_mut().scroll = theme::scroll_style();
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt("options")
                     .max_height(viewport_height)

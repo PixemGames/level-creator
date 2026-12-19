@@ -417,13 +417,9 @@ impl EditorApp {
                     let icon = egui::Image::new(egui::include_image!("../../assets/icons/autoLayer.svg"))
                         .fit_to_exact_size(Vec2::splat(18.));
                     let label = locale::tr(ui, "REBUILD ALL AUTO-LAYERS");
-                    let button = panels::source_controls::add_sized_button(ui, egui::vec2(208., 30.),
-                        egui::Button::image_and_text(icon, RichText::new(label).size(12.))
-                            .fill(if layers_open {
-                                Color32::from_rgb(136, 47, 0)
-                            } else {
-                                Color32::from_rgb(227, 77, 0)
-                            }));
+                    let button = panels::source_controls::colored_button(ui, egui::vec2(208., 30.),
+                        egui::Button::image_and_text(icon, RichText::new(label).size(12.)),
+                        if layers_open { Color32::from_rgb(136, 47, 0) } else { theme::button::PRIMARY });
                     if layers_open {
                         if button.clicked() {
                             self.show_panel(None);
@@ -686,7 +682,7 @@ impl EditorApp {
                                     self.locate_backup_original(ctx);
                                 }
                                 if backup_banner_button(
-                                    ui, "RESTORE THIS BACKUP", buttons, Color32::from_rgb(227, 77, 0), linked && !busy,
+                                    ui, "RESTORE THIS BACKUP", buttons, theme::button::PRIMARY, linked && !busy,
                                 ).clicked() {
                                     self.confirm_preview_restore(ctx);
                                 }
@@ -711,21 +707,14 @@ fn backup_banner_button(
         if !enabled && ui.is_visible() {
             ui.set_opacity(1.);
         }
-        let widgets = &mut ui.visuals_mut().widgets;
-        widgets.inactive.weak_bg_fill = fill;
-        widgets.hovered.weak_bg_fill = if fill == theme::LIGHT {
-            muted
-        } else {
-            Color32::from_rgb(255, 93, 74)
-        };
-        widgets.active.weak_bg_fill = widgets.hovered.weak_bg_fill;
         let color = if enabled { Color32::WHITE } else { muted };
-        let mut button =
-            egui::Button::new(RichText::new(label).size(13.333).color(color)).corner_radius(0);
-        if !enabled {
-            button = button.fill(theme::DARK);
-        }
-        panels::source_controls::add_sized_button(ui, egui::vec2(width, 40.), button)
+        let button = egui::Button::new(
+            RichText::new(label)
+                .font(theme::TextRole::FormValue.font())
+                .color(color),
+        )
+        .corner_radius(0);
+        panels::source_controls::colored_button(ui, egui::vec2(width, 40.), button, fill)
     })
     .inner
 }

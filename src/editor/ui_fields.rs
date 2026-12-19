@@ -497,13 +497,13 @@ fn file_path_editor(
             ui.spacing_mut().button_padding = egui::vec2(2., 0.);
             ui.spacing_mut().interact_size.y = 29.;
             let action = |ui: &mut egui::Ui, icon, fill, tooltip: &str| {
-                super::panels::source_controls::add_sized_button(
+                super::panels::source_controls::colored_button(
                     ui,
                     [23., 29.],
                     egui::Button::new(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(18.)))
-                        .fill(fill)
                         .stroke(Stroke::NONE)
                         .corner_radius(2.),
+                    fill,
                 )
                 .action_tooltip(locale::tr(ui, tooltip))
                 .clicked()

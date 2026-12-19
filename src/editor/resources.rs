@@ -697,71 +697,71 @@ impl EditorApp {
         } else {
             ("RETRY", "IGNORE")
         };
-        let modal = egui::Modal::new(egui::Id::new("resource-load-failure"))
-            .frame(project_dialogs::dialog_frame(0))
-            .backdrop_color(Color32::from_black_alpha(140))
-            .show(ctx, |ui| {
-                let body = |text| RichText::new(text).size(14.667).color(Color32::WHITE);
-                let measured = ui.fonts_mut(|fonts| {
-                    let mut measure = |text: &str| {
-                        fonts
-                            .layout_no_wrap(
-                                text.to_owned(),
-                                FontId::proportional(14.667),
-                                Color32::WHITE,
-                            )
-                            .size()
-                            .x
-                    };
-                    let width = measure(&message);
+        let modal = project_dialogs::modal(
+            egui::Id::new("resource-load-failure"),
+            project_dialogs::dialog_frame(0),
+        )
+        .show(ctx, |ui| {
+            let body = |text| RichText::new(text).size(14.667).color(Color32::WHITE);
+            let measured = ui.fonts_mut(|fonts| {
+                let mut measure = |text: &str| {
+                    fonts
+                        .layout_no_wrap(
+                            text.to_owned(),
+                            FontId::proportional(14.667),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                };
+                let width = measure(&message);
+                if missing {
+                    width.max(measure(&relative) + 10.)
+                } else {
+                    width
+                }
+            });
+            let min_width = if missing { 324. } else { 216. };
+            let max_width = (ui.ctx().content_rect().width() * 0.5).max(min_width);
+            let width = measured.clamp(min_width, max_width);
+            ui.set_width(width + 40.);
+            ui.spacing_mut().item_spacing = egui::vec2(2., 0.);
+            project_dialogs::dialog_title(ui, title, width + 40., theme::LIGHT);
+            egui::Frame::new()
+                .inner_margin(20)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.label(body(message.as_str()));
                     if missing {
-                        width.max(measure(&relative) + 10.)
-                    } else {
-                        width
+                        ui.add_space(14.);
+                        egui::Frame::new()
+                            .fill(theme::DARK)
+                            .stroke(Stroke::new(1_f32, Color32::from_rgb(227, 77, 0)))
+                            .inner_margin(4)
+                            .show(ui, |ui| {
+                                ui.set_width(width - 10.);
+                                ui.label(body(relative.as_str()).strong());
+                            });
+                        ui.add_space(14.);
+                        ui.label(body(locale::tr(ui, "What do you want to do?")));
                     }
-                });
-                let min_width = if missing { 324. } else { 216. };
-                let max_width = (ui.ctx().content_rect().width() * 0.5).max(min_width);
-                let width = measured.clamp(min_width, max_width);
-                ui.set_width(width + 40.);
-                ui.spacing_mut().item_spacing = egui::vec2(2., 0.);
-                project_dialogs::dialog_title(ui, title, width + 40., theme::LIGHT);
-                egui::Frame::new()
-                    .inner_margin(20)
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        ui.label(body(message.as_str()));
-                        if missing {
-                            ui.add_space(14.);
-                            egui::Frame::new()
-                                .fill(theme::DARK)
-                                .stroke(Stroke::new(1_f32, Color32::from_rgb(227, 77, 0)))
-                                .inner_margin(4)
-                                .show(ui, |ui| {
-                                    ui.set_width(width - 10.);
-                                    ui.label(body(relative.as_str()).strong());
-                                });
-                            ui.add_space(14.);
-                            ui.label(body(locale::tr(ui, "What do you want to do?")));
-                        }
-                        ui.add_space(16.);
-                        ui.horizontal(|ui| {
-                            let size = egui::vec2((width - 2.) * 0.5, 35.);
-                            let enabled = !missing
-                                || !self.project.as_deref().is_some_and(Project::is_backup);
-                            let primary = ui
-                                .add_enabled_ui(enabled, |ui| {
-                                    project_dialogs::button(ui, action, size, false, 14.667)
-                                })
-                                .inner;
-                            let secondary =
-                                project_dialogs::button(ui, dismiss, size, missing, 14.667);
-                            (primary.clicked(), secondary.clicked())
-                        })
-                        .inner
+                    ui.add_space(16.);
+                    ui.horizontal(|ui| {
+                        let size = egui::vec2((width - 2.) * 0.5, 35.);
+                        let enabled =
+                            !missing || !self.project.as_deref().is_some_and(Project::is_backup);
+                        let primary = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                project_dialogs::button(ui, action, size, false, 14.667)
+                            })
+                            .inner;
+                        let secondary = project_dialogs::button(ui, dismiss, size, missing, 14.667);
+                        (primary.clicked(), secondary.clicked())
                     })
                     .inner
-            });
+                })
+                .inner
+        });
         if modal.inner.1 || modal.should_close() {
             self.ignore_resource(&path);
         } else if modal.inner.0 && !missing {

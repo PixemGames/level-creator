@@ -958,8 +958,7 @@ fn preview_154_blocker_picker_adds_and_removes_layer() {
     fn delete_button(shape: &egui::Shape, row_y: f32) -> Option<egui::Pos2> {
         match shape {
             egui::Shape::Rect(shape)
-                if shape.fill == Color32::from_rgb(235, 78, 0)
-                    && shape.rect.y_range().contains(row_y) =>
+                if shape.fill == theme::button::PRIMARY && shape.rect.y_range().contains(row_y) =>
             {
                 Some(shape.rect.center())
             }

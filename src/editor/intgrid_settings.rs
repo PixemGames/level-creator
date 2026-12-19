@@ -430,6 +430,7 @@ impl EditorApp {
         let mut set_color = false;
         let mut reset = false;
         let colored = group["color"].is_string();
+        let mut open = false;
         if let Some(focus) = ui.data(|data| data.get_temp::<bool>(name_state)) {
             let mut close = false;
             let draft = edit_text(ui, "group-name", current, |ui, draft, id| {
@@ -478,24 +479,25 @@ impl EditorApp {
             if response.clicked() {
                 ui.data_mut(|data| data.insert_temp(name_state, true));
             }
-            egui::Popup::context_menu(&response)
+            open = egui::Popup::context_menu(&response)
                 .frame(source_controls::context_menu_frame(ui.style()))
-                .show(|ui| group_actions(ui, colored, &mut remove, &mut set_color, &mut reset));
+                .show(|ui| group_actions(ui, colored, &mut remove, &mut set_color, &mut reset))
+                .is_some();
         }
-        let menu = source_controls::add_sized_button(
-            ui,
-            egui::vec2(47., 32.),
-            egui::Button::new("⋮").fill(Color32::from_black_alpha(22)),
-        )
-        .action_tooltip(locale::tr(ui, "Group options"));
-        egui::Popup::menu(&menu)
+        let menu = ui.allocate_response(egui::vec2(47., 32.), Sense::click());
+        let mut actions =
+            |ui: &mut egui::Ui| group_actions(ui, colored, &mut remove, &mut set_color, &mut reset);
+        open |= egui::Popup::menu(&menu)
             .align(egui::RectAlign::BOTTOM_END)
             .frame(source_controls::context_menu_frame(ui.style()))
-            .show(|ui| group_actions(ui, colored, &mut remove, &mut set_color, &mut reset));
-        egui::Popup::context_menu(&menu)
+            .show(&mut actions)
+            .is_some();
+        open |= egui::Popup::context_menu(&menu)
             .id(menu.id.with("context"))
             .frame(source_controls::context_menu_frame(ui.style()))
-            .show(|ui| group_actions(ui, colored, &mut remove, &mut set_color, &mut reset));
+            .show(actions)
+            .is_some();
+        source_controls::menu_trigger(ui, menu, open, "Group options");
         if reset {
             group["color"] = Value::Null;
         }
@@ -637,14 +639,7 @@ impl EditorApp {
             }
         };
         let id = egui::Id::new("intgrid-removal");
-        let mut modal = egui::Modal::new(id)
-            .frame(
-                project_dialogs::dialog_frame(20)
-                    .fill(Color32::from_rgb(121, 17, 5))
-                    .corner_radius(0.)
-                    .stroke(Stroke::new(1_f32, SOURCE_ORANGE)),
-            )
-            .backdrop_color(Color32::from_black_alpha(140));
+        let mut modal = project_dialogs::modal(id, project_dialogs::warning_frame());
         if let IntGridRemoval::Value(_, anchor) = action {
             let x = if anchor.left() >= screen.left() + screen.width() * 0.6 {
                 anchor.right() - width

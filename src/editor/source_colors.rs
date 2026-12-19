@@ -810,7 +810,7 @@ fn color_picker(
                                 read_clipboard(ui.ctx(), id, &mut draft, true);
                             }
                             if allow_null
-                                && source_controls::add_sized_button(
+                                && source_controls::colored_button(
                                     ui,
                                     [44., 44.],
                                     egui::Button::image(
@@ -818,8 +818,8 @@ fn color_picker(
                                             "../../assets/icons/delete.svg"
                                         ))
                                         .fit_to_exact_size(Vec2::splat(24.)),
-                                    )
-                                    .fill(Color32::from_rgb(121, 17, 5)),
+                                    ),
+                                    theme::button::DANGER,
                                 )
                                 .action_tooltip(locale::tr(ui, "Remove color"))
                                 .clicked()

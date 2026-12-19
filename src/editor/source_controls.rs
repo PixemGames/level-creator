@@ -82,6 +82,137 @@ pub(in crate::app) fn form_text_box(value: &mut dyn egui::TextBuffer) -> egui::T
         .vertical_align(egui::Align::Center)
 }
 
+pub(in crate::app) enum SearchBox {
+    Home,
+    List(egui::Id),
+}
+
+impl SearchBox {
+    /// Keep the user's spelling in the editor and normalize only the filter.
+    pub(in crate::app) fn show(self, ui: &mut egui::Ui, width: f32) -> String {
+        let (search_id, hint) = match self {
+            Self::Home => (egui::Id::new("source-home-search"), "Search..."),
+            Self::List(id) => (id, "Search…"),
+        };
+        let search_input = search_id.with("input");
+        let mut search = ui
+            .data(|data| data.get_temp::<String>(search_id))
+            .unwrap_or_default();
+        let escape = ui.memory(|mem| {
+            mem.top_modal_layer().is_none()
+                && (mem.has_focus(search_input) || mem.had_focus_last_frame(search_input))
+        }) && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|input| {
+                input.focused && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            });
+        if escape {
+            search.clear();
+            ui.memory_mut(|mem| match self {
+                Self::Home => mem.request_focus(search_input),
+                Self::List(_) => mem.surrender_focus(search_input),
+            });
+        }
+        let search_glow = ui.painter().add(egui::Shape::Noop);
+        let search_frame = ui.painter().add(egui::Shape::Noop);
+        let cursor_stroke = ui.visuals().text_cursor.stroke;
+        ui.visuals_mut().text_cursor.stroke = Stroke::new(1_f32, Color32::WHITE);
+        let response = ui.add_sized(
+            [width, 33.],
+            form_text_box(&mut search)
+                .id(search_input)
+                .font(FontId::proportional(14.667))
+                .text_color(Color32::WHITE)
+                .hint_text(
+                    RichText::new(locale::tr(ui, hint)).color(Color32::from_rgb(117, 117, 117)),
+                )
+                .frame(false)
+                .margin(egui::Margin {
+                    left: 29,
+                    right: 36,
+                    top: 0,
+                    bottom: 0,
+                }),
+        );
+        ui.visuals_mut().text_cursor.stroke = cursor_stroke;
+        let mut changed = escape || response.changed();
+        let focused = response.has_focus();
+        if focused {
+            // Keep Escape with the input until the editor has routed its shortcuts.
+            ui.memory_mut(|mem| {
+                mem.set_focus_lock_filter(
+                    search_input,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            ui.painter().set(
+                search_glow,
+                egui::epaint::Shadow {
+                    offset: [0, 0],
+                    blur: 4,
+                    spread: 0,
+                    color: theme::button::PRIMARY,
+                }
+                .as_shape(response.rect, 16.),
+            );
+        }
+        ui.painter().set(
+            search_frame,
+            egui::epaint::RectShape::new(
+                response.rect,
+                16,
+                theme::DARK,
+                Stroke::new(1_f32, if focused { theme::ACCENT } else { theme::LIGHT }),
+                egui::StrokeKind::Inside,
+            ),
+        );
+        egui::Image::new(egui::include_image!("../../assets/icons/search.svg")).paint_at(
+            ui,
+            Rect::from_center_size(
+                response.rect.left_center() + egui::vec2(17., 0.),
+                Vec2::splat(16.),
+            ),
+        );
+        if !search.is_empty() {
+            let icon_size = 19.;
+            let rect = Rect::from_center_size(
+                response.rect.right_center() - egui::vec2(12. + icon_size * 0.5, 0.),
+                egui::vec2(icon_size, response.rect.height()),
+            );
+            let clear_label = locale::tr(ui, "Clear");
+            let clear = ui
+                .interact(rect, search_id.with("clear"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .action_tooltip(clear_label);
+            clear.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, clear.enabled(), clear_label)
+            });
+            if clear.clicked() {
+                changed = true;
+                response.surrender_focus();
+                search.clear();
+                ui.ctx().request_repaint();
+            } else {
+                egui::Image::new(egui::include_image!("../../assets/icons/clear.svg"))
+                    .tint(Color32::WHITE.gamma_multiply(if clear.hovered() { 1. } else { 0.5 }))
+                    .paint_at(
+                        ui,
+                        Rect::from_center_size(rect.center(), Vec2::splat(icon_size)),
+                    );
+            }
+        }
+        let filter = search.trim().to_lowercase();
+        if changed {
+            ui.data_mut(|data| data.insert_temp(search_id, search));
+        }
+        filter
+    }
+}
+
 pub(in crate::app) fn form_text_area(value: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
     egui::TextEdit::multiline(value)
         .font(theme::TextRole::FormValue.font())
@@ -367,6 +498,121 @@ pub(in crate::app) fn number_input_sized(
     }
 }
 
+/// Keep project order within each exact tag, with untagged rows first.
+pub(in crate::app) fn group_by_tags<'a>(
+    rows: impl IntoIterator<Item = &'a Value>,
+) -> Vec<(Option<&'a str>, Vec<&'a Value>)> {
+    let mut groups = std::collections::BTreeMap::<Option<&str>, Vec<&Value>>::new();
+    for row in rows {
+        let mut tags = row["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .peekable();
+        if tags.peek().is_none() {
+            groups.entry(None).or_default().push(row);
+        }
+        for tag in tags {
+            let group = groups.entry(Some(tag)).or_default();
+            // Duplicate tags on a single definition must not duplicate its row.
+            if group.last().is_none_or(|last| !std::ptr::eq(*last, row)) {
+                group.push(row);
+            }
+        }
+    }
+    let mut groups = groups.into_iter().collect::<Vec<_>>();
+    groups.sort_by_cached_key(|(tag, _)| tag.map(str::to_lowercase));
+    groups
+}
+
+pub(in crate::app) enum ListGroup {
+    Palette(Color32),
+    Definition,
+    Tileset,
+}
+
+impl ListGroup {
+    pub(in crate::app) fn header(
+        self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        key: &str,
+        title: &str,
+    ) -> (bool, bool) {
+        let (height, icon, font, color) = match self {
+            Self::Palette(color) => (17., 15., 12., color),
+            Self::Definition => (20., 20., 14., theme::ACCENT),
+            Self::Tileset => (18., 20., 14., theme::ACCENT),
+        };
+        let mut open = settings.ui_state_int(key, None, 1) != 0;
+        let (rect, response) = disclosure_bar(ui, open, height, icon);
+        let hovered = response.hovered();
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::CollapsingHeader,
+                response.enabled(),
+                open,
+                title,
+            )
+        });
+        if response.clicked() {
+            open = !open;
+            settings.set_ui_state_int(key, None, i64::from(open));
+        }
+        let heading = match self {
+            Self::Palette(_) => title,
+            _ => &title.to_uppercase(),
+        };
+        if single_line_text(
+            ui,
+            rect.with_min_x(rect.left() + 24.),
+            Align2::LEFT_CENTER,
+            heading,
+            FontId::new(font, egui::FontFamily::Name("panel-title".into())),
+            if hovered { Color32::BLACK } else { color },
+        ) {
+            response.detail_tooltip(title);
+        }
+        (open, hovered)
+    }
+}
+
+pub(super) fn disclosure_bar(
+    ui: &mut egui::Ui,
+    open: bool,
+    height: f32,
+    icon_size: f32,
+) -> (Rect, egui::Response) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+    // The source custom collapse cursor uses zoom-out as its native fallback.
+    let response = response.on_hover_cursor(if open {
+        egui::CursorIcon::ZoomOut
+    } else {
+        egui::CursorIcon::Cell
+    });
+    ui.painter().rect_filled(
+        rect,
+        0.,
+        if response.hovered() {
+            theme::ACCENT
+        } else if open {
+            theme::GROUP_BAR
+        } else {
+            theme::LIGHT
+        },
+    );
+    disclosure_icon(open).paint_at(
+        ui,
+        Rect::from_center_size(
+            rect.left_center() + egui::vec2(12., 0.),
+            Vec2::splat(icon_size),
+        ),
+    );
+    (rect, response)
+}
+
 pub(in crate::app) fn disclosure_icon(open: bool) -> egui::Image<'static> {
     egui::Image::new(if open {
         egui::include_image!("../../assets/icons/expanded.svg")
@@ -636,21 +882,13 @@ fn paint_help_card(ui: &egui::Ui, rect: Rect, icon_center_y: f32) {
     );
 }
 
-pub(in crate::app) fn scroll_style() -> egui::style::ScrollStyle {
-    egui::style::ScrollStyle {
-        bar_width: 10.,
-        bar_inner_margin: 0.,
-        bar_outer_margin: 0.,
-        ..egui::style::ScrollStyle::solid()
-    }
-}
-
 pub(in crate::app) fn scroll_visuals(ui: &mut egui::Ui) -> egui::Visuals {
+    ui.spacing_mut().scroll = theme::scroll_style();
     let content_visuals = ui.visuals().clone();
     let visuals = ui.visuals_mut();
     visuals.clip_rect_margin = 0.;
     visuals.extreme_bg_color = theme::MEDIUM;
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(115, 127, 157);
+    visuals.widgets.inactive.bg_fill = theme::GROUP_BAR;
     visuals.widgets.hovered.bg_fill = theme::TEXT;
     visuals.widgets.active.bg_fill = theme::TEXT;
     visuals.widgets.inactive.corner_radius = 0.into();
@@ -1124,6 +1362,40 @@ pub(super) fn field_instance_label(
     }
 }
 
+pub(in crate::app) fn menu_trigger(ui: &egui::Ui, button: egui::Response, open: bool, label: &str) {
+    let button = button.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let focused = open || button.has_focus();
+    let border = if focused {
+        theme::ACCENT
+    } else {
+        Color32::from_black_alpha(51)
+    };
+    ui.painter().rect(
+        button.rect,
+        2.,
+        Color32::from_black_alpha(if focused || button.hovered() { 128 } else { 26 }),
+        Stroke::new(1_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon = if open {
+        egui::include_image!("../../assets/icons/contextMenuOpen.svg")
+    } else {
+        egui::include_image!("../../assets/icons/contextMenu.svg")
+    };
+    let side = button.rect.size().min_elem().min(24.);
+    egui::Image::new(icon).paint_at(
+        ui,
+        Rect::from_center_size(button.rect.center(), Vec2::splat(side)),
+    );
+    let label = locale::tr(ui, label);
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
+    });
+    if !open {
+        button.action_tooltip(label);
+    }
+}
+
 pub(in crate::app) fn context_menu_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::popup(style)
         .fill(theme::DARK)
@@ -1132,7 +1404,66 @@ pub(in crate::app) fn context_menu_frame(style: &egui::Style) -> egui::Frame {
         .inner_margin(0.)
 }
 
+/// Rich menu rows lay out their own icons and secondary text.
+pub(in crate::app) fn paint_menu_row(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    fill: Color32,
+) -> Color32 {
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let (background, ink) = if response.hovered() || response.has_focus() {
+        if fill == theme::button::DANGER {
+            (theme::button::hover(fill), Color32::WHITE)
+        } else {
+            (theme::ACCENT, theme::DARK)
+        }
+    } else {
+        (fill, theme::ACCENT)
+    };
+    if background != Color32::TRANSPARENT {
+        ui.painter().rect_filled(response.rect, 0., background);
+    }
+    ink
+}
+
 pub(in crate::app) fn context_menu_item(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    literal_menu_item(ui, locale::tr(ui, label))
+}
+
+pub(super) fn literal_menu_item(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    styled_menu_item(ui, label, |ui, button| ui.add(button))
+}
+
+pub(in crate::app) fn context_submenu(
+    ui: &mut egui::Ui,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    use egui::containers::menu::{MenuConfig, SubMenuButton};
+    styled_menu_item(ui, locale::tr(ui, label), |ui, button| {
+        // SubMenu takes its frame from the parent style, unlike Popup::menu.
+        let frame = context_menu_frame(ui.style());
+        let visuals = ui.visuals_mut();
+        visuals.window_fill = frame.fill;
+        visuals.window_stroke = frame.stroke;
+        visuals.menu_corner_radius = frame.corner_radius;
+        let config = MenuConfig::new()
+            .style(egui::style::StyleModifier::default())
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        SubMenuButton::from_button(button.right_text(SubMenuButton::RIGHT_ARROW))
+            .config(config)
+            .ui(ui, contents)
+            .0
+    });
+}
+
+fn styled_menu_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    show: impl FnOnce(&mut egui::Ui, egui::Button<'_>) -> egui::Response,
+) -> egui::Response {
     ui.spacing_mut().item_spacing.y = 0.;
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = egui::vec2(20., 0.);
@@ -1143,13 +1474,15 @@ pub(in crate::app) fn context_menu_item(ui: &mut egui::Ui, label: &str) -> egui:
             (&mut widgets.inactive, Color32::TRANSPARENT, theme::ACCENT),
             (&mut widgets.hovered, theme::ACCENT, theme::DARK),
             (&mut widgets.active, theme::ACCENT, theme::DARK),
+            (&mut widgets.open, theme::button::PRIMARY, Color32::WHITE),
         ] {
             state.weak_bg_fill = fill;
             state.fg_stroke.color = text;
             state.expansion = 0.;
         }
-        ui.add(
-            egui::Button::new(RichText::new(locale::tr(ui, label)).size(13.333))
+        show(
+            ui,
+            egui::Button::new(RichText::new(label).font(theme::TextRole::FormValue.font()))
                 .min_size(egui::vec2(0., 31.))
                 .stroke(Stroke::NONE)
                 .corner_radius(0.),
@@ -1601,35 +1934,7 @@ pub(super) fn grouped_tileset_choices<'a>(
     tilesets: &'a [Value],
 ) -> Vec<(TilesetChoice, (&'a str, Option<&'a str>))> {
     let internal_icons = locale::tr(ui, EMBEDDED_ICONS_LABEL);
-    let mut groups = std::collections::BTreeMap::<Option<&str>, Vec<(TilesetChoice, &str)>>::new();
-    for tileset in tilesets {
-        let Some(uid) = tileset["uid"].as_i64() else {
-            continue;
-        };
-        let label = if tileset["embedAtlas"] == "LdtkIcons" {
-            internal_icons
-        } else {
-            text(tileset, "identifier", locale::tr(ui, "Tileset"))
-        };
-        let choice = (TilesetChoice::Existing(uid), label);
-        let mut tags = tileset["tags"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .peekable();
-        if tags.peek().is_none() {
-            groups.entry(None).or_default().push(choice);
-        }
-        for tag in tags {
-            let group = groups.entry(Some(tag)).or_default();
-            if group.last() != Some(&choice) {
-                group.push(choice);
-            }
-        }
-    }
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_cached_key(|(tag, _)| tag.map(str::to_lowercase));
+    let groups = group_by_tags(tilesets.iter().filter(|tileset| tileset["uid"].is_i64()));
     let single_group = groups.len() == 1;
     let mut candidates = Vec::new();
     for (tag, choices) in groups {
@@ -1638,12 +1943,20 @@ pub(super) fn grouped_tileset_choices<'a>(
         } else {
             tag.unwrap_or_else(|| locale::tr(ui, "Untagged"))
         };
-        candidates.extend(
-            choices
-                .into_iter()
-                .enumerate()
-                .map(|(index, (choice, label))| (choice, (label, (index == 0).then_some(heading)))),
-        );
+        for (index, tileset) in choices.into_iter().enumerate() {
+            let uid = tileset["uid"]
+                .as_i64()
+                .expect("filtered to tilesets with a UID");
+            let label = if tileset["embedAtlas"] == "LdtkIcons" {
+                internal_icons
+            } else {
+                text(tileset, "identifier", locale::tr(ui, "Tileset"))
+            };
+            candidates.push((
+                TilesetChoice::Existing(uid),
+                (label, (index == 0).then_some(heading)),
+            ));
+        }
     }
     if !tilesets
         .iter()
@@ -2102,6 +2415,9 @@ fn shadow(ui: &mut egui::Ui) -> egui::layers::ShapeIdx {
     ui.painter().add(egui::Shape::Noop)
 }
 fn finish(ui: &egui::Ui, index: egui::layers::ShapeIdx, response: &egui::Response) {
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if response.enabled() {
         ui.painter().set(
             index,
@@ -2120,15 +2436,8 @@ pub(in crate::app) fn button(
     ui: &mut egui::Ui,
     label: impl Into<egui::WidgetText>,
 ) -> egui::Response {
-    literal_button(ui, locale::widget(ui, label.into()))
-}
-
-pub(in crate::app) fn literal_button(
-    ui: &mut egui::Ui,
-    label: impl Into<egui::WidgetText>,
-) -> egui::Response {
     let index = shadow(ui);
-    let response = ui.button(label);
+    let response = ui.button(locale::widget(ui, label.into()));
     finish(ui, index, &response);
     response
 }
@@ -2144,12 +2453,31 @@ pub(in crate::app) fn small_button(
 pub(in crate::app) fn add_sized_button(
     ui: &mut egui::Ui,
     size: impl Into<Vec2>,
-    button: egui::Button<'_>,
+    button: impl egui::Widget,
 ) -> egui::Response {
     let index = shadow(ui);
     let response = ui.add_sized(size, button);
     finish(ui, index, &response);
     response
+}
+
+pub(in crate::app) fn colored_button(
+    ui: &mut egui::Ui,
+    size: impl Into<Vec2>,
+    button: egui::Button<'_>,
+    fill: Color32,
+) -> egui::Response {
+    // add_sized creates a child Ui, so the palette stays local to this button.
+    add_sized_button(ui, size, |ui: &mut egui::Ui| {
+        let enabled = ui.is_enabled();
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = if enabled { fill } else { theme::DARK };
+        for state in [&mut widgets.hovered, &mut widgets.active] {
+            state.weak_bg_fill = theme::button::hover(fill);
+            state.expansion = 0.;
+        }
+        ui.add(button)
+    })
 }
 
 pub(in crate::app) const FORM_ICON_SIZE: f32 = 30.;
@@ -2193,12 +2521,9 @@ fn sized_icon_button(
         .add_enabled_ui(enabled, |ui| {
             ui.spacing_mut().button_padding = egui::vec2(3., 2.);
             // Button::image caps the icon at the surrounding text's font size.
-            let mut button =
+            let button =
                 egui::Button::new(icon.fit_to_exact_size(Vec2::splat(16.))).corner_radius(2.);
-            if let Some(fill) = fill {
-                button = button.fill(fill);
-            }
-            add_sized_button(ui, size, button)
+            colored_button(ui, size, button, fill.unwrap_or(theme::MEDIUM))
         })
         .inner;
     response.widget_info(|| {
@@ -2211,8 +2536,8 @@ pub(in crate::app) fn copy_iid_button(ui: &mut egui::Ui, iid: &str, help: &str, 
     let icon = egui::Image::new(egui::include_image!("../../assets/icons/copy.svg"))
         .fit_to_exact_size(Vec2::splat(20.));
     let label = locale::tr(ui, help);
-    let response = add_sized_button(ui, size, egui::Button::new(icon).fill(theme::LIGHT))
-        .action_tooltip(label);
+    let response =
+        colored_button(ui, size, egui::Button::new(icon), theme::LIGHT).action_tooltip(label);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
     });

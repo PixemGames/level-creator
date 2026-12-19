@@ -8,8 +8,7 @@ const LEVEL_LABEL_WIDTH: f32 = 102.;
 const FORM_ROW_GAP: f32 = 10.;
 const SMALL_INPUT_WIDTH: f32 = 60.;
 const LEVEL_ACTION_SIZE: f32 = 128. / 3.;
-const LEVEL_ACTION_ORANGE: Color32 = Color32::from_rgb(227, 77, 0);
-const LEVEL_ACTION_RED: Color32 = Color32::from_rgb(121, 17, 5);
+use theme::button::{DANGER as LEVEL_ACTION_RED, PRIMARY as LEVEL_ACTION_ORANGE};
 
 const WORLD_LAYOUTS: [(&str, &str); 4] = [
     ("Free", "2D free map - Freely positioned in space"),
@@ -223,11 +222,7 @@ fn level_action_button(
         ),
         None => egui::Button::image(image),
     };
-    source_controls::add_sized_button(
-        ui,
-        [width, LEVEL_ACTION_SIZE],
-        button.fill(fill).stroke(Stroke::NONE),
-    )
+    source_controls::colored_button(ui, [width, LEVEL_ACTION_SIZE], button, fill)
 }
 
 fn world_selector(
@@ -1060,13 +1055,13 @@ impl EditorApp {
                     .as_shape(fields.response.rect, 0.),
                 );
             }
-            if source_controls::add_sized_button(
+            if source_controls::colored_button(
                 ui,
                 [ui.available_width(), 36.],
                 egui::Button::new(
                     RichText::new(locale::tr(ui, "EDIT CUSTOM FIELDS")).color(Color32::WHITE),
-                )
-                .fill(SOURCE_ORANGE),
+                ),
+                SOURCE_ORANGE,
             )
             .clicked()
             {

@@ -72,11 +72,7 @@ fn compact_button(
 ) -> egui::Response {
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = egui::vec2(3., 2.);
-        source_controls::add_sized_button(
-            ui,
-            size,
-            egui::Button::new(label).fill(fill).corner_radius(2.),
-        )
+        source_controls::colored_button(ui, size, egui::Button::new(label).corner_radius(2.), fill)
     })
     .inner
 }
@@ -127,9 +123,7 @@ fn rule_menu_row(
     let height = title_height + description.as_ref().map_or(0., |g| g.size().y + 8.);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let painter = ui.painter_at(rect);
-    if response.hovered() {
-        painter.rect_filled(rect, 0., theme::ACCENT);
-    }
+    let ink = source_controls::paint_menu_row(ui, &response, Color32::TRANSPARENT);
     painter.hline(
         rect.x_range(),
         rect.max.y,
@@ -154,11 +148,7 @@ fn rule_menu_row(
         Align2::LEFT_CENTER,
         &label.to_uppercase(),
         theme::TextRole::FormValue.font(),
-        if response.hovered() {
-            theme::DARK
-        } else {
-            theme::ACCENT
-        },
+        ink,
     ) {
         response.clone().detail_tooltip(label);
     }
@@ -166,14 +156,14 @@ fn rule_menu_row(
         painter.galley_with_override_text_color(
             egui::pos2(rect.left() + 20., title.bottom()),
             galley,
-            if response.hovered() {
-                theme::DARK
+            if response.hovered() || response.has_focus() {
+                ink
             } else {
                 Color32::from_rgb(115, 136, 177)
             },
         );
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    response
 }
 
 fn rule_menu_icon_rect(rect: Rect) -> Rect {
@@ -309,7 +299,7 @@ impl EditorApp {
             .fill(theme::DARK)
             .stroke(Stroke::new(1_f32, theme::LIGHT))
             .show(ui, |ui| {
-                ui.spacing_mut().scroll = source_controls::scroll_style();
+                ui.spacing_mut().scroll = theme::scroll_style();
                 egui::ScrollArea::vertical()
                     .id_salt(("rule-list", uid))
                     .max_height(list_height)
@@ -405,7 +395,7 @@ impl EditorApp {
                 let create = ui
                     .scope(|ui| {
                         ui.spacing_mut().button_padding = Vec2::splat(3.);
-                        source_controls::add_sized_button(
+                        source_controls::colored_button(
                             ui,
                             [(width - 174.).max(68.), 40.],
                             egui::Button::image_and_text(
@@ -416,8 +406,8 @@ impl EditorApp {
                                 RichText::new(locale::tr(ui, "GROUP"))
                                     .size(12.)
                                     .color(Color32::WHITE),
-                            )
-                            .fill(SOURCE_ORANGE),
+                            ),
+                            SOURCE_ORANGE,
                         )
                     })
                     .inner;
@@ -784,12 +774,7 @@ impl EditorApp {
                         )
                         .clicked();
                     }
-                    let menu = compact_button(
-                        ui,
-                        "",
-                        [27., GROUP_HEIGHT],
-                        if active { color } else { Color32::TRANSPARENT },
-                    );
+                    let menu = ui.allocate_response(egui::vec2(27., GROUP_HEIGHT), Sense::click());
                     if row_actions_menu(
                         ui,
                         menu,
@@ -1489,7 +1474,7 @@ impl EditorApp {
                         });
                     });
                     ui.add_space(3.);
-                    let menu = compact_button(ui, "", [33., 32.], Color32::from_black_alpha(25));
+                    let menu = ui.allocate_response(egui::vec2(33., 32.), Sense::click());
                     if row_actions_menu(
                         ui,
                         menu,

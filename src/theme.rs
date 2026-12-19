@@ -17,6 +17,41 @@ pub const HELP_FILL: Color32 = Color32::from_rgb(60, 97, 72);
 pub const TOOLTIP_PADDING: egui::Margin = egui::Margin::symmetric(18, 12);
 pub const TOOLTIP_TEXT_WIDTH: f32 = 250.;
 
+/// Action colors from the editor stylesheet. Color swatches and selection
+/// previews keep their own fills even when the pointer is over them.
+pub(crate) mod button {
+    use super::*;
+
+    pub const NEUTRAL: Color32 = Color32::from_rgb(49, 55, 66);
+    pub const PRIMARY: Color32 = Color32::from_rgb(227, 77, 0);
+    pub const DANGER: Color32 = Color32::from_rgb(121, 17, 5);
+    pub const BLUE: Color32 = Color32::from_rgb(42, 115, 171);
+    pub const GUIDE: Color32 = Color32::from_rgb(73, 141, 85);
+    pub const DISCORD: Color32 = Color32::from_rgb(114, 137, 218);
+
+    pub fn hover(fill: Color32) -> Color32 {
+        match fill {
+            PRIMARY => Color32::from_rgb(255, 93, 74),
+            DANGER => Color32::from_rgb(157, 18, 2),
+            LIGHT => GROUP_BAR,
+            BLUE => Color32::from_rgb(52, 143, 213),
+            GUIDE | HELP_FILL => Color32::from_rgb(94, 171, 107),
+            DISCORD => Color32::from_rgb(133, 160, 255),
+            NEUTRAL | DARK | MEDIUM => LIGHT,
+            _ => fill,
+        }
+    }
+}
+
+pub(crate) fn scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: 10.,
+        bar_inner_margin: 0.,
+        bar_outer_margin: 0.,
+        ..egui::style::ScrollStyle::solid()
+    }
+}
+
 /// Background and accent for each kind of toast.
 pub(crate) mod notice {
     use super::*;
@@ -92,8 +127,11 @@ pub(crate) fn configure_for_language(ctx: &egui::Context, chinese: bool) {
     style.visuals.widgets.inactive.bg_fill = MEDIUM;
     style.visuals.widgets.inactive.weak_bg_fill = MEDIUM;
     style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, LIGHT);
-    style.visuals.widgets.hovered.bg_fill = LIGHT;
-    style.visuals.widgets.active.bg_fill = LIGHT;
+    let widgets = &mut style.visuals.widgets;
+    for state in [&mut widgets.hovered, &mut widgets.active] {
+        state.bg_fill = LIGHT;
+        state.weak_bg_fill = button::hover(MEDIUM);
+    }
     style.visuals.widgets.active.fg_stroke.color = ACCENT;
     style.spacing.item_spacing = egui::vec2(6.0, 5.0);
     style.spacing.button_padding = egui::vec2(9.0, 6.0);

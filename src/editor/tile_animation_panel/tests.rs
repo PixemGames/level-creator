@@ -107,6 +107,23 @@ impl PanelTest {
             + (egui::vec2(x as f32, y as f32) + Vec2::splat(0.5)) * (self.atlas.width() / 4.)
     }
 
+    fn duration_menu(&mut self) -> (egui::FullOutput, egui::FullOutput) {
+        let out = self.draw(vec![]);
+        let row = self
+            .textures(&out)
+            .find(|r| (r.width() - 24.).abs() < 0.01)
+            .unwrap()
+            .center();
+        self.gesture(row, row, PointerButton::Secondary);
+        let popup = self.draw(vec![]);
+        self.draw(vec![Event::PointerMoved(label_center(
+            &popup,
+            "Set all frame durations",
+        ))]);
+        self.draw(vec![]);
+        (popup, self.draw(vec![]))
+    }
+
     fn select_base(&mut self) {
         self.click(egui::pos2(60., 125.));
         self.click(self.tile(3, 3));
@@ -511,6 +528,72 @@ fn playing_tiling_and_changing_atlas_are_temporary() {
     assert_eq!(f.app.project.as_ref().unwrap().json, project);
     assert!(!f.app.dirty);
     assert!(!f.app.history.can_undo());
+}
+
+#[test]
+fn dismissing_the_duration_menu_on_the_atlas_does_not_paint_a_frame() {
+    let mut f = PanelTest::new();
+    f.select_base();
+    f.click(f.tile(0, 0));
+    let (_, opened) = f.duration_menu();
+    let apply = label_center(&opened, "Apply");
+    f.click(egui::pos2(label_center(&opened, "ms").x - 45., apply.y));
+    f.draw(vec![Event::Text("333".into())]);
+    let target = f.tile(3, 2);
+    f.click(target);
+    assert!(!egui::Popup::is_any_open(&f.ctx));
+    assert_eq!(f.frames(), [(0, 100)]);
+    f.click(target);
+    assert_eq!(f.frames(), [(0, 100), (11, 100)]);
+}
+
+#[test]
+fn duration_submenu_matches_its_neighbors_and_applies_in_one_undo() {
+    let mut f = PanelTest::new();
+    f.select_base();
+    f.click(f.tile(0, 0));
+    f.click(f.tile(1, 0));
+    let before = f.frames();
+    let (popup, opened) = f.duration_menu();
+    let labels = [
+        "Reverse frames",
+        "Set all frame durations",
+        "Delete animation",
+    ];
+    let [first, middle, last] = labels.map(|label| {
+        popup
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+                _ => None,
+            })
+            .unwrap()
+    });
+    assert_eq!(first.x, middle.x);
+    assert_eq!(middle.x, last.x);
+    assert!((middle.y - first.y - 31.).abs() <= 1.);
+    assert!((last.y - middle.y - 31.).abs() <= 1.);
+    let apply = label_center(&opened, "Apply");
+    f.click(egui::pos2(label_center(&opened, "ms").x - 45., apply.y));
+    f.draw(vec![
+        Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        Event::Text("175".into()),
+    ]);
+    assert_eq!(f.frames(), before);
+    f.click(apply);
+    assert_eq!(f.frames(), [(0, 175), (1, 175)]);
+    assert!(f.app.history.undo(f.app.project.as_mut().unwrap()));
+    assert_eq!(f.frames(), before);
+    let (_, reopened) = f.duration_menu();
+    f.click(label_center(&reopened, "Apply"));
+    assert_eq!(f.frames(), before, "undo must also be reflected on reopen");
 }
 
 #[test]

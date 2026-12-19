@@ -3,15 +3,15 @@ use crate::app::chrome::ActionTooltip as _;
 use std::collections::BTreeMap;
 
 pub(in crate::app) fn definition_list_add(ui: &mut egui::Ui, size: [f32; 2]) -> egui::Response {
-    source_controls::add_sized_button(
+    source_controls::colored_button(
         ui,
         size,
         egui::Button::image(
             egui::Image::new(egui::include_image!("../../assets/icons/add.svg"))
                 .fit_to_exact_size(Vec2::splat(20.)),
         )
-        .fill(SOURCE_ORANGE)
         .corner_radius(2.),
+        SOURCE_ORANGE,
     )
 }
 
@@ -20,32 +20,7 @@ pub(in crate::app) fn definition_list_search(
     key: impl std::hash::Hash,
 ) -> String {
     let filter_id = ui.make_persistent_id(("source-definition-search", key));
-    let mut filter = ui
-        .ctx()
-        .data_mut(|d| d.get_temp::<String>(filter_id))
-        .unwrap_or_default();
-    egui::Frame::new()
-        .fill(theme::DARK)
-        .stroke(Stroke::new(1_f32, theme::LIGHT))
-        .corner_radius(20.)
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Image::new(egui::include_image!("../../assets/icons/search.svg"))
-                        .fit_to_exact_size(Vec2::splat(16.)),
-                );
-                ui.add(
-                    source_controls::form_text_box(&mut filter)
-                        .frame(false)
-                        .hint_text(locale::tr(ui, "Search…"))
-                        .desired_width(ui.available_width()),
-                );
-            });
-        });
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(filter_id, filter.clone()));
-    filter.trim().to_lowercase()
+    source_controls::SearchBox::List(filter_id).show(ui, ui.available_width())
 }
 
 pub(in crate::app) fn definition_list_frame() -> egui::Frame {
@@ -56,10 +31,8 @@ pub(in crate::app) fn definition_list_frame() -> egui::Frame {
 }
 
 pub(super) fn enum_definition_row(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
-    let (rect, row) = ui.allocate_exact_size(
-        egui::vec2((ui.available_width() - 21.).max(20.), 33.),
-        Sense::click(),
-    );
+    let width = ui.available_width() - MENU_BUTTON_WIDTH - ui.spacing().item_spacing.x;
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(width.max(20.), 33.), Sense::click());
     if source_controls::single_line_text(
         ui,
         rect.with_min_x(rect.left() + 4.),
@@ -106,7 +79,6 @@ pub(in crate::app) fn compact_definition_body(
 struct DefinitionRow {
     uid: i64,
     identifier: String,
-    tags: Vec<String>,
     color: Color32,
     layer_color: Option<Color32>,
     layer_type: String,
@@ -125,13 +97,6 @@ impl DefinitionRow {
         Self {
             uid: def["uid"].as_i64().unwrap_or(-1),
             identifier: text(def, "identifier", "Definition").to_owned(),
-            tags: def["tags"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
             color: theme::color(text(def, color_key, "#687487")),
             layer_color: def["uiColor"].as_str().map(theme::color),
             layer_type: text(def, "type", "").to_owned(),
@@ -160,9 +125,7 @@ impl EditorApp {
         if let Some(kind) = panel_kind(panel) {
             let tilesets = panel == Panel::Tilesets;
             let compact = matches!(panel, Panel::Layers | Panel::Tilesets);
-            if compact || panel == Panel::Enums {
-                ui.add_space(if compact { 3. } else { 2. });
-            }
+            ui.add_space(if compact { 3. } else { 2. });
             ui.horizontal(|ui| {
                 let entity_add_width = 165.;
                 ui.spacing_mut().item_spacing.x = 2.;
@@ -219,41 +182,23 @@ impl EditorApp {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let no_tilesets = tilesets && definitions.is_empty() && !filtering;
-            let rows: Vec<_> = definitions
-                .iter()
-                .filter(|def| matches_filter(def))
-                .map(|def| DefinitionRow::from_definition(def, kind))
-                .collect();
-            let mut groups = BTreeMap::<Option<&str>, Vec<&DefinitionRow>>::new();
-            for row in &rows {
-                if row.tags.is_empty() {
-                    groups.entry(None).or_default().push(row);
-                } else {
-                    for tag in &row.tags {
-                        groups.entry(Some(tag)).or_default().push(row);
-                    }
-                }
-            }
-            let mut groups = groups.into_iter().collect::<Vec<_>>();
-            if tilesets {
-                groups.sort_by_cached_key(|(tag, _)| tag.map(str::to_lowercase));
-            }
-            let frame = if compact || panel == Panel::Enums {
-                definition_list_frame()
-            } else {
-                egui::Frame::NONE
-            };
-            let list_height = (height
-                - match panel {
-                    Panel::Layers | Panel::Tilesets => 100.,
-                    Panel::Enums => 98.,
-                    _ => 88.,
+            let groups = source_controls::group_by_tags(definitions);
+            // Searching hides the headers, but keeps the original group frames.
+            let multiple_groups = groups.len() > 1;
+            let groups = groups
+                .into_iter()
+                .filter_map(|(tag, defs)| {
+                    let rows: Vec<_> = defs
+                        .into_iter()
+                        .filter(|def| matches_filter(def))
+                        .map(|def| DefinitionRow::from_definition(def, kind))
+                        .collect();
+                    (!rows.is_empty()).then(|| (tag.map(str::to_owned), rows))
                 })
-            .max(40.);
-            frame.show(ui, |ui| {
-                if compact {
-                    ui.set_width((width - 10.).max(1.));
-                }
+                .collect::<Vec<_>>();
+            let list_height = (height - if compact { 100. } else { 98. }).max(40.);
+            definition_list_frame().show(ui, |ui| {
+                ui.set_width((width - 10.).max(1.));
                 if no_tilesets {
                     let rect = Rect::from_min_size(
                         ui.next_widget_position(),
@@ -287,23 +232,19 @@ impl EditorApp {
                                 );
                             });
                         }
-                        let multiple_groups = groups.len() > 1;
-                        let mut has_matches = !rows.is_empty();
+                        let mut has_matches = !groups.is_empty();
                         for (tag, definitions) in groups {
-                            ui.set_width(width.min(ui.available_width()));
-                            let show_header = if tilesets {
-                                multiple_groups && !filtering
-                            } else if panel == Panel::Enums {
-                                multiple_groups
+                            let grouped = if panel == Panel::Layers {
+                                tag.is_some()
                             } else {
-                                kind != "layers" || tag.is_some()
+                                multiple_groups
                             };
                             self.source_definition_group(
                                 ui,
                                 kind,
-                                tag,
+                                tag.as_deref(),
                                 &definitions,
-                                show_header,
+                                grouped,
                                 filtering,
                             );
                         }
@@ -398,8 +339,8 @@ impl EditorApp {
         ui: &mut egui::Ui,
         kind: &str,
         tag: Option<&str>,
-        definitions: &[&DefinitionRow],
-        show_header: bool,
+        definitions: &[DefinitionRow],
+        grouped: bool,
         filtering: bool,
     ) {
         ui.set_width(ui.available_width());
@@ -407,86 +348,49 @@ impl EditorApp {
         let layers = kind == "layers";
         let tilesets = kind == "tilesets";
         let compact = layers || tilesets;
-        let grouped_tilesets = tilesets && show_header;
+        let show_header = grouped && !filtering;
+        let framed = grouped && !layers;
         let row_height = if tilesets { 27. } else { 28. };
         let menu_width = if tilesets { 18. } else { 26. };
-        let shared_frame = enums || compact;
-        egui::Frame::new()
-            .fill(if shared_frame {
-                Color32::TRANSPARENT
-            } else {
-                theme::DARK
-            })
-            .stroke(if shared_frame {
-                Stroke::NONE
-            } else {
+        let mut hovered = false;
+        let frame = egui::Frame::new()
+            .stroke(if framed {
                 Stroke::new(1_f32, theme::LIGHT)
+            } else {
+                Stroke::NONE
             })
-            .inner_margin(if shared_frame { 0 } else { 4 })
             .show(ui, |ui| {
-                let source_kind = match kind {
-                    "entities" => "entity",
-                    "tilesets" => "tileset",
-                    "enums" => "enum",
-                    _ => kind,
-                };
-                let key = settings::tag_group_state_key(
-                    self.project
-                        .as_ref()
-                        .map(|p| text(&p.json, "iid", ""))
-                        .unwrap_or(""),
-                    source_kind,
-                    tag,
-                );
-                let mut open =
-                    filtering || !show_header || self.settings.ui_state_int(&key, None, 1) != 0;
+                let mut open = true;
                 if show_header {
-                    if grouped_tilesets {
-                        ui.add_space(2.);
-                    }
-                    let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(
-                            ui.available_width(),
-                            if grouped_tilesets { 18. } else { 20. },
-                        ),
-                        if filtering {
-                            Sense::hover()
-                        } else {
-                            Sense::click()
-                        },
+                    let source_kind = match kind {
+                        "entities" => "entity",
+                        "tilesets" => "tileset",
+                        "enums" => "enum",
+                        _ => kind,
+                    };
+                    let key = settings::tag_group_state_key(
+                        self.project
+                            .as_ref()
+                            .map(|p| text(&p.json, "iid", ""))
+                            .unwrap_or(""),
+                        source_kind,
+                        tag,
                     );
-                    ui.painter().rect_filled(rect, 0., GROUP_BAR);
-                    if !filtering {
-                        if response.clicked() {
-                            open = !open;
-                            self.settings.set_ui_state_int(&key, None, i64::from(open));
-                        }
-                        source_controls::disclosure_icon(open).paint_at(
-                            ui,
-                            Rect::from_center_size(
-                                rect.left_center() + egui::vec2(12., 0.),
-                                Vec2::splat(20.),
-                            ),
-                        );
-                    }
+                    let style = if tilesets {
+                        ui.add_space(2.);
+                        source_controls::ListGroup::Tileset
+                    } else {
+                        source_controls::ListGroup::Definition
+                    };
                     let heading = tag.unwrap_or_else(|| locale::tr(ui, "Untagged"));
-                    if source_controls::single_line_text(
-                        ui,
-                        rect.with_min_x(rect.left() + if filtering { 6. } else { 24. }),
-                        Align2::LEFT_CENTER,
-                        &heading.to_uppercase(),
-                        FontId::new(14., egui::FontFamily::Name("panel-title".into())),
-                        theme::ACCENT,
-                    ) {
-                        response.clone().detail_tooltip(heading);
-                    }
+                    (open, hovered) = style.header(ui, &mut self.settings, &key, heading);
                 }
                 if open {
-                    let margin = if grouped_tilesets {
+                    let margin = if framed {
                         egui::Margin {
-                            left: 13,
-                            right: 13,
-                            top: 9,
+                            left: 12,
+                            right: 12,
+                            top: if show_header { 9 } else { 12 },
                             bottom: 12,
                         }
                     } else {
@@ -619,7 +523,10 @@ impl EditorApp {
                                             self.source_definition_thumbnail(
                                                 ui, def, kind, rect, color,
                                             );
-                                            let available = (ui.available_width() - 42.).max(20.);
+                                            let available = (ui.available_width()
+                                                - MENU_BUTTON_WIDTH
+                                                - ui.spacing().item_spacing.x)
+                                                .max(20.);
                                             source_controls::add_sized_button(
                                                 ui,
                                                 [available, 32.],
@@ -726,10 +633,18 @@ impl EditorApp {
                     });
                 }
             });
-        if !tilesets {
-            ui.add_space(8.);
-        } else if show_header {
+        if hovered {
+            ui.painter().rect_stroke(
+                frame.response.rect,
+                0.,
+                Stroke::new(1_f32, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if framed && show_header {
             ui.add_space(3.);
+        } else if !framed && !tilesets {
+            ui.add_space(8.);
         }
     }
     pub(super) fn source_reorder_definition(

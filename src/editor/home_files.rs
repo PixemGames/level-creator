@@ -83,22 +83,14 @@ fn backup_menu_row(
         Sense::click(),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
-    ui.painter().rect_filled(
-        rect,
-        0.,
-        if response.hovered() {
-            theme::LIGHT
-        } else {
-            fill
-        },
-    );
+    let ink = panels::source_controls::paint_menu_row(ui, &response, fill);
     let name_pos = rect.left_top() + egui::vec2(20., 16.);
     ui.painter().text(
         name_pos,
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(13.333),
-        theme::ACCENT,
+        theme::TextRole::FormValue.font(),
+        ink,
     );
     if let Some(subtitle) = subtitle {
         ui.painter().text(
@@ -106,7 +98,11 @@ fn backup_menu_row(
             Align2::LEFT_CENTER,
             subtitle,
             FontId::proportional(12.),
-            Color32::from_rgb(115, 127, 157),
+            if response.hovered() || response.has_focus() {
+                ink
+            } else {
+                theme::GROUP_BAR
+            },
         );
     }
     response.clicked()
@@ -173,14 +169,14 @@ impl EditorApp {
         if let Some(entries) = entries.filter(|e| !e.is_empty()) {
             let button = |ui: &mut egui::Ui| {
                 ui.spacing_mut().button_padding = egui::vec2(2., 0.);
-                panels::source_controls::add_sized_button(
+                panels::source_controls::colored_button(
                     ui,
                     ui.max_rect().size(),
                     egui::Button::image(
                         egui::Image::new(egui::include_image!("../../assets/icons/history.svg"))
                             .fit_to_exact_size(Vec2::splat(24.)),
-                    )
-                    .fill(theme::LIGHT),
+                    ),
+                    theme::LIGHT,
                 )
             };
             let button = button(ui).action_tooltip(locale::tr(ui, "Backups"));
@@ -216,7 +212,7 @@ impl EditorApp {
                             ui.painter()
                                 .layout_no_wrap(
                                     label.to_owned(),
-                                    FontId::proportional(13.333),
+                                    theme::TextRole::FormValue.font(),
                                     Color32::WHITE,
                                 )
                                 .size()
@@ -226,7 +222,7 @@ impl EditorApp {
                         + 40.;
                     for (entry, (title, subtitle)) in entries.into_iter().zip(labels) {
                         let fill = if entry.crash {
-                            Color32::from_rgb(60, 97, 72)
+                            theme::HELP_FILL
                         } else {
                             theme::DARK
                         };
@@ -242,7 +238,7 @@ impl EditorApp {
                         }
                     }
                     if !crashes.is_empty()
-                        && backup_menu_row(ui, width, &delete, None, Color32::from_rgb(121, 17, 5))
+                        && backup_menu_row(ui, width, &delete, None, theme::button::DANGER)
                     {
                         ui.ctx().data_mut(|data| {
                             data.insert_temp(
@@ -271,17 +267,19 @@ impl EditorApp {
         else {
             return;
         };
-        let modal = egui::Modal::new(id)
-            .frame(project_dialogs::dialog_frame(20).fill(Color32::from_rgb(121, 17, 5)))
-            .show(ctx, |ui| {
-                let name = project.file_stem().unwrap_or_default().to_string_lossy();
-                let message = locale::format(
-                    ui,
-                    "Delete all crash recovery files project {name}?",
-                    &[("name", &name)],
-                );
-                project_dialogs::confirm_cancel_prompt(ui, &message)
-            });
+        let modal = project_dialogs::modal(
+            id,
+            project_dialogs::dialog_frame(20).fill(theme::button::DANGER),
+        )
+        .show(ctx, |ui| {
+            let name = project.file_stem().unwrap_or_default().to_string_lossy();
+            let message = locale::format(
+                ui,
+                "Delete all crash recovery files project {name}?",
+                &[("name", &name)],
+            );
+            project_dialogs::confirm_cancel_prompt(ui, &message)
+        });
         let (confirm, cancel) = modal.inner;
         let cancel = cancel || modal.should_close();
         let confirm = confirm
@@ -349,7 +347,7 @@ impl EditorApp {
             )
         };
         let color = egui::include_image!("../../assets/icons/color.svg");
-        let font = FontId::proportional(13.333);
+        let font = theme::TextRole::FormValue.font();
         let rows: Vec<_> = [
             Some((RecentAction::Open, open, Some(open_icon), false)),
             Some((
@@ -398,12 +396,8 @@ impl EditorApp {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(width, height + border), Sense::click());
             let center = rect.left_center() + egui::vec2(0., border * 0.5);
-            let text_color = if response.hovered() {
-                ui.painter().rect_filled(rect, 0., theme::ACCENT);
-                Color32::BLACK
-            } else {
-                theme::ACCENT
-            };
+            let text_color =
+                panels::source_controls::paint_menu_row(ui, &response, Color32::TRANSPARENT);
             if border > 0. {
                 ui.painter().hline(
                     rect.x_range(),
@@ -458,6 +452,56 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_menu_highlights_the_whole_row_and_keeps_delete_distinct() {
+        for (fill, hover) in [
+            (theme::DARK, theme::ACCENT),
+            (theme::HELP_FILL, theme::ACCENT),
+            (
+                theme::button::DANGER,
+                theme::button::hover(theme::button::DANGER),
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let draw = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let subtitle = (fill != theme::button::DANGER).then_some("timestamp");
+                            backup_menu_row(ui, 200., "action", subtitle, fill);
+                        });
+                    },
+                )
+            };
+            let out = draw(vec![egui::Event::PointerGone]);
+            let row = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect.width() == 200. && r.fill == fill => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let out = draw(vec![egui::Event::PointerMoved(
+                row.right_bottom() - Vec2::splat(4.),
+            )]);
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.rect == row && r.fill == hover
+            )));
+            assert_eq!(
+                out.platform_output.cursor_icon,
+                egui::CursorIcon::PointingHand
+            );
+        }
+    }
 
     #[test]
     fn backup_menu_labels_distinguish_recent_old_and_crash_backups_in_both_languages() {

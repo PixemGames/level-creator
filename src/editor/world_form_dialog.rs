@@ -110,30 +110,21 @@ impl EditorApp {
             let fill = if matches!(pending.action, WorldFormAction::DuplicateLevel(_)) {
                 theme::MEDIUM
             } else {
-                Color32::from_rgb(121, 17, 5)
+                theme::button::DANGER
             };
-            egui::Modal::new(dialog_id())
-                .frame(
-                    project_dialogs::dialog_frame(20)
-                        .corner_radius(4.)
-                        .fill(fill),
-                )
-                .backdrop_color(Color32::from_black_alpha(140))
+            project_dialogs::modal(
+                dialog_id(),
+                project_dialogs::dialog_frame(20)
+                    .corner_radius(4.)
+                    .fill(fill),
+            )
         };
         let modal = modal.show(ctx, |ui| {
             let prompt = locale::tr(ui, prompt);
             project_dialogs::confirmation_prompt(ui, prompt);
             let actions = egui::Frame::new()
                 .inner_margin(1)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let size = egui::vec2((ui.available_width() - 2.) * 0.5, 35.);
-                        let confirm = project_dialogs::button(ui, "CONFIRM", size, false, 13.333);
-                        let cancel = project_dialogs::button(ui, "CANCEL", size, true, 13.333);
-                        (confirm.clicked(), cancel.clicked())
-                    })
-                    .inner
-                })
+                .show(ui, project_dialogs::confirm_cancel_buttons)
                 .inner;
             ui.add_space(2.);
             actions

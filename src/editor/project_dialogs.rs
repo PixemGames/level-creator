@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::chrome::ActionTooltip as _;
 
 pub(super) enum ApplicationWrite {
     Save(PathBuf),
@@ -103,9 +104,7 @@ impl EditorApp {
             ctx.data_mut(|data| data.remove::<(PathBuf, PathBuf)>(id));
             return;
         }
-        let modal = egui::Modal::new(id)
-            .frame(dialog_frame(20))
-            .backdrop_color(Color32::from_black_alpha(140))
+        let modal = modal(id, dialog_frame(20))
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 40.).clamp(0., 358.));
                 ui.set_min_height(120.);
@@ -116,12 +115,7 @@ impl EditorApp {
                     .insert(egui::TextStyle::Body, theme::TextRole::DialogBody.font());
                 ui.label(locale::tr(ui, "WARNING: restoring this backup will REPLACE the original project file with this version."));
                 ui.label(locale::tr(ui, "Are you sure?"));
-                ui.horizontal(|ui| {
-                    let size = egui::vec2((ui.available_width() - 2.) * 0.5, 35.);
-                    let confirm = button(ui, "CONFIRM", size, false, 13.333).clicked();
-                    let cancel = button(ui, "CANCEL", size, true, 13.333).clicked();
-                    (confirm, cancel)
-                }).inner
+                confirm_cancel_buttons(ui)
             });
         let (confirm, cancel) = modal.inner;
         let cancel = cancel || modal.should_close();
@@ -139,6 +133,12 @@ impl EditorApp {
             }
         }
     }
+}
+
+pub(super) fn modal(id: egui::Id, frame: egui::Frame) -> egui::Modal {
+    egui::Modal::new(id)
+        .frame(frame)
+        .backdrop_color(Color32::from_black_alpha(140))
 }
 
 pub(super) fn dialog_frame(padding: i8) -> egui::Frame {
@@ -186,9 +186,16 @@ pub(super) fn confirmation_prompt(ui: &mut egui::Ui, message: &str) -> f32 {
 }
 
 pub(super) fn confirm_cancel_prompt(ui: &mut egui::Ui, message: &str) -> (bool, bool) {
-    let width = confirmation_prompt(ui, message);
+    confirmation_prompt(ui, message);
+    confirm_cancel_buttons(ui)
+}
+
+pub(super) fn confirm_cancel_buttons(ui: &mut egui::Ui) -> (bool, bool) {
     ui.horizontal(|ui| {
-        let size = egui::vec2((width - ui.spacing().item_spacing.x) * 0.5, 35.);
+        let size = egui::vec2(
+            (ui.available_width() - ui.spacing().item_spacing.x) * 0.5,
+            35.,
+        );
         let confirm = button(ui, "CONFIRM", size, false, 13.333).clicked();
         let cancel = button(ui, "CANCEL", size, true, 13.333).clicked();
         (confirm, cancel)
@@ -203,31 +210,34 @@ pub(super) fn show_dialog<R>(
     max_width: f32,
     contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::ModalResponse<R> {
-    let width = (ctx.content_rect().width() - 24.).clamp(40., max_width);
-    egui::Modal::new(id)
-        .frame(dialog_frame(0).stroke(Stroke::new(1_f32, theme::LIGHT)))
-        .backdrop_color(Color32::from_black_alpha(140))
-        .show(ctx, |ui| {
-            ui.set_width(width);
-            ui.set_min_height(
-                MIN_DIALOG_SIZE
-                    .y
-                    .min((ctx.content_rect().height() - 24.).max(0.)),
-            );
-            ui.spacing_mut().item_spacing.y = 0.;
-            dialog_title(ui, title, width, theme::LIGHT);
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(DIALOG_SIDE_PADDING, 16))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6., 10.);
-                    ui.style_mut()
-                        .text_styles
-                        .insert(egui::TextStyle::Body, theme::TextRole::DialogBody.font());
-                    ui.spacing_mut().scroll = panels::source_controls::scroll_style();
-                    contents(ui)
-                })
-                .inner
-        })
+    let available = (ctx.content_rect().size() - Vec2::splat(24.)).max(Vec2::ZERO);
+    let width = available.x.clamp(40., max_width);
+    modal(id, dialog_frame(0).stroke(Stroke::new(1_f32, theme::LIGHT))).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.set_max_height(available.y);
+        ui.set_min_height(MIN_DIALOG_SIZE.y.min(available.y));
+        ui.spacing_mut().item_spacing.y = 0.;
+        dialog_title(ui, title, width, theme::LIGHT);
+        let visuals = panels::source_controls::scroll_visuals(ui);
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(0.)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                *ui.visuals_mut() = visuals;
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(DIALOG_SIDE_PADDING, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = egui::vec2(6., 10.);
+                        ui.style_mut()
+                            .text_styles
+                            .insert(egui::TextStyle::Body, theme::TextRole::DialogBody.font());
+                        contents(ui)
+                    })
+                    .inner
+            })
+            .inner
+    })
 }
 
 pub(super) fn action(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
@@ -243,16 +253,16 @@ pub(super) fn action_with_width(
     button(ui, label, egui::vec2(width, 34.), !primary, 13.333)
 }
 
+pub(super) fn warning_frame() -> egui::Frame {
+    dialog_frame(20)
+        .corner_radius(0.)
+        .fill(theme::button::DANGER)
+        .stroke(Stroke::new(1_f32, theme::button::PRIMARY))
+}
+
 pub(super) fn form_warning_dialog(id: egui::Id) -> egui::Modal {
-    egui::Modal::new(id)
+    modal(id, warning_frame())
         .area(egui::Modal::default_area(id).anchor(Align2::LEFT_TOP, [0., 16.]))
-        .frame(
-            dialog_frame(20)
-                .corner_radius(0.)
-                .fill(Color32::from_rgb(121, 17, 5))
-                .stroke(Stroke::new(1_f32, Color32::from_rgb(227, 77, 0))),
-        )
-        .backdrop_color(Color32::from_black_alpha(140))
 }
 
 pub(super) fn button(
@@ -263,21 +273,21 @@ pub(super) fn button(
     font_size: f32,
 ) -> egui::Response {
     let label = locale::tr(ui, label);
-    super::panels::source_controls::add_sized_button(
+    panels::source_controls::colored_button(
         ui,
         size,
         egui::Button::new(RichText::new(label).size(font_size).color(Color32::WHITE))
-            .fill(if gray {
-                theme::LIGHT
-            } else {
-                Color32::from_rgb(227, 77, 0)
-            })
             .corner_radius(2),
+        if gray {
+            theme::LIGHT
+        } else {
+            theme::button::PRIMARY
+        },
     )
 }
 
 pub(super) fn dialog_title(ui: &mut egui::Ui, title: &str, width: f32, fill: Color32) {
-    let (header, _) = ui.allocate_exact_size(egui::vec2(width, 36.), Sense::hover());
+    let (header, response) = ui.allocate_exact_size(egui::vec2(width, 36.), Sense::hover());
     ui.painter().rect_filled(header, 0., fill);
     let mut job = egui::text::LayoutJob::simple_singleline(
         locale::tr(ui, title).to_owned(),
@@ -292,7 +302,11 @@ pub(super) fn dialog_title(ui: &mut egui::Ui, title: &str, width: f32, fill: Col
     let position = Align2::LEFT_CENTER
         .anchor_size(header.left_center() + egui::vec2(inset, 0.), galley.size())
         .min;
-    ui.painter().galley(position, galley, Color32::WHITE);
+    if galley.elided {
+        response.detail_tooltip(galley.text());
+    }
+    ui.painter_at(header)
+        .galley(position, galley, Color32::WHITE);
 }
 
 fn save_warning(ui: &mut egui::Ui, width: f32, message: String) {
@@ -456,47 +470,48 @@ impl EditorApp {
             ),
             None => return,
         };
-        let modal = egui::Modal::new(egui::Id::new("application-directory-write"))
-            .frame(dialog_frame(20))
-            .backdrop_color(Color32::from_black_alpha(140))
-            .show(ctx, |ui| {
-                let width = (ctx.content_rect().width() - 56.).clamp(140., 360.);
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = egui::vec2(0., 2.);
-                let normal = theme::TextRole::DialogBody.font();
-                let bold = theme::TextRole::StrongBody.font();
-                let mut warning = egui::text::LayoutJob::default();
-                warning.append(
-                    locale::tr(ui, "WARNING:"),
-                    0.,
-                    egui::TextFormat::simple(bold.clone(), Color32::WHITE),
-                );
-                warning.append(
-                    locale::tr(ui, message),
-                    0.,
-                    egui::TextFormat::simple(normal, Color32::WHITE),
-                );
-                ui.add_space(14.);
-                ui.label(warning);
-                ui.add_space(11.);
-                ui.label(
-                    RichText::new(locale::tr(
-                        ui,
-                        "Any file saved here will be LOST during next app update.",
-                    ))
-                    .font(bold)
-                    .color(Color32::WHITE),
-                );
-                ui.add_space(13.);
-                let mut clicked = None;
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                for (index, label) in [alternative, here, "Cancel"].into_iter().enumerate() {
-                    if button(ui, label, egui::vec2(width, 35.), index != 0, 13.333).clicked() {
-                        clicked = Some(index);
-                    }
+        let modal = modal(
+            egui::Id::new("application-directory-write"),
+            dialog_frame(20),
+        )
+        .show(ctx, |ui| {
+            let width = (ctx.content_rect().width() - 56.).clamp(140., 360.);
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = egui::vec2(0., 2.);
+            let normal = theme::TextRole::DialogBody.font();
+            let bold = theme::TextRole::StrongBody.font();
+            let mut warning = egui::text::LayoutJob::default();
+            warning.append(
+                locale::tr(ui, "WARNING:"),
+                0.,
+                egui::TextFormat::simple(bold.clone(), Color32::WHITE),
+            );
+            warning.append(
+                locale::tr(ui, message),
+                0.,
+                egui::TextFormat::simple(normal, Color32::WHITE),
+            );
+            ui.add_space(14.);
+            ui.label(warning);
+            ui.add_space(11.);
+            ui.label(
+                RichText::new(locale::tr(
+                    ui,
+                    "Any file saved here will be LOST during next app update.",
+                ))
+                .font(bold)
+                .color(Color32::WHITE),
+            );
+            ui.add_space(13.);
+            let mut clicked = None;
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            for (index, label) in [alternative, here, "Cancel"].into_iter().enumerate() {
+                if button(ui, label, egui::vec2(width, 35.), index != 0, 13.333).clicked() {
+                    clicked = Some(index);
                 }
-                clicked
-            });
+            }
+            clicked
+        });
         let Some(choice) = modal.inner.or_else(|| modal.should_close().then_some(2)) else {
             return;
         };
@@ -556,70 +571,71 @@ impl EditorApp {
         };
         const ERROR_HEADER: Color32 = Color32::from_rgb(227, 77, 0);
         const ERROR_BODY: Color32 = Color32::from_rgb(121, 17, 5);
-        let modal = egui::Modal::new(egui::Id::new("project-save-failure"))
-            .frame(dialog_frame(0).fill(ERROR_BODY))
-            .backdrop_color(Color32::from_black_alpha(140))
-            .show(ctx, |ui| {
-                let width = (ctx.content_rect().width() - 16.).clamp(180., 500.);
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = egui::vec2(2., 2.);
-                dialog_title(ui, "ERROR DURING PROJECT SAVING", width, ERROR_HEADER);
-                egui::Frame::new()
-                    .inner_margin(egui::Margin {
-                        left: 20,
-                        right: 20,
-                        top: 15,
-                        bottom: 23,
-                    })
-                    .show(ui, |ui| {
-                        let width = width - 40.;
-                        ui.set_width(width);
-                        let body = |text: &str| {
-                            RichText::new(text)
-                                .font(theme::TextRole::DialogBody.font())
-                                .color(Color32::WHITE)
-                        };
-                        save_warning(ui, width, message);
-                        ui.add_space(13.);
-                        ui.label(body(locale::tr(ui, detail)));
-                        ui.add_space(16.);
-                        let size = egui::vec2(width, 35.);
-                        let mut choice = None;
-                        if button(ui, "RETRY", size, false, 13.333).clicked() {
-                            choice = Some(Choice::Retry);
+        let modal = modal(
+            egui::Id::new("project-save-failure"),
+            dialog_frame(0).fill(ERROR_BODY),
+        )
+        .show(ctx, |ui| {
+            let width = (ctx.content_rect().width() - 16.).clamp(180., 500.);
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = egui::vec2(2., 2.);
+            dialog_title(ui, "ERROR DURING PROJECT SAVING", width, ERROR_HEADER);
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 20,
+                    right: 20,
+                    top: 15,
+                    bottom: 23,
+                })
+                .show(ui, |ui| {
+                    let width = width - 40.;
+                    ui.set_width(width);
+                    let body = |text: &str| {
+                        RichText::new(text)
+                            .font(theme::TextRole::DialogBody.font())
+                            .color(Color32::WHITE)
+                    };
+                    save_warning(ui, width, message);
+                    ui.add_space(13.);
+                    ui.label(body(locale::tr(ui, detail)));
+                    ui.add_space(16.);
+                    let size = egui::vec2(width, 35.);
+                    let mut choice = None;
+                    if button(ui, "RETRY", size, false, 13.333).clicked() {
+                        choice = Some(Choice::Retry);
+                    }
+                    if button(ui, "SAVE AS...", size, true, 13.333).clicked() {
+                        choice = Some(Choice::SaveAs);
+                    }
+                    ui.horizontal(|ui| {
+                        let open_width = 178_f32.min(width * 0.55);
+                        if button(
+                            ui,
+                            "OPEN PROJECT FOLDER",
+                            egui::vec2(open_width, 35.),
+                            true,
+                            13.333,
+                        )
+                        .clicked()
+                        {
+                            choice = Some(Choice::OpenFolder);
                         }
-                        if button(ui, "SAVE AS...", size, true, 13.333).clicked() {
-                            choice = Some(Choice::SaveAs);
+                        if button(
+                            ui,
+                            "CANCEL",
+                            egui::vec2(width - open_width - 2., 35.),
+                            true,
+                            13.333,
+                        )
+                        .clicked()
+                        {
+                            choice = Some(Choice::Cancel);
                         }
-                        ui.horizontal(|ui| {
-                            let open_width = 178_f32.min(width * 0.55);
-                            if button(
-                                ui,
-                                "OPEN PROJECT FOLDER",
-                                egui::vec2(open_width, 35.),
-                                true,
-                                13.333,
-                            )
-                            .clicked()
-                            {
-                                choice = Some(Choice::OpenFolder);
-                            }
-                            if button(
-                                ui,
-                                "CANCEL",
-                                egui::vec2(width - open_width - 2., 35.),
-                                true,
-                                13.333,
-                            )
-                            .clicked()
-                            {
-                                choice = Some(Choice::Cancel);
-                            }
-                        });
-                        choice
-                    })
-                    .inner
-            });
+                    });
+                    choice
+                })
+                .inner
+        });
         let Some(choice) = modal
             .inner
             .or_else(|| modal.should_close().then_some(Choice::Cancel))
@@ -654,17 +670,14 @@ impl EditorApp {
         let Some(services::SaveFailure::MissingTarget(path)) = &self.save_failure else {
             return;
         };
-        let modal = egui::Modal::new(egui::Id::new("missing-save-target"))
-            .frame(dialog_frame(20))
-            .backdrop_color(Color32::from_black_alpha(140))
-            .show(ctx, |ui| {
-                let message = locale::format(
-                    ui,
-                    "The project file is no longer in {path}. Save to this path anyway?",
-                    &[("path", &path.display().to_string())],
-                );
-                confirm_cancel_prompt(ui, &message)
-            });
+        let modal = modal(egui::Id::new("missing-save-target"), dialog_frame(20)).show(ctx, |ui| {
+            let message = locale::format(
+                ui,
+                "The project file is no longer in {path}. Save to this path anyway?",
+                &[("path", &path.display().to_string())],
+            );
+            confirm_cancel_prompt(ui, &message)
+        });
         let (confirm, cancel) = modal.inner;
         if (confirm || cancel || modal.should_close())
             && let Some(services::SaveFailure::MissingTarget(path)) = self.save_failure.take()
@@ -678,24 +691,21 @@ impl EditorApp {
 
     pub(super) fn show_unsaved_changes_dialog(&mut self, ctx: &egui::Context) {
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("unsaved-changes"))
-            .frame(dialog_frame(20))
-            .backdrop_color(Color32::from_black_alpha(140))
-            .show(ctx, |ui| {
-                let message = locale::tr(ui, "Do you want to save before leaving?");
-                let width = confirmation_prompt(ui, message);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.;
-                    let button_width = (width - 2. * ui.spacing().item_spacing.x) / 3.;
-                    for (index, label) in ["YES", "NO", "CANCEL"].into_iter().enumerate() {
-                        if button(ui, label, egui::vec2(button_width, 35.), index == 2, 14.667)
-                            .clicked()
-                        {
-                            choice = Some(index);
-                        }
+        let modal = modal(egui::Id::new("unsaved-changes"), dialog_frame(20)).show(ctx, |ui| {
+            let message = locale::tr(ui, "Do you want to save before leaving?");
+            let width = confirmation_prompt(ui, message);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let button_width = (width - 2. * ui.spacing().item_spacing.x) / 3.;
+                for (index, label) in ["YES", "NO", "CANCEL"].into_iter().enumerate() {
+                    if button(ui, label, egui::vec2(button_width, 35.), index == 2, 14.667)
+                        .clicked()
+                    {
+                        choice = Some(index);
                     }
-                });
+                }
             });
+        });
         match choice {
             Some(0) if self.save(false) => {
                 if let Some(action) = self.pending.take() {
@@ -715,9 +725,7 @@ impl EditorApp {
 
     pub(super) fn show_backup_suggestion(&mut self, ctx: &egui::Context) {
         let mut enable = None;
-        egui::Modal::new(egui::Id::new("suggest-backups"))
-            .frame(dialog_frame(0))
-            .backdrop_color(Color32::from_black_alpha(140))
+        modal(egui::Id::new("suggest-backups"), dialog_frame(0))
             .show(ctx, |ui| {
                 let width = (ctx.content_rect().width() - 16.).clamp(1., 400.);
                 ui.set_width(width);
@@ -850,16 +858,117 @@ mod tests {
     }
 
     #[test]
+    fn dialog_actions_highlight_only_the_hovered_enabled_button() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    show_dialog(ctx, egui::Id::new("action-colors"), "Title", 540., |ui| {
+                        ui.horizontal(|ui| {
+                            action(ui, "Confirm", true);
+                            action(ui, "Cancel", false);
+                            panels::source_controls::button(ui, "Details");
+                            ui.add_enabled_ui(false, |ui| action(ui, "Retry", true));
+                        });
+                    });
+                },
+            )
+        };
+        draw(vec![]);
+        let initial = draw(vec![]);
+        let confirm = label(&initial, "Confirm").center();
+        let cancel = label(&initial, "Cancel").center();
+        let retry = label(&initial, "Retry").center();
+        let filled = |output: &egui::FullOutput, point, color| {
+            output.shapes.iter().any(|s| {
+                matches!(&s.shape,
+                egui::Shape::Rect(rect) if rect.fill == color && rect.rect.contains(point))
+            })
+        };
+        let primary = draw(vec![egui::Event::PointerMoved(confirm)]);
+        assert!(filled(&primary, confirm, Color32::from_rgb(255, 93, 74)));
+        assert!(filled(&primary, cancel, theme::LIGHT));
+        assert_eq!(
+            primary.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+        let secondary = draw(vec![egui::Event::PointerMoved(cancel)]);
+        assert!(filled(&secondary, confirm, Color32::from_rgb(227, 77, 0)));
+        assert!(filled(&secondary, cancel, theme::GROUP_BAR));
+        let details = label(&initial, "Details").center();
+        let basic = draw(vec![egui::Event::PointerMoved(details)]);
+        assert!(filled(&basic, details, theme::LIGHT));
+        let disabled = draw(vec![egui::Event::PointerMoved(retry)]);
+        assert!(!filled(&disabled, retry, Color32::from_rgb(255, 93, 74)));
+        assert_ne!(
+            disabled.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+    }
+
+    #[test]
+    fn short_window_keeps_dialog_title_fixed_and_actions_reachable_by_scrolling() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 210.));
+        let id = egui::Id::new("short-dialog");
+        let draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    show_dialog(ctx, id, "Title", 500., |ui| {
+                        for _ in 0..12 {
+                            ui.label("A line of diagnostics");
+                        }
+                        action(ui, "Close", false);
+                    });
+                },
+            )
+        };
+        draw(vec![]);
+        let initial = draw(vec![]);
+        let title = label(&initial, "Title");
+        assert!(screen.contains_rect(ctx.memory(|m| m.area_rect(id)).unwrap()));
+        draw(vec![
+            egui::Event::PointerMoved(screen.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -1000.),
+                modifiers: Default::default(),
+            },
+        ]);
+        for _ in 0..8 {
+            draw(vec![]);
+        }
+        let scrolled = draw(vec![]);
+        assert_eq!(label(&scrolled, "Title"), title);
+        let close = label(&scrolled, "Close");
+        assert!(screen.contains_rect(close) && close.top() > title.bottom());
+    }
+
+    #[test]
     fn shared_dialog_fits_a_narrow_window_with_a_long_title() {
         let title = "The editor encountered an unexpected error";
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         ctx.style_mut(|style| style.animation_time = 0.);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 480.));
-        let draw = || {
+        let draw = |events| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
+                    events,
                     ..Default::default()
                 },
                 |ctx| {
@@ -879,8 +988,8 @@ mod tests {
                 },
             )
         };
-        draw();
-        let output = draw();
+        draw(vec![]);
+        let output = draw(vec![]);
         let value = output
             .shapes
             .iter()
@@ -894,6 +1003,16 @@ mod tests {
         for action in ["Close app", "Keep window"] {
             assert!(screen.contains_rect(label(&output, action)));
         }
+        ctx.style_mut(|style| style.interaction.tooltip_delay = 0.);
+        draw(vec![egui::Event::PointerMoved(
+            value.visual_bounding_rect().center(),
+        )]);
+        draw(vec![]);
+        let hover = draw(vec![]);
+        assert!(hover.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == title && !t.galley.elided
+                && t.galley.job.sections[0].format.color == theme::HELP_TEXT
+        )));
     }
 
     #[test]

@@ -269,12 +269,11 @@ pub(super) fn show(
                             "../../../assets/icons/delete.svg"
                         ))
                         .fit_to_exact_size(Vec2::splat(18.));
-                        source_controls::add_sized_button(
+                        source_controls::colored_button(
                             ui,
                             delete_size,
-                            egui::Button::image(icon)
-                                .fill(Color32::from_rgb(121, 17, 5))
-                                .corner_radius(2.),
+                            egui::Button::image(icon).corner_radius(2.),
+                            theme::button::DANGER,
                         )
                     })
                     .inner;

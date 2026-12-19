@@ -1799,11 +1799,11 @@ impl EditorApp {
                 });
             }
             enum_values_heading(ui);
-            let add_value = source_controls::add_sized_button(
+            let add_value = source_controls::colored_button(
                 ui,
                 [ui.available_width(), 35.],
-                egui::Button::new(locale::tr(ui, "Add a new value").to_uppercase())
-                    .fill(theme::LIGHT),
+                egui::Button::new(locale::tr(ui, "Add a new value").to_uppercase()),
+                theme::LIGHT,
             )
             .clicked();
             let focus_id = ui.make_persistent_id((
@@ -2048,13 +2048,7 @@ impl EditorApp {
                         .color(Color32::WHITE),
                 );
                 ui.add_space(16.);
-                ui.horizontal(|ui| {
-                    let size = egui::vec2((width - 2.) * 0.5, 35.);
-                    let confirm = project_dialogs::button(ui, "CONFIRM", size, false, 13.333);
-                    let cancel = project_dialogs::button(ui, "CANCEL", size, true, 13.333);
-                    (confirm.clicked(), cancel.clicked())
-                })
-                .inner
+                project_dialogs::confirm_cancel_buttons(ui)
             });
         let (confirm, cancel) = modal.inner;
         let closed = cancel || modal.should_close();
@@ -3148,12 +3142,7 @@ fn enum_values_heading(ui: &mut egui::Ui) {
 fn enum_value_list(ui: &mut egui::Ui, uid: i64, contents: impl FnOnce(&mut egui::Ui)) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 4.;
-        ui.spacing_mut().scroll = egui::style::ScrollStyle {
-            bar_width: 10.,
-            bar_inner_margin: 0.,
-            bar_outer_margin: 0.,
-            ..egui::style::ScrollStyle::solid()
-        };
+        ui.spacing_mut().scroll = theme::scroll_style();
         egui::ScrollArea::vertical()
             .id_salt(("enum-values", uid))
             .max_height(ui.available_height())

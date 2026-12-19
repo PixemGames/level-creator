@@ -790,12 +790,12 @@ impl EditorApp {
             layer_row(ui, "Advanced operations", |ui| {
                 let icon = egui::Image::new(egui::include_image!("../../assets/icons/flatten.svg"))
                     .fit_to_exact_size(egui::vec2(16., 18.));
-                bake = source_controls::add_sized_button(
+                bake = source_controls::colored_button(
                     ui,
                     egui::vec2(ui.available_width(), 35.),
                     egui::Button::image_and_text(icon, locale::tr(ui, "BAKE AUTO-LAYER"))
-                        .fill(SOURCE_ORANGE)
                         .corner_radius(2.),
+                    SOURCE_ORANGE,
                 )
                 .clicked();
             });

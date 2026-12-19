@@ -217,16 +217,18 @@ fn field_enum_menu(ui: &mut egui::Ui, defs: &Value) -> Option<FieldTypeChoice> {
                 for def in defs[group].as_array().into_iter().flatten() {
                     empty = false;
                     let name = text(def, "identifier", "Enum");
-                    if source_controls::literal_button(ui, name).clicked() {
+                    if source_controls::literal_menu_item(ui, name).clicked() {
                         choice = Some(FieldTypeChoice::Type(format!("{prefix}.{name}")));
                     }
                 }
             }
             if empty {
-                ui.label(locale::tr(ui, "Create an enum in the Enum panel first."));
-                if project_dialogs::action(ui, "Open enum panel", false).clicked() {
-                    choice = Some(FieldTypeChoice::OpenEnums);
-                }
+                egui::Frame::new().inner_margin(8).show(ui, |ui| {
+                    ui.label(locale::tr(ui, "Create an enum in the Enum panel first."));
+                    if project_dialogs::action(ui, "Open enum panel", false).clicked() {
+                        choice = Some(FieldTypeChoice::OpenEnums);
+                    }
+                });
             }
         });
     if choice.is_some() {
@@ -1360,29 +1362,40 @@ impl EditorApp {
                     y,
                 ));
             let mut choice = None;
-            let modal = egui::Modal::new(id).area(area)
-                .frame(project_dialogs::dialog_frame(4).corner_radius(0).stroke(Stroke::new(1_f32, theme::LIGHT)))
+            let modal = egui::Modal::new(id)
+                .area(area)
+                .frame(
+                    project_dialogs::dialog_frame(4)
+                        .corner_radius(0)
+                        .stroke(Stroke::new(1_f32, theme::LIGHT)),
+                )
                 .show(ctx, |ui| {
                     ui.set_width(width);
-                    egui::ScrollArea::vertical().max_height((above.max(below) - 10.).max(side)).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(2.);
-                        for row in types.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                for &(kind, label, example) in row {
-                                    let card = field_type_card(ui, kind, label, example, side);
-                                    if kind == "Enum" {
-                                        if let Some(menu) = egui::Popup::menu(&card).show(|ui| {
-                                            field_enum_menu(ui, &self.project.as_ref().unwrap().json["defs"])
-                                        }) {
-                                            choice = menu.inner;
+                    egui::ScrollArea::vertical()
+                        .max_height((above.max(below) - 10.).max(side))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(2.);
+                            for row in types.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    for &(kind, label, example) in row {
+                                        let card = field_type_card(ui, kind, label, example, side);
+                                        if kind == "Enum" {
+                                            let defs = &self.project.as_ref().unwrap().json["defs"];
+                                            let popup = egui::Popup::menu(&card).frame(
+                                                source_controls::context_menu_frame(ui.style()),
+                                            );
+                                            if let Some(menu) =
+                                                popup.show(|ui| field_enum_menu(ui, defs))
+                                            {
+                                                choice = menu.inner;
+                                            }
+                                        } else if card.clicked() {
+                                            choice = Some(FieldTypeChoice::Type(kind.into()));
                                         }
-                                    } else if card.clicked() {
-                                        choice = Some(FieldTypeChoice::Type(kind.into()));
                                     }
-                                }
-                            });
-                        }
-                    });
+                                });
+                            }
+                        });
                 });
             open = !modal.should_close();
             match choice {

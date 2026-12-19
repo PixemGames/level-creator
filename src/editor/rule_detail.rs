@@ -909,13 +909,13 @@ impl EditorApp {
             rule_guidance::explanation(ui, width, description).bottom()
                 - pattern.response.rect.top()
         } else {
-            if source_controls::add_sized_button(
+            if source_controls::colored_button(
                 ui,
                 [width, 31.],
                 egui::Button::new(
                     RichText::new(locale::tr(ui, "Enable help")).color(theme::HELP_TEXT),
-                )
-                .fill(theme::HELP_FILL),
+                ),
+                theme::HELP_FILL,
             )
             .clicked()
             {
@@ -1335,9 +1335,10 @@ impl EditorApp {
                 RichText::new(locale::tr(ui, "RESET ALL OFFSETS"))
                     .size(13.333)
                     .color(Color32::WHITE),
-            )
-            .fill(Color32::from_rgb(121, 17, 5));
-            if source_controls::add_sized_button(ui, [458., 43.], reset).clicked() {
+            );
+            if source_controls::colored_button(ui, [458., 43.], reset, theme::button::DANGER)
+                .clicked()
+            {
                 offsets = [[0; 3]; 2];
             }
         });

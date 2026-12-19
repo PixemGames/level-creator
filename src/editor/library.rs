@@ -3,31 +3,11 @@ use crate::app::chrome::ActionTooltip as _;
 use serde_json::json;
 mod home_layout;
 
-fn palette_search(ui: &mut egui::Ui, search: &mut String, columns: &mut usize) {
+fn palette_search(ui: &mut egui::Ui, search_id: egui::Id, columns: &mut usize) -> String {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 14.;
         let width = (ui.available_width() - 43.).max(30.);
-        ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(100);
-        ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::same(100);
-        ui.visuals_mut().widgets.active.corner_radius = egui::CornerRadius::same(100);
-        let response = ui.add_sized(
-            [width, 33.],
-            panels::source_controls::form_text_box(search)
-                .hint_text(locale::tr(ui, "Search…"))
-                .margin(egui::Margin {
-                    left: 28,
-                    right: 8,
-                    top: 0,
-                    bottom: 0,
-                }),
-        );
-        egui::Image::new(egui::include_image!("../../assets/icons/search.svg")).paint_at(
-            ui,
-            Rect::from_center_size(
-                egui::pos2(response.rect.left() + 16., response.rect.center().y),
-                Vec2::splat(17.),
-            ),
-        );
+        let filter = panels::source_controls::SearchBox::List(search_id).show(ui, width);
         ui.spacing_mut().button_padding = egui::vec2(2., 2.);
         ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -38,7 +18,9 @@ fn palette_search(ui: &mut egui::Ui, search: &mut String, columns: &mut usize) {
         if let Some(next) = panels::source_controls::palette_columns_menu(&button, *columns) {
             *columns = next;
         }
-    });
+        filter
+    })
+    .inner
 }
 fn palette_group(
     ui: &mut egui::Ui,
@@ -48,43 +30,18 @@ fn palette_group(
     color: Color32,
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.add_space(2.);
-    let sense = if collapse_key.is_some() {
-        Sense::click()
+    let (open, hovered) = if let Some(key) = collapse_key {
+        ui.add_space(2.);
+        panels::source_controls::ListGroup::Palette(color).header(ui, settings, &key, title)
     } else {
-        Sense::hover()
+        (true, false)
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 17.), sense);
-    ui.painter()
-        .rect_filled(rect, 0., Color32::from_rgb(115, 127, 157));
-    let mut open = true;
-    let label_inset = if let Some(key) = collapse_key {
-        open = settings.ui_state_int(&key, None, 1) != 0;
-        if response.clicked() {
-            open = !open;
-            settings.set_ui_state_int(&key, None, i64::from(open));
-        }
-        panels::source_controls::disclosure_icon(open).paint_at(
-            ui,
-            Rect::from_center_size(rect.left_center() + egui::vec2(12., 0.), Vec2::splat(15.)),
-        );
-        24.
-    } else {
-        6.
-    };
-    if panels::source_controls::single_line_text(
-        ui,
-        rect.with_min_x(rect.left() + label_inset),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::new(12., egui::FontFamily::Name("panel-title".into())),
-        color,
-    ) {
-        response.clone().detail_tooltip(title);
-    }
     if open {
         egui::Frame::new()
-            .stroke(Stroke::new(1_f32, theme::LIGHT))
+            .stroke(Stroke::new(
+                1_f32,
+                if hovered { theme::ACCENT } else { theme::LIGHT },
+            ))
             .inner_margin(4)
             .show(ui, body);
         ui.add_space(8.);
@@ -491,30 +448,21 @@ impl EditorApp {
         let (search, columns, scroll, outer_margin) =
             if let Some((search_key, column_key)) = search_keys {
                 let search_id = ui.make_persistent_id((search_key, project_iid, layer_uid));
-                let mut search = ui
-                    .data_mut(|d| d.get_temp::<String>(search_id))
-                    .unwrap_or_default();
                 let columns_key = format!("{column_key}_{layer_uid}");
                 let previous_columns = self
                     .settings
                     .ui_state_int(&columns_key, project_iid, 1)
                     .clamp(1, 10) as usize;
                 let mut columns = previous_columns;
-                palette_search(ui, &mut search, &mut columns);
+                let search = palette_search(ui, search_id, &mut columns);
                 if columns != previous_columns {
                     self.settings
                         .set_ui_state_int(&columns_key, project_iid, columns as i64);
                 }
-                ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
-                ui.spacing_mut().scroll = egui::style::ScrollStyle {
-                    bar_width: 10.,
-                    bar_inner_margin: 0.,
-                    bar_outer_margin: 0.,
-                    ..egui::style::ScrollStyle::solid()
-                };
+                ui.spacing_mut().scroll = theme::scroll_style();
                 ui.visuals_mut().clip_rect_margin = 0.;
                 (
-                    search.trim().to_lowercase(),
+                    search,
                     columns,
                     scroll.id_salt(("palette-items", project_iid, layer_uid)),
                     // Four points of list padding plus its one-point border. The source
@@ -564,26 +512,22 @@ impl EditorApp {
                                             )
                                         }),
                                 );
-                                let count = groups
-                                    .iter()
-                                    .filter(|(uid, _, _)| {
-                                        values
-                                            .iter()
-                                            .any(|v| v["groupUid"].as_i64().unwrap_or(0) == *uid)
-                                    })
-                                    .count();
+                                let mut by_group = std::collections::HashMap::<i64, Vec<&Value>>::new();
+                                for value in values {
+                                    let uid = value["groupUid"].as_i64().unwrap_or(0);
+                                    by_group.entry(uid).or_default().push(value);
+                                }
+                                let count = groups.iter().filter(|(uid, _, _)| by_group.contains_key(uid)).count();
                                 for (uid, name, group_color) in groups {
-                                    let group = values
-                                        .iter()
-                                        .filter(|v| v["groupUid"].as_i64().unwrap_or(0) == uid)
-                                        .filter(|v| {
-                                            search.is_empty()
-                                                || text(v, "identifier", "")
-                                                    .to_lowercase()
-                                                    .contains(&search)
+                                    let Some(mut group) = by_group.remove(&uid) else {
+                                        continue;
+                                    };
+                                    if !search.is_empty() {
+                                        group.retain(|v| {
+                                            text(v, "identifier", "").to_lowercase().contains(&search)
                                                 || v["value"].to_string().contains(&search)
-                                        })
-                                        .collect::<Vec<_>>();
+                                        });
+                                    }
                                     if group.is_empty() {
                                         continue;
                                     }
@@ -712,40 +656,12 @@ impl EditorApp {
                                     self.entity_uid =
                                         definitions.first().and_then(|e| e["uid"].as_i64());
                                 }
-                                let mut tags = definitions
-                                    .iter()
-                                    .flat_map(|d| {
-                                        d["tags"]
-                                            .as_array()
-                                            .into_iter()
-                                            .flatten()
-                                            .filter_map(Value::as_str)
-                                    })
-                                    .map(Some)
-                                    .collect::<Vec<_>>();
-                                if definitions
-                                    .iter()
-                                    .any(|d| d["tags"].as_array().is_none_or(Vec::is_empty))
-                                {
-                                    tags.push(None);
-                                }
-                                tags.sort_by_cached_key(|&tag| (tag.map(str::to_lowercase), tag));
-                                tags.dedup();
-                                for &tag in &tags {
-                                    let group = definitions
-                                        .iter()
-                                        .filter(|d| match tag {
-                                            None => d["tags"].as_array().is_none_or(Vec::is_empty),
-                                            Some(tag) => d["tags"].as_array()
-                                                .is_some_and(|a| a.iter().any(|t| t == tag)),
-                                        })
-                                        .filter(|d| {
-                                            search.is_empty()
-                                                || text(d, "identifier", "")
-                                                    .to_lowercase()
-                                                    .contains(&search)
-                                        })
-                                        .collect::<Vec<_>>();
+                                let groups = panels::source_controls::group_by_tags(definitions);
+                                let grouped = groups.len() > 1;
+                                for (tag, mut group) in groups {
+                                    if !search.is_empty() {
+                                        group.retain(|def| text(def, "identifier", "").to_lowercase().contains(&search));
+                                    }
                                     if group.is_empty() {
                                         continue;
                                     }
@@ -827,7 +743,7 @@ impl EditorApp {
                                             }
                                         });
                                     };
-                                    if tags.len() > 1 {
+                                    if grouped {
                                         let group_key = search.is_empty().then(|| settings::tag_group_state_key(
                                             text(&project.json, "iid", ""),
                                             format_args!("entityPalette_{layer_uid}"),
@@ -2062,12 +1978,11 @@ impl EditorApp {
                         "Clear custom data for tile {id}?",
                         &[("id", &tile.to_string())],
                     );
-                    let modal = egui::Modal::new(data_dialog)
-                        .frame(
-                            project_dialogs::dialog_frame(20).fill(Color32::from_rgb(121, 17, 5)),
-                        )
-                        .backdrop_color(Color32::from_black_alpha(140))
-                        .show(ctx, |ui| project_dialogs::confirm_cancel_prompt(ui, &title));
+                    let modal = project_dialogs::modal(
+                        data_dialog,
+                        project_dialogs::dialog_frame(20).fill(theme::button::DANGER),
+                    )
+                    .show(ctx, |ui| project_dialogs::confirm_cancel_prompt(ui, &title));
                     let confirm = modal.inner.0
                         || modal.is_top_modal
                             && ctx.input_mut(|input| {
@@ -2329,7 +2244,7 @@ mod tests {
                 let heading = if kind == "Entities" { "trees" } else { "TREES" };
                 assert_eq!(
                     visible(heading),
-                    query.is_empty() || oak,
+                    query.is_empty(),
                     "{kind} search {query:?}"
                 );
                 assert_eq!(app.settings.ui_state_int(&folded_group, None, 1), 0);
@@ -2364,7 +2279,8 @@ mod tests {
                     "Actor", "Start", "Enemy", "actor", "Light", "Spawn", "Start",
                 ],
             ),
-            ("ene", vec!["Actor", "Enemy"]),
+            ("ene", vec!["Enemy"]),
+            ("sta", vec!["Start", "Start"]),
         ] {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {

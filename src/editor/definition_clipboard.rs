@@ -435,13 +435,7 @@ impl EditorApp {
                     );
                 }
                 ui.add_space(16.);
-                ui.horizontal(|ui| {
-                    let size = egui::vec2((width - 2.) * 0.5, 35.);
-                    let confirm = project_dialogs::button(ui, "CONFIRM", size, false, 13.333);
-                    let cancel = project_dialogs::button(ui, "CANCEL", size, true, 13.333);
-                    (confirm.clicked(), cancel.clicked())
-                })
-                .inner
+                project_dialogs::confirm_cancel_buttons(ui)
             });
         let (confirm, cancel) = modal.inner;
         let confirm = confirm
@@ -639,12 +633,8 @@ impl EditorApp {
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label)
                 });
-                let hovered = enabled && response.hovered();
-                let ink = if hovered {
-                    ui.painter().rect_filled(rect, 0., theme::ACCENT);
-                    Color32::BLACK
-                } else if enabled {
-                    theme::ACCENT
+                let ink = if enabled {
+                    source_controls::paint_menu_row(ui, &response, Color32::TRANSPARENT)
                 } else {
                     source_controls::disabled_hatch(ui, rect);
                     theme::LIGHT
@@ -653,7 +643,7 @@ impl EditorApp {
                     rect.left_center() + egui::vec2(20., 0.),
                     Align2::LEFT_CENTER,
                     label,
-                    FontId::proportional(13.33),
+                    theme::TextRole::FormValue.font(),
                     ink,
                 );
                 if response.clicked()

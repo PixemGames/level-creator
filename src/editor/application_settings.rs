@@ -116,7 +116,7 @@ impl EditorApp {
     pub(in crate::app) fn show_settings_dialog(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new("app-settings-dialog");
         let width = 980.;
-        let scroll_style = source_controls::scroll_style();
+        let scroll_style = theme::scroll_style();
         let viewport = (ctx.content_rect().size() - Vec2::splat(2.)).max(Vec2::ZERO);
         let viewport_width = viewport.x.min(width + scroll_style.allocated_width());
         let area = egui::Modal::default_area(id)
@@ -131,14 +131,11 @@ impl EditorApp {
             .corner_radius(0)
             .stroke(Stroke::new(1_f32, theme::LIGHT));
         let mut close = false;
-        let modal = egui::Modal::new(id)
+        let modal = project_dialogs::modal(id, frame)
             .area(area)
-            .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(140))
             .show(ctx, |ui| {
                 ui.set_max_width(viewport_width);
                 ui.set_max_height(viewport.y);
-                ui.spacing_mut().scroll = scroll_style;
                 let content_visuals = source_controls::scroll_visuals(ui);
                 let mut scroll = egui::ScrollArea::both()
                     .max_width(viewport_width)
@@ -192,13 +189,13 @@ impl EditorApp {
                             ui.set_width(width - 40.);
                             self.settings_properties(ui);
                             ui.add_space(6.);
-                            close = source_controls::add_sized_button(
+                            close = source_controls::colored_button(
                                 ui,
                                 [width - 40., 42.],
                                 egui::Button::new(
                                     RichText::new(locale::tr(ui, "CLOSE")).color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(235, 78, 0)),
+                                ),
+                                theme::button::PRIMARY,
                             )
                             .clicked();
                         });
@@ -237,7 +234,7 @@ impl EditorApp {
         .max(label_width("Fade LDtk window when not focused", "blurMask"));
         let right_width = label_width("World view with mouse wheel", "autoSwitchOnZoom");
         if let Some(version) = update_dialog::settings_update_version(ui.ctx()) {
-            if source_controls::add_sized_button(
+            if source_controls::colored_button(
                 ui,
                 [940., 64.],
                 egui::Button::image_and_text(
@@ -249,8 +246,8 @@ impl EditorApp {
                         &[("version", &version)],
                     ))
                     .color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgb(44, 128, 179)),
+                ),
+                theme::button::BLUE,
             )
             .clicked()
             {

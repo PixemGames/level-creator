@@ -38,16 +38,16 @@ fn project_checkbox(ui: &mut egui::Ui, values: &Value, patch: &mut Value, key: &
 fn project_locate_button(ui: &mut egui::Ui, is_file: bool) -> bool {
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = Vec2::splat(4.);
-        source_controls::add_sized_button(
+        source_controls::colored_button(
             ui,
             [30., 30.],
             egui::Button::image(
                 egui::Image::new(egui::include_image!("../../assets/icons/locate.svg"))
                     .fit_to_exact_size(Vec2::splat(22.)),
             )
-            .fill(theme::LIGHT)
             .stroke(Stroke::NONE)
             .corner_radius(3.),
+            theme::LIGHT,
         )
     })
     .inner
@@ -157,24 +157,25 @@ impl EditorApp {
             let width = ((ui.available_width() - 77.) / 3.).max(30.);
             let action = |ui: &mut egui::Ui, enabled, image, label: &str| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    source_controls::add_sized_button(
+                    source_controls::colored_button(
                         ui,
                         [width, 42.],
                         egui::Button::image_and_text(
                             egui::Image::new(image).fit_to_exact_size(Vec2::splat(16.)),
                             RichText::new(locale::tr(ui, label)).color(Color32::WHITE),
                         )
-                        .truncate()
-                        .fill(SOURCE_ORANGE),
+                        .truncate(),
+                        SOURCE_ORANGE,
                     )
                 })
                 .inner
             };
             if read_only {
-                source_controls::add_sized_button(
+                source_controls::colored_button(
                     ui,
                     [(ui.available_width() - 44.).max(30.), 42.],
-                    egui::Button::new(locale::tr(ui, "RESTORE THIS BACKUP")).fill(theme::DARK),
+                    egui::Button::new(locale::tr(ui, "RESTORE THIS BACKUP")),
+                    theme::DARK,
                 );
             }
             for (label, tooltip, keys, image, save_as) in [
@@ -422,7 +423,7 @@ impl EditorApp {
                 } else {
                     "[Default dir]"
                 };
-                let directory_button = source_controls::add_sized_button(
+                let directory_button = source_controls::colored_button(
                     ui,
                     [width, 33.],
                     egui::Button::new(
@@ -430,8 +431,8 @@ impl EditorApp {
                             .size(13.333)
                             .color(Color32::WHITE),
                     )
-                    .fill(theme::LIGHT)
                     .truncate(),
+                    theme::LIGHT,
                 );
                 let directory_button = match custom {
                     Some(path) => directory_button.detail_tooltip(path),
@@ -715,9 +716,7 @@ impl EditorApp {
             return;
         }
         let id = egui::Id::new(TILED_EXPORT_DISCLAIMER);
-        let modal = egui::Modal::new(id)
-            .frame(project_dialogs::dialog_frame(20))
-            .backdrop_color(Color32::from_black_alpha(140))
+        let modal = project_dialogs::modal(id, project_dialogs::dialog_frame(20))
             .show(ctx, |ui| {
                 let width = (ctx.content_rect().width() - 42.).clamp(0., 458.);
                 ui.set_width(width);
@@ -777,9 +776,6 @@ impl EditorApp {
                 ui.style_mut()
                     .text_styles
                     .insert(egui::TextStyle::Body, FontId::proportional(14.667));
-                ui.style_mut()
-                    .text_styles
-                    .insert(egui::TextStyle::Button, FontId::proportional(13.333));
                 ui.visuals_mut().override_text_color = Some(Color32::WHITE);
                 ui.label(locale::tr(ui, "WARNING!"));
                 ui.label(locale::tr(ui, "Please make sure the game engine or importer you're using supports this kind of LDtk identifier!"));
@@ -787,16 +783,7 @@ impl EditorApp {
                     ui.label(locale::tr(ui, "If you proceed, all identifiers in this project will be converted to the new format!"));
                 }
                 ui.label(locale::tr(ui, "Are you sure?"));
-                ui.horizontal(|ui| {
-                    let size = [(ui.available_width() - 2.) * 0.5, 35.];
-                    let confirm = source_controls::add_sized_button(
-                        ui, size, egui::Button::new(locale::tr(ui, "CONFIRM")).fill(SOURCE_ORANGE),
-                    ).clicked();
-                    let cancel = source_controls::add_sized_button(
-                        ui, size, egui::Button::new(locale::tr(ui, "CANCEL")).fill(theme::LIGHT),
-                    ).clicked();
-                    (confirm, cancel)
-                }).inner
+                project_dialogs::confirm_cancel_buttons(ui)
             });
         let (confirm, cancel) = modal.inner;
         let cancel = cancel || modal.should_close();
@@ -962,14 +949,14 @@ impl EditorApp {
                     let run = ui
                         .add_enabled_ui(trust != Some(false), |ui| {
                             ui.spacing_mut().button_padding.y = 0.;
-                            source_controls::add_sized_button(
+                            source_controls::colored_button(
                                 ui,
                                 [run_width, height],
                                 egui::Button::new(
                                     RichText::new(locale::tr(ui, "Run")).color(Color32::WHITE),
                                 )
-                                .fill(SOURCE_ORANGE)
                                 .corner_radius(2),
+                                SOURCE_ORANGE,
                             )
                         })
                         .inner;
@@ -985,15 +972,15 @@ impl EditorApp {
                             .map(PathBuf::from);
                         self.run_command(text(command, "command", "").to_owned(), cwd);
                     }
-                    let remove = source_controls::add_sized_button(
+                    let remove = source_controls::colored_button(
                         ui,
                         Vec2::splat(height),
                         egui::Button::image(
                             egui::Image::new(egui::include_image!("../../assets/icons/close.png"))
                                 .fit_to_exact_size(Vec2::splat(12.)),
                         )
-                        .fill(theme::LIGHT)
                         .corner_radius(2),
+                        theme::LIGHT,
                     );
                     let label = locale::tr(ui, "Delete command");
                     remove.widget_info(|| {
@@ -1014,14 +1001,14 @@ impl EditorApp {
         let add = ui
             .scope(|ui| {
                 ui.spacing_mut().button_padding.y = 4.;
-                source_controls::add_sized_button(
+                source_controls::colored_button(
                     ui,
                     [ui.available_width(), 30.],
                     egui::Button::image(
                         egui::Image::new(egui::include_image!("../../assets/icons/add.svg"))
                             .fit_to_exact_size(Vec2::splat(22.)),
-                    )
-                    .fill(SOURCE_ORANGE),
+                    ),
+                    SOURCE_ORANGE,
                 )
             })
             .inner

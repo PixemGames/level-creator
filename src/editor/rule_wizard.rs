@@ -906,45 +906,42 @@ fn remap_name_dialog(
 ) -> Option<bool> {
     let mut validate = false;
     let mut cancel = false;
-    let modal = egui::Modal::new(id)
-        .frame(project_dialogs::dialog_frame(20))
-        .backdrop_color(Color32::from_black_alpha(140))
-        .show(ctx, |ui| {
-            ui.set_width(360.);
-            ui.add_space(12.);
-            ui.label(
-                RichText::new(locale::tr(ui, "Name this new group"))
-                    .font(theme::TextRole::PropertyLabel.font()),
+    let modal = project_dialogs::modal(id, project_dialogs::dialog_frame(20)).show(ctx, |ui| {
+        ui.set_width(360.);
+        ui.add_space(12.);
+        ui.label(
+            RichText::new(locale::tr(ui, "Name this new group"))
+                .font(theme::TextRole::PropertyLabel.font()),
+        );
+        ui.add_space(8.);
+        let input = ui.add_sized([360., 33.], source_controls::form_text_box(name));
+        if opening {
+            input.request_focus();
+            source_controls::select_text_input(ctx, input.id, name);
+        }
+        let valid = !name.trim().is_empty();
+        if !valid {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                locale::tr(ui, "Please enter a valid name"),
             );
-            ui.add_space(8.);
-            let input = ui.add_sized([360., 33.], source_controls::form_text_box(name));
-            if opening {
-                input.request_focus();
-                source_controls::select_text_input(ctx, input.id, name);
-            }
-            let valid = !name.trim().is_empty();
-            if !valid {
-                ui.colored_label(
-                    Color32::LIGHT_RED,
-                    locale::tr(ui, "Please enter a valid name"),
-                );
-            }
-            ui.add_space(if valid { 28. } else { 8. });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.;
-                let size = egui::vec2(179.5, 35.);
-                validate = ui
-                    .add_enabled_ui(valid, |ui| {
-                        project_dialogs::button(ui, "VALIDATE", size, false, 13.333)
-                    })
-                    .inner
-                    .clicked();
-                cancel = project_dialogs::button(ui, "CANCEL", size, true, 13.333).clicked();
-            });
-            validate |= valid
-                && (input.has_focus() || input.lost_focus())
-                && ui.input(|i| i.key_pressed(Key::Enter));
+        }
+        ui.add_space(if valid { 28. } else { 8. });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.;
+            let size = egui::vec2(179.5, 35.);
+            validate = ui
+                .add_enabled_ui(valid, |ui| {
+                    project_dialogs::button(ui, "VALIDATE", size, false, 13.333)
+                })
+                .inner
+                .clicked();
+            cancel = project_dialogs::button(ui, "CANCEL", size, true, 13.333).clicked();
         });
+        validate |= valid
+            && (input.has_focus() || input.lost_focus())
+            && ui.input(|i| i.key_pressed(Key::Enter));
+    });
     if validate {
         Some(true)
     } else if cancel || modal.should_close() {
