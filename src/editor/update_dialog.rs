@@ -750,7 +750,6 @@ mod tests {
             draw();
             let output = draw();
             let version = env!("CARGO_PKG_VERSION");
-            let version = version.strip_suffix(".0").unwrap_or(version);
             let version_rect = output
                 .shapes
                 .iter()

@@ -761,6 +761,7 @@ impl EditorApp {
             .unwrap_or(0);
         self.camera_drag = None;
         self.space_fit_pending = false;
+        self.playtest.check_baseline(Some(&project));
         self.project = Some(project.into());
         self.sync_mcp_server();
         self.layer = self
@@ -948,6 +949,7 @@ impl EditorApp {
                 if self.panel == Some(Panel::Settings) {
                     self.finish_settings_dialog(ctx);
                 }
+                self.playtest.check_baseline(None);
                 self.project = None;
                 self.sync_mcp_server();
                 self.animation_cache = None;

@@ -2,9 +2,85 @@
 //! The child owns no UI. A private, single-use result file avoids stale reports.
 use super::*;
 use std::io;
+use std::sync::Arc;
+
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+fn fields(item: &Value) -> Value {
+    item["fieldInstances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["__identifier"].as_str()?.to_owned(), f["__value"].clone())))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+// Keep stable IDs, logical fields and geometry, not render caches or tile arrays.
+fn snapshot<'a>(levels: impl IntoIterator<Item = &'a Value>) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut result = serde_json::Map::new();
+    for level in levels {
+        let Some(id) = level["iid"].as_str() else {
+            continue;
+        };
+        let mut entities = serde_json::Map::new();
+        let mut grid = Sha256::new();
+        for layer in level["layerInstances"].as_array().into_iter().flatten() {
+            if let Some(cells) = layer["intGridCsv"].as_array().filter(|v| !v.is_empty()) {
+                grid.update(layer["iid"].as_str().unwrap_or_default());
+                for cell in cells {
+                    grid.update(cell.as_i64().unwrap_or_default().to_le_bytes());
+                }
+            }
+            for actor in layer["entityInstances"].as_array().into_iter().flatten() {
+                let Some(iid) = actor["iid"].as_str() else {
+                    continue;
+                };
+                entities.insert(
+                    iid.to_owned(),
+                    serde_json::json!({
+                        "kind":actor["__identifier"], "px":actor["px"],
+                        "size":[actor["width"],actor["height"]], "fields":fields(actor)
+                    }),
+                );
+            }
+        }
+        result.insert(
+            id.to_owned(),
+            serde_json::json!({
+                "id": level["identifier"],
+                "world": [level["worldX"],level["worldY"],level["worldDepth"],level["pxWid"],level["pxHei"]],
+                "fields": fields(level),
+                "entities": entities,
+                "grid": format!("{:x}",grid.finalize())
+            }),
+        );
+    }
+    Value::Object(result)
+}
+
+fn project_snapshot(project: &Project) -> Value {
+    snapshot(
+        project
+            .iter_level_keys()
+            .filter_map(|key| project.level(key)),
+    )
+}
+
+impl Playtest {
+    pub(crate) fn check_baseline(&mut self, project: Option<&Project>) {
+        self.validation = Validation {
+            baseline: project.map(|p| Arc::new(project_snapshot(p))),
+            ..Default::default()
+        };
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Validation {
+    baseline: Option<Arc<Value>>,
+    expanded: bool,
     settings: Option<(PathBuf, Profile, String)>,
     pub(super) after_save: Option<Job>,
     running: Option<(PathBuf, Receiver<io::Result<Vec<Issue>>>)>,
@@ -22,11 +98,14 @@ impl Validation {
 enum Severity {
     Error,
     Warning,
+    Impact,
 }
 
 #[derive(Deserialize)]
 struct Issue {
     severity: Severity,
+    #[serde(default)]
+    group: String,
     message: String,
     #[serde(default)]
     file: String,
@@ -41,6 +120,7 @@ impl Issue {
     fn error(message: String) -> Self {
         Self {
             severity: Severity::Error,
+            group: String::new(),
             message,
             file: String::new(),
             sheet: String::new(),
@@ -59,20 +139,31 @@ impl Issue {
 struct Report {
     version: u32,
     issues: Vec<Issue>,
+    #[serde(default)]
+    impacts: Vec<Issue>,
 }
 
 fn read_report(path: &Path) -> io::Result<Vec<Issue>> {
     let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
+    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
         return Err(io::Error::other("Invalid or oversized report"));
     }
-    let report: Report = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut report: Report = serde_json::from_slice(&std::fs::read(path)?)?;
     if report.version != 1
-        || report.issues.len() > 4096
-        || report.issues.iter().any(|i| i.message.trim().is_empty())
+        || report.issues.len() + report.impacts.len() > 4096
+        || report
+            .issues
+            .iter()
+            .any(|i| i.severity == Severity::Impact || i.message.trim().is_empty())
+        || report.impacts.iter().any(|i| {
+            i.severity != Severity::Impact
+                || i.group.trim().is_empty()
+                || i.message.trim().is_empty()
+        })
     {
         return Err(io::Error::other("Invalid report or unsupported version"));
     }
+    report.issues.append(&mut report.impacts);
     Ok(report.issues)
 }
 
@@ -80,6 +171,7 @@ pub(super) struct Job {
     launch: Launch,
     temp: tempfile::TempDir,
     structured: bool,
+    changes: Option<(Arc<Value>, Value)>,
 }
 
 impl Job {
@@ -91,10 +183,32 @@ impl Job {
             launch,
             temp,
             structured: profile.arguments.contains("{report}"),
+            changes: None,
         })
     }
 
     fn run(mut self) -> io::Result<Vec<Issue>> {
+        if let Some((before, after)) = self.changes.take()
+            && *before != after
+        {
+            #[derive(Serialize)]
+            struct Changes<'a> {
+                version: u32,
+                before: &'a Value,
+                after: &'a Value,
+            }
+            let bytes = serde_json::to_vec(&Changes {
+                version: 1,
+                before: &before,
+                after: &after,
+            })?;
+            let data: &[u8] = if bytes.len() <= MAX_BYTES {
+                &bytes
+            } else {
+                br#"{"version":1,"tooLarge":true}"#
+            };
+            std::fs::write(self.temp.path().join("report.changes.json"), data)?;
+        }
         let mut child = self
             .launch
             .command
@@ -198,7 +312,7 @@ impl EditorApp {
     }
 
     pub(super) fn launch_saved_validation(&mut self, ctx: &egui::Context) {
-        let Some(job) = self.playtest.validation.after_save.take() else {
+        let Some(mut job) = self.playtest.validation.after_save.take() else {
             return;
         };
         if self.dirty
@@ -211,6 +325,12 @@ impl EditorApp {
         if !conflicts.is_empty() {
             self.external_changes = Some(conflicts);
             return;
+        }
+        if job.structured
+            && let (Some(before), Some(project)) =
+                (&self.playtest.validation.baseline, &self.project)
+        {
+            job.changes = Some((before.clone(), project_snapshot(project)));
         }
         let (tx, rx) = mpsc::channel();
         self.playtest.validation.running = Some((job.launch.path.clone(), rx));
@@ -241,6 +361,7 @@ impl EditorApp {
                     &[("error", &error.to_string())],
                 ))]
             });
+            self.playtest.validation.expanded = false;
             self.playtest.validation.results = Some((path.clone(), issues));
         }
         self.playtest.validation.running = None;
@@ -320,6 +441,14 @@ impl EditorApp {
             .iter()
             .filter(|i| i.severity == Severity::Error)
             .count();
+        let mut groups = std::collections::BTreeMap::new();
+        let ordinary = issues
+            .iter()
+            .take_while(|i| i.severity != Severity::Impact)
+            .count();
+        for i in &issues[ordinary..] {
+            *groups.entry(&i.group).or_insert(0usize) += 1;
+        }
         let modal = project_dialogs::show_dialog(
             ctx,
             egui::Id::new("check-results"),
@@ -331,7 +460,7 @@ impl EditorApp {
                     "{errors} errors   ·   {warnings} warnings",
                     &[
                         ("errors", &count.to_string()),
-                        ("warnings", &(issues.len() - count).to_string()),
+                        ("warnings", &(ordinary - count).to_string()),
                     ],
                 );
                 if ui
@@ -343,20 +472,43 @@ impl EditorApp {
                 {
                     return Some(None);
                 }
-                if issues.is_empty() {
+                if ordinary == 0 {
                     ui.colored_label(theme::HELP_TEXT, locale::tr(ui, "Project check passed."));
                 }
                 if self.dirty {
                     ui.label(locale::tr(ui, "These results describe the saved project."));
                 }
+                if !groups.is_empty() {
+                    ui.separator();
+                    ui.strong(locale::tr(ui, "Changes since opening"));
+                    ui.horizontal_wrapped(|ui| {
+                        for (group, total) in &groups {
+                            ui.label(format!("{group} {total}"));
+                        }
+                        let expanded = &mut self.playtest.validation.expanded;
+                        let label = if *expanded {
+                            "Hide impacts"
+                        } else {
+                            "Show impacts"
+                        };
+                        if project_dialogs::action_with_width(ui, label, false, 134.).clicked() {
+                            *expanded = !*expanded;
+                        }
+                    });
+                }
                 for (index, issue) in issues.iter().enumerate() {
+                    if index >= ordinary && !self.playtest.validation.expanded {
+                        break;
+                    }
                     ui.separator();
                     let location = &issue.location;
                     let mut label = vec![issue.file.clone(), location.level.clone()];
                     if let Some(point) = location.position {
                         label.push(format!("({}, {}) px", point[0], point[1]));
                     }
-                    if !location.entity.is_empty() {
+                    if !location.entity.is_empty()
+                        && (issue.severity != Severity::Impact || location.level.is_empty())
+                    {
                         label.push(location.entity.clone());
                     }
                     let cell = issue.cell();
@@ -369,6 +521,7 @@ impl EditorApp {
                     let (kind, color) = match issue.severity {
                         Severity::Error => ("Error", Color32::LIGHT_RED),
                         Severity::Warning => ("Warning", theme::ACCENT),
+                        Severity::Impact => (issue.group.as_str(), theme::HELP_TEXT),
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(color, locale::tr(ui, kind));
@@ -379,17 +532,30 @@ impl EditorApp {
                         );
                     });
                     ui.add(egui::Label::new(&issue.message).wrap().selectable(true));
-                    if let Some(cell) = cell
-                        && project_dialogs::action_with_width(ui, "Copy cell address", false, 170.)
-                            .clicked()
-                    {
-                        ui.ctx().copy_text(cell);
-                    }
-                    if (!location.level.is_empty() || !location.entity.is_empty())
-                        && let Some(dest) =
-                            self.project.as_ref().and_then(|p| location.destination(p))
-                        && project_dialogs::action(ui, "Locate", true).clicked()
-                    {
+                    let target = ui
+                        .horizontal_wrapped(|ui| {
+                            if let Some(cell) = cell
+                                && project_dialogs::action_with_width(
+                                    ui,
+                                    "Copy cell address",
+                                    false,
+                                    170.,
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(cell);
+                            }
+                            if (!location.level.is_empty() || !location.entity.is_empty())
+                                && let Some(dest) =
+                                    self.project.as_ref().and_then(|p| location.destination(p))
+                                && project_dialogs::action(ui, "Locate", true).clicked()
+                            {
+                                return Some(dest);
+                            }
+                            None
+                        })
+                        .inner;
+                    if let Some(dest) = target {
                         return Some(Some((index, dest)));
                     }
                 }
@@ -413,6 +579,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn check_impact_snapshot_tracks_layout_and_entities_but_ignores_render_data() {
+        let mut level = serde_json::json!({
+            "iid":"l","identifier":"Cave","worldX":10,"layerInstances":[
+                {"entityInstances":[{"iid":"a","__identifier":"Switch","px":[10,12],
+                 "fieldInstances":[{"__identifier":"link","__value":{"entityIid":"b"}}]}],
+                 "intGridCsv":[0,1],"autoLayerTiles":[{"t":1}]}]});
+        let original = snapshot([&level]);
+        assert_eq!(
+            original["l"]["entities"]["a"]["fields"]["link"]["entityIid"],
+            "b"
+        );
+        level["layerInstances"][0]["autoLayerTiles"] = Value::Null;
+        assert_eq!(original, snapshot([&level]));
+        level["worldX"] = 33.into();
+        let moved = snapshot([&level]);
+        assert_ne!(original, moved);
+        level["layerInstances"][0]["entityInstances"] = serde_json::json!([]);
+        let removed = snapshot([&level]);
+        assert_ne!(moved, removed);
+        level["layerInstances"][0]["intGridCsv"][0] = 1.into();
+        assert_ne!(removed, snapshot([&level]));
+    }
+
+    #[test]
+    fn check_impacts_keep_locations_and_cannot_mask_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        std::fs::write(&path,r#"{"version":1,"issues":[],"impacts":[{"severity":"impact","group":"Links","message":"Inspect","level":"Cave","entity":"a"}]}"#).unwrap();
+        let rows = read_report(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].group, "Links");
+        assert_eq!(rows[0].location.entity, "a");
+        for invalid in [
+            r#"{"version":1,"issues":[],"impacts":[{"severity":"error","group":"Links","message":"bad"}]}"#,
+            r#"{"version":1,"issues":[{"severity":"impact","message":"bad"}]}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(read_report(&path).is_err());
+        }
+    }
+
+    #[test]
     fn check_report_rejects_missing_unsupported_and_unreadable_results() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
@@ -431,6 +639,44 @@ mod tests {
         assert_eq!(issues[0].cell().as_deref(), Some("'Joe''s sheet'!A5"));
         assert_eq!(issues[1].location.position, Some([3, 6]));
         assert_eq!(issues[1].location.entity, "a1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_snapshot_is_temporary_and_only_written_for_logical_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.ldtk");
+        std::fs::write(
+            dir.path().join("check.sh"),
+            r#"set -e
+sidecar="${1%.json}.changes.json"
+if [ "$2" = changed ]; then
+    grep -q '"before":{"a"' "$sidecar"
+    grep -q '"after":{}' "$sidecar"
+else
+    test ! -e "$sidecar"
+fi
+echo '{"version":1,"issues":[]}' > "$1""#,
+        )
+        .unwrap();
+        for label in ["unchanged", "changed"] {
+            let profile = Profile {
+                program: "/bin/sh".into(),
+                arguments: format!("check.sh {{report}} {label}"),
+                ..Default::default()
+            };
+            let mut job = Job::new(&path, &profile).unwrap();
+            let before = serde_json::json!({"a":{"id":"Cave"}});
+            let after = if label == "changed" {
+                serde_json::json!({})
+            } else {
+                before.clone()
+            };
+            job.changes = Some((Arc::new(before), after));
+            let temp = job.temp.path().to_owned();
+            assert!(job.run().unwrap().is_empty());
+            assert!(!temp.exists());
+        }
     }
 
     #[cfg(unix)]

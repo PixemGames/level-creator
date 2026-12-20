@@ -280,9 +280,7 @@ impl EditorApp {
         ) {
             paint_contained(parent.painter(), &texture, main, egui::Align2::CENTER_TOP);
         }
-        let version = env!("CARGO_PKG_VERSION")
-            .strip_suffix(".0")
-            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let version = env!("CARGO_PKG_VERSION");
         let font = |size| FontId::new(size, egui::FontFamily::Name("heading".into()));
         let version_galley = |scale: f32| {
             parent
@@ -1368,10 +1366,9 @@ mod tests {
                     assert!(screen.contains_rect(rect), "{language:?}: {label} {rect:?}");
                 }
                 let version = env!("CARGO_PKG_VERSION");
-                assert!(
-                    text_rect(&output, "Level Editor").right()
-                        < text_rect(&output, version.strip_suffix(".0").unwrap_or(version)).left()
-                );
+                let version_rect = text_rect(&output, version);
+                assert!(screen.contains_rect(version_rect));
+                assert!(text_rect(&output, "Level Editor").right() < version_rect.left());
             }
         }
     }
@@ -1453,10 +1450,7 @@ mod tests {
         let support = text_rect(&output, "Support my work");
         let title = text_rect(&output, "Level Editor");
         let version = env!("CARGO_PKG_VERSION");
-        assert!(
-            title.right()
-                < text_rect(&output, version.strip_suffix(".0").unwrap_or(version)).left()
-        );
+        assert!(title.right() < text_rect(&output, version).left());
         assert!(title.bottom() < examples.top());
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
             if text.galley.text() == "Level Editor"
