@@ -22,7 +22,7 @@ fn templates_preserve_arguments_and_do_not_expand_inserted_values() {
         r#"--map {project} --room={level} "one {levelUid}" "" {unknown} | {projectDir}"#,
     );
     p.directory = "..".into();
-    let launch = p.prepare(&path, Some(&level)).unwrap();
+    let launch = p.prepare(&path, Some(&level), None).unwrap();
     let command = launch.command;
     assert_eq!(command.get_program(), root.join("../my game"));
     assert_eq!(command.get_current_dir(), Some(root.join("..").as_path()));
@@ -46,16 +46,16 @@ fn validation_allows_a_plain_command_without_a_current_level() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("game.ldtk");
     let p = profile("runner", "");
-    let launch = p.prepare(&path, None).unwrap();
+    let launch = p.prepare(&path, None, None).unwrap();
     assert_eq!(launch.command.get_program(), "runner");
     assert_eq!(launch.command.get_current_dir(), Some(dir.path()));
     for args in ["{level}", "id={levelUid}", "\"unterminated"] {
-        assert!(profile("runner", args).prepare(&path, None).is_err());
+        assert!(profile("runner", args).prepare(&path, None, None).is_err());
     }
-    assert!(profile(" ", "").prepare(&path, None).is_err());
+    assert!(profile(" ", "").prepare(&path, None, None).is_err());
     let mut p = p;
     p.directory = "missing".into();
-    assert!(p.prepare(&path, None).is_err());
+    assert!(p.prepare(&path, None, None).is_err());
 }
 
 fn dialog(path: &Path, p: Profile) -> Dialog {
@@ -180,6 +180,85 @@ fn dirty_project_is_saved_before_launch_and_repeated_clicks_are_ignored() {
         std::fs::read_to_string(dir.path().join("result")).unwrap(),
         "EditedLevel\n"
     );
+}
+
+#[test]
+fn live_requests_are_scoped_to_a_project_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project 关卡.ldtk");
+    let level = json!({"identifier":"room", "uid":23});
+    let mut p = profile("client", "-- --playtest {playtestFile}");
+    assert!(p.prepare(&path, None, None).is_err());
+    let start = p.prepare(&path, Some(&level), None).unwrap();
+    let live = start.session.unwrap();
+    let file = live.path();
+    assert_eq!(start.command.get_args().last(), Some(file.as_os_str()));
+    assert!(!file.exists());
+    live.publish().unwrap();
+    let data: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        data,
+        json!({"version":1,"revision":1,"level":"room","levelUid":23,"project":path})
+    );
+    assert!(
+        p.prepare(&dir.path().join("other.ldtk"), Some(&level), Some(&live))
+            .is_err()
+    );
+    p.arguments.push_str(" --world");
+    assert!(p.prepare(&path, Some(&level), Some(&live)).is_err());
+    drop(live);
+    assert!(!file.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_publishes_only_after_save_and_reuses_one_child() {
+    if MAC_APP_STORE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("client.sh"),
+        r#"
+        echo started >> count
+        for i in $(seq 1 200); do
+            if grep -q '"revision":2' "$1"; then
+                grep -q EditedLevel "$1" && grep -q EditedLevel "$2"
+                exit $?
+            fi
+            sleep .02
+        done
+        exit 1
+    "#,
+    )
+    .unwrap();
+    let (mut app, ctx) = project_with_profile(
+        dir.path(),
+        profile("/bin/sh", "client.sh {playtestFile} {project}"),
+    );
+    app.request_playtest(&ctx);
+    let file = app
+        .playtest
+        .running
+        .as_ref()
+        .unwrap()
+        .session
+        .as_ref()
+        .unwrap()
+        .path();
+    let before = std::fs::read(&file).unwrap();
+    app.project.as_mut().unwrap().json["levels"][0]["identifier"] = json!("EditedLevel");
+    app.dirty = true;
+    app.request_playtest(&ctx);
+    assert!(app.playtest.after_save.is_some());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    wait_for_playtest(&mut app, &ctx);
+    assert!(!app.status_error, "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("count")).unwrap(),
+        "started\n"
+    );
+    assert!(!file.exists());
 }
 
 #[test]

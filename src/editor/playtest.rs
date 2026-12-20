@@ -1,6 +1,6 @@
 //! Explicit, local launch profiles. Project files never supply the program to execute.
 use super::*;
-use chrome::{ActionTooltip as _, TOOLBAR_GAP, TOOLBAR_HEIGHT};
+use chrome::{ActionTooltip as _, TOOLBAR_HEIGHT};
 use panels::source_controls as controls;
 use serde::{Deserialize, Serialize};
 use std::process::{Command, ExitStatus, Stdio};
@@ -9,10 +9,15 @@ use std::process::{Command, ExitStatus, Stdio};
 pub(super) struct Playtest {
     dialog: Option<Dialog>,
     after_save: Option<Launch>,
-    running: Option<Receiver<std::io::Result<ExitStatus>>>,
+    running: Option<Running>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+struct Running {
+    result: Receiver<std::io::Result<ExitStatus>>,
+    session: Option<Session>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 struct Profile {
     name: String,
@@ -27,6 +32,28 @@ struct Profiles {
     entries: Vec<Profile>,
 }
 
+impl Profiles {
+    fn selector(&self, ui: &mut egui::Ui, buttons: usize, enabled: bool) -> Option<usize> {
+        let height = controls::FORM_ICON_SIZE;
+        let width = ui.available_width() - buttons as f32 * (height + ui.spacing().item_spacing.x);
+        ui.allocate_ui(egui::vec2(width.max(0.), height), |ui| {
+            if !enabled || self.entries.is_empty() {
+                ui.disable();
+            }
+            controls::indexed_form_select(
+                ui,
+                "launch-profile",
+                height,
+                self.entries.len(),
+                Some(self.active),
+                "",
+                |index| self.entries[index].name.as_str().into(),
+            )
+        })
+        .inner
+    }
+}
+
 struct Dialog {
     path: PathBuf,
     profiles: Profiles,
@@ -36,6 +63,36 @@ struct Dialog {
 struct Launch {
     path: PathBuf,
     command: Command,
+    session: Option<Session>,
+}
+
+// Only a profile using {playtestFile} opts in. The game reads data, never commands.
+struct Session {
+    folder: std::sync::Arc<tempfile::TempDir>,
+    profile: Profile,
+    project: PathBuf,
+    revision: u64,
+    level: String,
+    uid: Option<i64>,
+}
+
+impl Session {
+    fn path(&self) -> PathBuf {
+        self.folder.path().join("playtest.json")
+    }
+
+    fn publish(&self) -> std::io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(self.folder.path())?;
+        serde_json::to_writer(
+            file.as_file_mut(),
+            &serde_json::json!({
+                "version": 1, "revision": self.revision, "project": self.project.to_string_lossy(),
+                "level": self.level, "levelUid": self.uid,
+            }),
+        )?;
+        file.persist(self.path())?;
+        Ok(())
+    }
 }
 
 impl Playtest {
@@ -49,7 +106,12 @@ impl Playtest {
 }
 
 impl Profile {
-    fn prepare(&self, path: &Path, level: Option<&Value>) -> Result<Launch, &'static str> {
+    fn prepare(
+        &self,
+        path: &Path,
+        level: Option<&Value>,
+        previous: Option<&Session>,
+    ) -> Result<Launch, &'static str> {
         let parent = path
             .parent()
             .ok_or("Save the project before playtesting.")?;
@@ -59,7 +121,43 @@ impl Profile {
         }
         let args = command_args::checked(&self.arguments)
             .ok_or("Close the double quote in the arguments.")?;
+        if let Some(last) = previous
+            && (last.profile != *self || last.project != path)
+        {
+            return Err("Close the running playtest before switching projects or profiles.");
+        }
+        let session = if args.iter().any(|s| s.contains("{playtestFile}")) {
+            let id = level
+                .and_then(|v| v["identifier"].as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or("Select a level to use this launch profile.")?;
+            let (folder, revision) = if let Some(last) = previous {
+                (last.folder.clone(), last.revision + 1)
+            } else {
+                let dir =
+                    tempfile::tempdir().map_err(|_| "Cannot create a temporary playtest file.")?;
+                (std::sync::Arc::new(dir), 1)
+            };
+            Some(Session {
+                folder,
+                revision,
+                profile: self.clone(),
+                project: path.into(),
+                level: id.into(),
+                uid: level.and_then(|v| v["uid"].as_i64()),
+            })
+        } else {
+            None
+        };
         let tokens = [
+            (
+                "playtestFile",
+                session
+                    .as_ref()
+                    .map(|s| s.path().to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .into(),
+            ),
             ("project", path.to_string_lossy()),
             ("projectDir", parent.to_string_lossy()),
             (
@@ -128,6 +226,7 @@ impl Profile {
         Ok(Launch {
             path: path.to_owned(),
             command,
+            session,
         })
     }
 }
@@ -153,6 +252,42 @@ impl EditorApp {
         profiles
     }
 
+    pub(super) fn playtest_settings_row(&mut self, ui: &mut egui::Ui) {
+        let Some(path) = self.playtest_path() else {
+            ui.label(locale::tr(ui, "Save the project before playtesting."));
+            return;
+        };
+        let mut profiles = self.playtest_profiles(&path);
+        if profiles.entries[profiles.active].program.is_empty() {
+            ui.label(locale::tr(ui, "Not configured"));
+            ui.add_space((ui.available_width() - controls::FORM_ICON_SIZE).max(0.));
+        } else if let Some(index) = profiles.selector(ui, 1, self.playtest.running.is_none())
+            && index != profiles.active
+        {
+            profiles.active = index;
+            let mut dialog = Dialog {
+                path,
+                profiles,
+                error: String::new(),
+            };
+            if let Err(error) = dialog.save(&mut self.settings) {
+                dialog.error = error;
+                self.playtest.dialog = Some(dialog);
+            }
+        }
+        if controls::form_icon_button(
+            ui,
+            egui::include_image!("../../assets/icons/settings.svg"),
+            "Playtest settings",
+            true,
+        )
+        .action_tooltip(locale::tr(ui, "Playtest settings"))
+        .clicked()
+        {
+            self.configure_playtest();
+        }
+    }
+
     fn configure_playtest(&mut self) {
         if MAC_APP_STORE || self.is_busy() {
             return;
@@ -173,7 +308,11 @@ impl EditorApp {
         if MAC_APP_STORE
             || self.is_busy()
             || self.pending.is_some()
-            || self.playtest.running.is_some()
+            || self
+                .playtest
+                .running
+                .as_ref()
+                .is_some_and(|r| r.session.is_none())
             || self.defer_ui_action(ctx, ui_commit::DeferredUiAction::Playtest)
         {
             return;
@@ -187,7 +326,12 @@ impl EditorApp {
         let level = self
             .selected
             .and_then(|key| self.project.as_ref()?.level(key));
-        let launch = match profile.prepare(&path, level) {
+        let previous = self
+            .playtest
+            .running
+            .as_ref()
+            .and_then(|r| r.session.as_ref());
+        let launch = match profile.prepare(&path, level, previous) {
             Ok(launch) => launch,
             Err(message) => {
                 self.playtest.dialog = Some(Dialog {
@@ -231,8 +375,27 @@ impl EditorApp {
             self.external_changes = Some(conflicts);
             return;
         }
+        if let Some(session) = &launch.session {
+            if let Err(e) = session.publish() {
+                self.status = locale::format_ctx(
+                    ctx,
+                    "Could not write playtest file ({error})",
+                    &[("error", &e.to_string())],
+                );
+                self.status_error = true;
+                return;
+            }
+            if let Some(running) = &mut self.playtest.running {
+                running.session = launch.session;
+                self.set_operation_status("Playtest reload requested.");
+                return;
+            }
+        }
         let (tx, rx) = mpsc::channel();
-        self.playtest.running = Some(rx);
+        self.playtest.running = Some(Running {
+            result: rx,
+            session: launch.session,
+        });
         self.set_operation_status("Starting playtest…");
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -246,10 +409,10 @@ impl EditorApp {
         if self.saving.is_none() && self.hook_flow.is_none() && self.application_write.is_none() {
             self.playtest.cancel_launch();
         }
-        let Some(rx) = &self.playtest.running else {
+        let Some(running) = &self.playtest.running else {
             return;
         };
-        let error = match rx.try_recv() {
+        let error = match running.result.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(_) => locale::tr_ctx(ctx, "Playtest interrupted.").to_owned(),
             Ok(Ok(status)) if status.success() => {
@@ -282,11 +445,7 @@ impl EditorApp {
         if MAC_APP_STORE || self.zen || self.project.as_ref().is_none_or(|p| p.is_backup()) {
             0.
         } else {
-            PLAY_WIDTH
-                + TOOLBAR_GAP
-                + TOOLBAR_HEIGHT
-                + chrome::toolbar_frame().total_margin().sum().x
-                + RIGHT_INSET
+            PLAY_WIDTH + chrome::toolbar_frame().total_margin().sum().x + RIGHT_INSET
         }
     }
 
@@ -295,6 +454,11 @@ impl EditorApp {
             return;
         }
         let running = self.playtest.running.is_some();
+        let reload = self
+            .playtest
+            .running
+            .as_ref()
+            .is_some_and(|r| r.session.is_some());
         egui::Area::new(egui::Id::new("playtest-toolbar"))
             .anchor(Align2::RIGHT_TOP, [-RIGHT_INSET, 4.])
             .order(egui::Order::Foreground)
@@ -304,12 +468,19 @@ impl EditorApp {
                     ui.disable();
                 }
                 chrome::toolbar_frame().show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = TOOLBAR_GAP;
                     ui.horizontal(|ui| {
                         let play = ui
-                            .add_enabled_ui(!running, |ui| {
-                                let label =
-                                    locale::tr(ui, if running { "Running" } else { "Playtest" });
+                            .add_enabled_ui(!running || reload, |ui| {
+                                let label = locale::tr(
+                                    ui,
+                                    if reload {
+                                        "Reload"
+                                    } else if running {
+                                        "Running"
+                                    } else {
+                                        "Playtest"
+                                    },
+                                );
                                 controls::colored_button(
                                     ui,
                                     [PLAY_WIDTH, TOOLBAR_HEIGHT],
@@ -327,21 +498,17 @@ impl EditorApp {
                             })
                             .inner;
                         if play
-                            .action_tooltip(locale::tr(ui, "Save changes and launch the game"))
+                            .action_tooltip(locale::tr(
+                                ui,
+                                if reload {
+                                    "Save changes and reload the current level"
+                                } else {
+                                    "Save changes and launch the game"
+                                },
+                            ))
                             .clicked()
                         {
                             self.request_playtest(ctx);
-                        }
-                        if controls::icon_button(
-                            ui,
-                            egui::include_image!("../../assets/icons/settings.svg"),
-                            "Playtest settings",
-                            Vec2::splat(TOOLBAR_HEIGHT),
-                            theme::LIGHT,
-                        )
-                        .clicked()
-                        {
-                            self.configure_playtest();
                         }
                     });
                 });
@@ -369,6 +536,9 @@ impl EditorApp {
             match dialog.save(&mut self.settings) {
                 Ok(()) => {
                     if action == Choice::Run {
+                        if self.panel == Some(Panel::Project) {
+                            self.show_panel(None);
+                        }
                         self.request_playtest(ctx);
                     } else {
                         self.report_canvas_notice(
@@ -426,32 +596,15 @@ impl Dialog {
     }
 
     fn form(&mut self, ui: &mut egui::Ui, can_run: bool) -> Option<Choice> {
-        let Profiles { entries, active } = &mut self.profiles;
         ui.label(locale::tr(
             ui,
             "Stored on this computer for this project only.",
         ));
         ui.horizontal(|ui| {
-            let width = ui.available_width()
-                - 3. * (controls::FORM_ICON_SIZE + ui.spacing().item_spacing.x);
-            let size = egui::vec2(width.max(0.), controls::FORM_ICON_SIZE);
-            ui.allocate_ui(size, |ui| {
-                let options: Vec<_> = entries.iter().map(|p| (p.name.as_str(), None)).collect();
-                if options.is_empty() {
-                    ui.disable();
-                }
-                if let Some(index) = controls::form_select(
-                    ui,
-                    "launch-profile",
-                    size.y,
-                    &options,
-                    options.get(*active).map(|_| *active),
-                    options.get(*active).map_or("", |o| o.0),
-                    controls::FormSelectAppearance::Normal,
-                ) {
-                    *active = index;
-                }
-            });
+            if let Some(index) = self.profiles.selector(ui, 3, true) {
+                self.profiles.active = index;
+            }
+            let Profiles { entries, active } = &mut self.profiles;
             if controls::form_icon_button(
                 ui,
                 egui::include_image!("../../assets/icons/add.svg"),
@@ -494,6 +647,7 @@ impl Dialog {
                 *active = (*active).min(entries.len().saturating_sub(1));
             }
         });
+        let Profiles { entries, active } = &mut self.profiles;
         if let Some(profile) = entries.get_mut(*active) {
             ui.push_id(*active, |ui| {
                 let label_width = controls::PROPERTY_LABEL_WIDTH.min(ui.available_width() * 0.38);
@@ -561,7 +715,7 @@ impl Dialog {
             });
             controls::help_paragraph(
                 ui,
-                "Use {level} for the current level ID, {levelUid} for its UID, {project} for the project file and {projectDir} for its folder. Quote arguments containing spaces with double quotes.",
+                "Use {level} for the level ID, {levelUid} for its UID, {project} for the project file and {projectDir} for its folder. Games supporting live reload can use {playtestFile}. Quote arguments containing spaces.",
             );
         }
         if !self.error.is_empty() {

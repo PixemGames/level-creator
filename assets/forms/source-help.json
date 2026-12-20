@@ -95,6 +95,7 @@
     "Auto update": "When enabled, ::app:: will download and install new updates fully automatically. This is strongly RECOMMENDED as many updates contain important bug fixes and new features. But in some case, like when using an outdated importer for your game engine, you may also prefer to stick to a specific ::app:: version.",
     "nativeAutoDownloadUpdates": "Automatically download updates on supported native platforms. Installation still requires confirmation.",
     "mcp": "A local AI assistant can connect to Level Editor even on the home screen. It can read and edit the saved project on disk. Save new projects first.",
+    "playtest": "Choose a launch profile for the current project. Use the gear to edit the program, working directory and arguments. Profiles are saved on this computer only.",
     "Log file": "The LOG file is only useful when reporting bugs. You can attach it to an e-mail or when you create an issue on GitHub site. It doesn't contain any sensitive or personal information, except used file paths.",
     "Source file": "This Enum was imported from an external file and can be kept in-sync with it.",
     "Enum identifier": "An identifier should be UNIQUE (in this context) and can only contain LETTERS, NUMBERS or UNDERSCORES (ie. \"_\").",
