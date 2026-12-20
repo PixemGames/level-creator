@@ -1,6 +1,9 @@
 {
   "Pixem Team": "Pixem 团队",
   "Playtest": "试玩",
+  "Playtest ready.": "试玩已就绪。",
+  "Playtest failed": "试玩失败",
+  "Locate": "定位",
   "Play from here": "从这里试玩",
   "Play or reload the current level": "试玩或重载当前关卡",
   "Play from here in world view": "世界视图中从这里试玩",

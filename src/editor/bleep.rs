@@ -652,6 +652,16 @@ impl EditorApp {
         );
     }
     pub(super) fn bleep_point(&self, key: LevelKey, position: [f32; 2], color: Color32) {
+        self.bleep_point_effect(key, position, color, 0., 1);
+    }
+    pub(super) fn bleep_point_effect(
+        &self,
+        key: LevelKey,
+        position: [f32; 2],
+        color: Color32,
+        delay: f64,
+        repeats: u32,
+    ) {
         let (Some(ctx), Some(project)) = (&self.repaint, &self.project) else {
             return;
         };
@@ -667,8 +677,8 @@ impl EditorApp {
                 born: 0.,
                 speed: 1.,
                 extra_scale: 0.,
-                delay: 0.,
-                repeats: 1,
+                delay,
+                repeats,
             },
         );
     }

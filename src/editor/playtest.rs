@@ -3,16 +3,54 @@ use super::*;
 use chrome::{ActionTooltip as _, TOOLBAR_HEIGHT};
 use panels::source_controls as controls;
 use serde::{Deserialize, Serialize};
+use std::io::Read as _;
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Playtest {
     dialog: Option<Dialog>,
+    failure: Option<Failure>,
     after_save: Option<Launch>,
     running: Option<Running>,
 }
 
+struct Failure {
+    project: PathBuf,
+    details: String,
+    location: Location,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Location {
+    level: String,
+    entity: String,
+    position: Option<[i32; 2]>,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    version: u32,
+    revision: u64,
+    ok: bool,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    messages: std::collections::HashMap<String, String>,
+    #[serde(flatten)]
+    location: Location,
+}
+
+enum Feedback {
+    Waiting(Instant),
+    Ready,
+    Failed,
+}
+
 struct Running {
+    program: String,
+    project: PathBuf,
     result: Receiver<std::io::Result<ExitStatus>>,
     session: Option<Session>,
 }
@@ -73,6 +111,7 @@ struct Session {
     profile: Profile,
     project: PathBuf,
     revision: u64,
+    feedback: Feedback,
     level: String,
     uid: Option<i64>,
     point: Option<[i32; 2]>,
@@ -83,11 +122,52 @@ impl Session {
         self.folder.path().join("playtest.json")
     }
 
+    fn reply_path(&self) -> PathBuf {
+        self.folder
+            .path()
+            .join(format!("playtest-{}.result.json", self.revision))
+    }
+
+    // A client may ignore feedback. Check only outstanding requests, at most
+    // five times per second, and once on exit before dropping the temp folder.
+    fn poll_reply(&mut self, ctx: &egui::Context, exiting: bool) -> Option<Reply> {
+        let Feedback::Waiting(next) = &mut self.feedback else {
+            return None;
+        };
+        let now = Instant::now();
+        if !exiting && now < *next {
+            ctx.request_repaint_after(*next - now);
+            return None;
+        }
+        *next = now + Duration::from_millis(200);
+        ctx.request_repaint_after(Duration::from_millis(200));
+        let path = self.reply_path();
+        let metadata = path.symlink_metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 65536 {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let reply: Reply =
+            serde_json::from_reader(std::io::BufReader::new(file.take(65537))).ok()?;
+        if reply.version != 1
+            || reply.revision != self.revision
+            || (!reply.ok && reply.message.is_empty())
+        {
+            return None;
+        }
+        self.feedback = if reply.ok {
+            Feedback::Ready
+        } else {
+            Feedback::Failed
+        };
+        Some(reply)
+    }
+
     fn publish(&self) -> std::io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(self.folder.path())?;
         let mut request = serde_json::json!({
             "version": 1, "revision": self.revision, "project": self.project.to_string_lossy(),
-            "level": self.level, "levelUid": self.uid,
+            "level": self.level, "levelUid": self.uid, "feedback": true,
         });
         if let Some(point) = self.point {
             request["position"] = serde_json::json!(point);
@@ -109,7 +189,7 @@ impl Playtest {
     }
 
     pub(super) fn configuring(&self) -> bool {
-        self.dialog.is_some()
+        self.dialog.is_some() || self.failure.is_some()
     }
 
     pub(super) fn cancel_launch(&mut self) {
@@ -165,6 +245,7 @@ impl Profile {
             Some(Session {
                 folder,
                 revision,
+                feedback: Feedback::Waiting(Instant::now()),
                 profile: self.clone(),
                 project: path.into(),
                 level: id.into(),
@@ -415,6 +496,11 @@ impl EditorApp {
                     &[("error", &e.to_string())],
                 );
                 self.status_error = true;
+                self.playtest.failure = Some(Failure {
+                    project: launch.path,
+                    details: self.status.clone(),
+                    location: Location::default(),
+                });
                 return;
             }
             if let Some(running) = &mut self.playtest.running {
@@ -425,6 +511,8 @@ impl EditorApp {
         }
         let (tx, rx) = mpsc::channel();
         self.playtest.running = Some(Running {
+            program: launch.command.get_program().to_string_lossy().into_owned(),
+            project: launch.path,
             result: rx,
             session: launch.session,
         });
@@ -441,10 +529,39 @@ impl EditorApp {
         if self.saving.is_none() && self.hook_flow.is_none() && self.application_write.is_none() {
             self.playtest.cancel_launch();
         }
-        let Some(running) = &self.playtest.running else {
+        let Some(running) = &mut self.playtest.running else {
             return;
         };
-        let error = match running.result.try_recv() {
+        let result = running.result.try_recv();
+        let waiting = matches!(result, Err(mpsc::TryRecvError::Empty));
+        if let Some(session) = &mut running.session {
+            if let Some(mut reply) = session.poll_reply(ctx, !waiting) {
+                if reply.ok {
+                    self.status = locale::tr_ctx(ctx, "Playtest ready.").into();
+                    self.status_error = false;
+                } else {
+                    if locale::language(ctx) == locale::Language::SimplifiedChinese
+                        && let Some(message) =
+                            reply.messages.remove("zh-CN").filter(|s| !s.is_empty())
+                    {
+                        reply.message = message;
+                    }
+                    self.status = reply.message.clone();
+                    self.status_error = true;
+                    self.playtest.failure = Some(Failure {
+                        project: running.project.clone(),
+                        details: reply.message,
+                        location: reply.location,
+                    });
+                }
+            }
+            if matches!(session.feedback, Feedback::Failed) && !waiting {
+                // The client explained the failure. Keep that over a generic exit status.
+                self.playtest.running = None;
+                return;
+            }
+        }
+        let error = match result {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(_) => locale::tr_ctx(ctx, "Playtest interrupted.").to_owned(),
             Ok(Ok(status)) if status.success() => {
@@ -463,9 +580,84 @@ impl EditorApp {
                 &[("error", &e.to_string())],
             ),
         };
+        self.playtest.failure = Some(Failure {
+            project: running.project.clone(),
+            details: format!("{}\n{}", error, running.program),
+            location: Location::default(),
+        });
         self.playtest.running = None;
         self.status = error;
         self.status_error = true;
+    }
+
+    fn playtest_failure_dialog(&mut self, ctx: &egui::Context, failure: Failure) {
+        if self.playtest_path().as_ref() != Some(&failure.project) {
+            return;
+        }
+        let location = &failure.location;
+        let target = self.project.as_ref().and_then(|p| location.destination(p));
+        let modal = project_dialogs::show_dialog(
+            ctx,
+            egui::Id::new("playtest-error"),
+            "Playtest failed",
+            510.,
+            |ui| {
+                if !location.level.is_empty() {
+                    let mut label = location.level.clone();
+                    if let Some([x, y]) = location.position {
+                        label.push_str(&format!("  ·  ({x}, {y}) px"));
+                    }
+                    ui.colored_label(theme::ACCENT, label);
+                }
+                ui.add(egui::Label::new(&failure.details).wrap().selectable(true));
+                ui.horizontal_wrapped(|ui| {
+                    if target.is_some() && project_dialogs::action(ui, "Locate", true).clicked() {
+                        return Some(true);
+                    }
+                    if project_dialogs::action(ui, "Close", target.is_none()).clicked() {
+                        return Some(false);
+                    }
+                    None
+                })
+                .inner
+            },
+        );
+        if modal.inner == Some(true)
+            && let Some(target) = target
+        {
+            if let search::Destination::Level(key) = target
+                && let Some(point) = location.position
+                && let Some(level) = self.project.as_ref().and_then(|p| p.level(key))
+                && point[0] >= 0
+                && i64::from(point[0]) < level["pxWid"].as_i64().unwrap_or(0)
+                && point[1] >= 0
+                && i64::from(point[1]) < level["pxHei"].as_i64().unwrap_or(0)
+            {
+                self.bleep_point_effect(key, point.map(|v| v as f32), theme::ACCENT, 0.2, 5);
+            }
+            self.select_search_destination(target);
+        } else if modal.inner.is_none() && !modal.should_close() {
+            self.playtest.failure = Some(failure);
+        }
+    }
+}
+
+impl Location {
+    fn destination(&self, project: &Project) -> Option<search::Destination> {
+        if !self.entity.is_empty()
+            && let Some(found) = project.entity_by_iid(&self.entity)
+            && (self.level.is_empty() || project.level(found.level)?["identifier"] == self.level)
+        {
+            return Some(search::Destination::Entity(self.entity.clone()));
+        }
+        project
+            .iter_level_keys()
+            .find(|&key| {
+                project
+                    .level(key)
+                    .is_some_and(|level| level["identifier"] == self.level)
+            })
+            .map(search::Destination::Level)
     }
 }
 
@@ -548,6 +740,12 @@ impl EditorApp {
     }
 
     pub(super) fn playtest_dialog(&mut self, ctx: &egui::Context) {
+        if self.playtest.dialog.is_none()
+            && let Some(failure) = self.playtest.failure.take()
+        {
+            self.playtest_failure_dialog(ctx, failure);
+            return;
+        }
         let Some(mut dialog) = self.playtest.dialog.take() else {
             return;
         };

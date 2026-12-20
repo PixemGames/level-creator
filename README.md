@@ -108,10 +108,22 @@ scripts/package-macos
 支持此协议的游戏可以在参数中使用 `{playtestFile}`。编辑器会将它替换为临时 JSON 文件的绝对路径，并把运行期间的「试玩」按钮改为「重载」。游戏在启动时读取该文件，之后监视同一路径。每次重载都会在保存成功后原子替换文件，游戏可通过 `revision` 区分连续两次请求。进程结束后编辑器清理临时文件。切换工程或启动配置前先关闭当前试玩。
 
 ```json
-{"version":1,"revision":1,"project":"/maps/example.ldtk","level":"cave","levelUid":12,"position":[253,151]}
+{"version":1,"revision":1,"project":"/maps/example.ldtk","level":"cave","levelUid":12,"position":[253,151],"feedback":true}
 ```
 
 `project` 是已保存工程的绝对路径，`level` 是关卡标识符，`levelUid` 是数字 UID（缺失时为 `null`）。仅「从这里试玩」发送 `position`，内容为关卡内的 `[x,y]` 像素坐标。普通启动和重载省略该字段，游戏应恢复默认出生点。游戏需要自行支持读取和重载。编辑器不会再次执行外部程序，也不会向游戏发送控制台命令。
+
+### 试玩失败时定位问题
+
+「试玩失败」会显示程序启动失败的原因和程序路径。若游戏支持回执，还可显示地图校验或出生点错误。点击「定位」跳到对应关卡，闪烁标记实体或像素位置。关闭提示后，修正关卡再按 F5。只在发起试玩的工程内定位。
+
+游戏可以忽略 `feedback`。需要反馈时，在 `playtest.json` 同目录先写临时文件，再原子重命名为 `playtest-<revision>.result.json`，每次请求写一次，UTF-8 JSON 不超过 64 KiB。成功可返回 `{"version":1,"revision":1,"ok":true}`。下面的错误回执指向关卡内的指定位置。
+
+```json
+{"version":1,"revision":1,"ok":false,"message":"Blocked position","messages":{"zh-CN":"该位置有障碍物"},"level":"cave","position":[253,151]}
+```
+
+错误回执需要 `message`。可选的 `messages` 提供本地化说明。`level` 指向实际出错的关卡，`entity` 可填写实体的 IID，优先于 `position`。编辑器按会话与请求编号读取回执，忽略旧编号。游戏的难度、角色能力等参数直接写在各自的启动配置中，编辑器原样传给程序。
 
 ## 界面语言
 

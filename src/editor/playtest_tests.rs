@@ -244,7 +244,7 @@ fn live_requests_are_scoped_to_a_project_and_profile() {
     let data: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(
         data,
-        json!({"version":1,"revision":1,"level":"room","levelUid":23,"project":path})
+        json!({"version":1,"revision":1,"level":"room","levelUid":23,"project":path,"feedback":true})
     );
     assert!(
         p.prepare(
@@ -385,4 +385,109 @@ fn profile_menu_uses_shared_navigation_and_escape_only_closes_one_layer() {
         );
         assert!(!app.dirty);
     }
+}
+
+#[test]
+fn only_current_complete_bounded_feedback_is_consumed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.ldtk");
+    let p = profile("client", "--play {playtestFile}");
+    let level = json!({"identifier":"lake"});
+    let mut session = p
+        .prepare(&path, Some(&level), None, None)
+        .unwrap()
+        .session
+        .unwrap();
+    let ctx = egui::Context::default();
+    session.publish().unwrap();
+    for invalid in [
+        "{".to_owned(),
+        " ".repeat(65537),
+        json!({"version":1,"revision":2,"ok":true}).to_string(),
+        json!({"version":2,"revision":1,"ok":true}).to_string(),
+        json!({"version":1,"revision":1,"ok":false}).to_string(),
+    ] {
+        std::fs::write(session.reply_path(), invalid).unwrap();
+        assert!(session.poll_reply(&ctx, true).is_none());
+    }
+    let mut next = p
+        .prepare(&path, Some(&level), Some(&session), None)
+        .unwrap()
+        .session
+        .unwrap();
+    next.publish().unwrap();
+    std::fs::write(
+        session.reply_path(),
+        r#"{"version":1,"revision":1,"ok":false,"message":"stale"}"#,
+    )
+    .unwrap();
+    assert!(next.poll_reply(&ctx, true).is_none());
+    std::fs::write(next.reply_path(), r#"{"version":1,"revision":2,"ok":true}"#).unwrap();
+    assert!(next.poll_reply(&ctx, true).unwrap().ok);
+    assert!(next.poll_reply(&ctx, true).is_none());
+}
+
+#[test]
+fn startup_failure_keeps_game_diagnostics_after_client_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = profile("client", "--play {playtestFile}");
+    let (mut app, ctx) = project_with_profile(dir.path(), p.clone());
+    locale::set(&ctx, locale::Language::SimplifiedChinese);
+    let path = app.playtest_path().unwrap();
+    let session = p
+        .prepare(&path, Some(&json!({"identifier":"lake"})), None, None)
+        .unwrap()
+        .session
+        .unwrap();
+    session.publish().unwrap();
+    std::fs::write(
+        session.reply_path(),
+        json!({
+            "version":1,"revision":1,"ok":false,"message":"occupied",
+            "messages":{"zh-CN":"无法在这里出生"},"level":"Level_0","position":[0,14]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (tx, result) = mpsc::channel();
+    app.playtest.running = Some(Running {
+        program: "client".into(),
+        project: path,
+        result,
+        session: Some(session),
+    });
+    drop(tx);
+    app.poll_playtest(&ctx);
+    assert!(app.playtest.running.is_none() && app.status_error);
+    let failure = app.playtest.failure.as_ref().unwrap();
+    assert_eq!(failure.details, "无法在这里出生");
+    assert_eq!(failure.location.position, Some([0, 14]));
+    assert!(matches!(
+        failure.location.destination(app.project.as_ref().unwrap()),
+        Some(search::Destination::Level(_))
+    ));
+}
+
+#[test]
+fn locate_entity_checks_its_owning_level_and_falls_back_after_deletion() {
+    let mut project = Project::new();
+    project.json["levels"][0]["layerInstances"] =
+        json!([{"entityInstances":[{"iid":"some-actor"}]}]);
+    let mut location = Location {
+        entity: "some-actor".to_owned(),
+        level: "Level_0".to_owned(),
+        position: None,
+    };
+    assert!(matches!(
+        location.destination(&project),
+        Some(search::Destination::Entity(_))
+    ));
+    location.level = "unrelated".into();
+    assert!(location.destination(&project).is_none());
+    location.level = "Level_0".into();
+    location.entity = "missing".into();
+    assert!(matches!(
+        location.destination(&project),
+        Some(search::Destination::Level(_))
+    ));
 }
