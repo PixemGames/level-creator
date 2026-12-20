@@ -491,3 +491,102 @@ fn locate_entity_checks_its_owning_level_and_falls_back_after_deletion() {
         Some(search::Destination::Level(_))
     ));
 }
+
+#[test]
+fn project_check_resolves_paths_without_playtest_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("示例 {report}.ldtk");
+    let output = dir.path().join("project report.json");
+    let p = profile("validator", "--input {project} --report {report}");
+    let launch = p.prepare_check(&path, &output).unwrap();
+    assert!(launch.session.is_none());
+    assert_eq!(launch.command.get_args().nth(1).unwrap(), path.as_os_str());
+    assert_eq!(
+        launch.command.get_args().nth(3).unwrap(),
+        output.as_os_str()
+    );
+    assert!(
+        profile("validator", "{playtestFile}")
+            .prepare_check(&path, &output)
+            .is_err()
+    );
+}
+
+#[test]
+fn local_settings_dialog_never_displays_the_background_operation_overlay() {
+    if MAC_APP_STORE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = project_with_profile(dir.path(), profile("./game", ""));
+    app.configure_playtest();
+    for _ in 0..3 {
+        let frame = ctx.run(Default::default(), |ctx| {
+            app.playtest_dialog(ctx);
+            app.service_dialogs(ctx);
+        });
+        assert!(!frame.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text()=="Please wait…"
+        )));
+    }
+}
+
+#[test]
+fn toolbar_gear_opens_the_saved_profile_without_launching() {
+    if MAC_APP_STORE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = project_with_profile(dir.path(), profile("runner", "--world"));
+    let frame = |app: &mut EditorApp, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(560., 480.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.playtest_toolbar(ctx),
+        )
+    };
+    frame(&mut app, vec![]);
+    let output = frame(&mut app, vec![]);
+    let gear = output
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            let egui::Shape::Rect(rect) = &shape.shape else {
+                return None;
+            };
+            ctx.tex_manager()
+                .read()
+                .meta(rect.fill_texture_id())?
+                .name
+                .ends_with("/settings.svg")
+                .then_some(rect.rect.center())
+        })
+        .expect("settings gear beside Playtest");
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(gear),
+                egui::Event::PointerButton {
+                    pos: gear,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    let dialog = app.playtest.dialog.as_ref().unwrap();
+    assert_eq!(
+        dialog.profiles.entries[dialog.profiles.active].arguments,
+        "--world"
+    );
+    assert!(app.playtest.running.is_none());
+    assert!(!app.dirty);
+}

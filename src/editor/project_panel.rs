@@ -388,8 +388,8 @@ impl EditorApp {
 
         project_heading(ui, "Project settings");
         if !MAC_APP_STORE && !read_only {
-            project_row(ui, "Level playtest (local)", "playtest", |ui| {
-                self.playtest_settings_row(ui);
+            project_row(ui, "Project check (local)", "validation", |ui| {
+                self.validation_row(ui);
             });
         }
         let project = self.project.as_ref().unwrap();
@@ -1739,65 +1739,19 @@ mod tests {
 
     #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     #[test]
-    fn playtest_settings_switch_profiles_only_for_the_current_saved_project() {
+    fn project_settings_keep_validation_separate_from_playtest() {
         let (mut app, ctx) = editor();
-        let output = frame(&mut app, &ctx, vec![]);
-        label(&output, "Save the project before playtesting.").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("map.ldtk");
-        app.project.as_mut().unwrap().save(&path).unwrap();
-        let project = app.project.as_ref().unwrap().json.clone();
-        let settings = dir.path().join("settings.json");
-        app.settings.path = Some(settings.clone());
-        let output = frame(&mut app, &ctx, vec![]);
-        label(&output, "Not configured").unwrap();
-        let profiles = json!({"active":0,"entries":[
-            {"name":"Solo", "program":"game"},
-            {"name":"Full world", "program":"game", "arguments":"--world"}
-        ]});
-        let key = path.to_string_lossy();
-        app.settings
-            .store_playtests("other.ldtk", profiles.clone())
+        app.project
+            .as_mut()
+            .unwrap()
+            .save(dir.path().join("map.ldtk"))
             .unwrap();
-        app.settings
-            .store_playtests(&key, profiles.clone())
-            .unwrap();
-        frame(&mut app, &ctx, vec![]);
         let output = frame(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, label(&output, "Solo").unwrap().center());
-        let output = frame(&mut app, &ctx, vec![]);
-        click(
-            &mut app,
-            &ctx,
-            label(&output, "Full world").unwrap().center(),
-        );
-        let saved = settings::Settings::load_at(Some(settings));
-        assert_eq!(saved.value["playtests"][key.as_ref()]["active"], 1);
-        assert_eq!(saved.value["playtests"]["other.ldtk"], profiles);
-        frame(&mut app, &ctx, vec![]);
-        let output = frame(&mut app, &ctx, vec![]);
-        let row = label(&output, "Full world").unwrap();
-        let button = output
-            .shapes
-            .iter()
-            .find_map(|shape| {
-                let egui::Shape::Rect(rect) = &shape.shape else {
-                    return None;
-                };
-                let pos = rect.rect.center();
-                ((pos.y - row.center().y).abs() < 2.
-                    && ctx
-                        .tex_manager()
-                        .read()
-                        .meta(rect.fill_texture_id())?
-                        .name
-                        .ends_with("/settings.svg"))
-                .then_some(pos)
-            })
-            .expect("settings gear beside the active profile");
-        click(&mut app, &ctx, button);
+        assert!(label(&output, "Level playtest (local)").is_none());
+        let check = label(&output, "Check project").unwrap();
+        click(&mut app, &ctx, check.center());
         assert!(app.playtest.configuring());
-        assert_eq!(app.project.as_ref().unwrap().json, project);
         assert!(!app.dirty);
     }
 

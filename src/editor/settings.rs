@@ -215,17 +215,23 @@ impl Settings {
         project: &str,
         profiles: Value,
     ) -> std::io::Result<()> {
-        self.persist(&["playtests"], |settings| {
-            if !settings["playtests"].is_object() {
-                settings["playtests"] = json!({});
+        self.store_project_setting("playtests", project, profiles)
+    }
+
+    pub(super) fn store_project_setting(
+        &mut self,
+        key: &str,
+        project: &str,
+        profiles: Value,
+    ) -> std::io::Result<()> {
+        self.persist(&[key], |settings| {
+            if !settings[key].is_object() {
+                settings[key] = json!({});
             }
             if profiles.is_null() {
-                settings["playtests"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove(project);
+                settings[key].as_object_mut().unwrap().remove(project);
             } else {
-                settings["playtests"][project] = profiles;
+                settings[key][project] = profiles;
             }
         })
     }

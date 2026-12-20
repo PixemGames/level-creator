@@ -811,7 +811,9 @@ impl EditorApp {
     }
 
     pub(super) fn service_dialogs(&mut self, ctx: &egui::Context) {
-        if self.hook_flow.is_some() || self.layer_bake.is_some() {
+        // Local configuration and results already own a modal. They block edits but
+        // are not background operations and must remain clickable.
+        if self.playtest.configuring() || self.hook_flow.is_some() || self.layer_bake.is_some() {
             return;
         }
         if self.application_write.is_some() {

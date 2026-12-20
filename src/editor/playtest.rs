@@ -1,14 +1,18 @@
 //! Explicit, local launch profiles. Project files never supply the program to execute.
 use super::*;
-use chrome::{ActionTooltip as _, TOOLBAR_HEIGHT};
+use chrome::{ActionTooltip as _, TOOLBAR_GAP, TOOLBAR_HEIGHT};
 use panels::source_controls as controls;
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+#[path = "validation.rs"]
+mod validation;
+
 #[derive(Default)]
 pub(super) struct Playtest {
+    validation: validation::Validation,
     dialog: Option<Dialog>,
     failure: Option<Failure>,
     after_save: Option<Launch>,
@@ -71,11 +75,11 @@ struct Profiles {
 }
 
 impl Profiles {
-    fn selector(&self, ui: &mut egui::Ui, buttons: usize, enabled: bool) -> Option<usize> {
+    fn selector(&self, ui: &mut egui::Ui) -> Option<usize> {
         let height = controls::FORM_ICON_SIZE;
-        let width = ui.available_width() - buttons as f32 * (height + ui.spacing().item_spacing.x);
+        let width = ui.available_width() - 3. * (height + ui.spacing().item_spacing.x);
         ui.allocate_ui(egui::vec2(width.max(0.), height), |ui| {
-            if !enabled || self.entries.is_empty() {
+            if self.entries.is_empty() {
                 ui.disable();
             }
             controls::indexed_form_select(
@@ -189,21 +193,113 @@ impl Playtest {
     }
 
     pub(super) fn configuring(&self) -> bool {
-        self.dialog.is_some() || self.failure.is_some()
+        self.dialog.is_some() || self.failure.is_some() || self.validation.modal()
     }
 
     pub(super) fn cancel_launch(&mut self) {
         self.after_save = None;
+        self.validation.after_save = None;
     }
 }
 
 impl Profile {
+    fn fields(&mut self, ui: &mut egui::Ui, path: &Path, check: bool) {
+        let label_width = controls::PROPERTY_LABEL_WIDTH.min(ui.available_width() * 0.38);
+        for (label, value, hint, browse) in [
+            ("Profile name", &mut self.name, "", None),
+            (
+                "Program",
+                &mut self.program,
+                "Executable path or command",
+                Some(Browse::Program),
+            ),
+            (
+                "Working directory",
+                &mut self.directory,
+                "Project directory",
+                Some(Browse::Directory),
+            ),
+            (
+                "Arguments",
+                &mut self.arguments,
+                if check {
+                    "{project} {report}"
+                } else {
+                    "--level {level}"
+                },
+                None,
+            ),
+        ] {
+            if check && label == "Profile name" {
+                continue;
+            }
+            controls::form_row(ui, label, None, label_width, |ui| {
+                let mut width = ui.available_width();
+                if browse.is_some() {
+                    width -= controls::FORM_ICON_SIZE + ui.spacing().item_spacing.x;
+                }
+                let edit = controls::form_text_box(value).hint_text(locale::tr(ui, hint));
+                let response = ui.add_sized([width.max(0.), ui.spacing().interact_size.y], edit);
+                if response.hovered()
+                    && !response.has_focus()
+                    && ui
+                        .painter()
+                        .layout_no_wrap(
+                            value.clone(),
+                            theme::TextRole::FormValue.font(),
+                            Color32::PLACEHOLDER,
+                        )
+                        .size()
+                        .x
+                        > response.rect.width() - 2. * f32::from(controls::FORM_TEXT_INSET)
+                {
+                    response.detail_tooltip(value.as_str());
+                }
+                if let Some(kind) = browse
+                    && controls::form_icon_button(
+                        ui,
+                        egui::include_image!("../../assets/icons/folder.svg"),
+                        "Browse…",
+                        true,
+                    )
+                    .action_tooltip(locale::tr(ui, "Browse…"))
+                    .clicked()
+                {
+                    let picker =
+                        FileDialog::new().set_directory(path.parent().unwrap_or(Path::new(".")));
+                    let file = match kind {
+                        Browse::Program => picker.pick_file(),
+                        Browse::Directory => picker.pick_folder(),
+                    };
+                    if let Some(file) = file {
+                        *value = file.to_string_lossy().into_owned();
+                    }
+                }
+            });
+        }
+    }
+
     fn prepare(
         &self,
         path: &Path,
         level: Option<&Value>,
         previous: Option<&Session>,
         point: Option<[i32; 2]>,
+    ) -> Result<Launch, &'static str> {
+        self.prepare_launch(path, level, previous, point, None)
+    }
+
+    fn prepare_check(&self, path: &Path, report: &Path) -> Result<Launch, &'static str> {
+        self.prepare_launch(path, None, None, None, Some(report))
+    }
+
+    fn prepare_launch(
+        &self,
+        path: &Path,
+        level: Option<&Value>,
+        previous: Option<&Session>,
+        point: Option<[i32; 2]>,
+        report: Option<&Path>,
     ) -> Result<Launch, &'static str> {
         let parent = path
             .parent()
@@ -220,6 +316,15 @@ impl Profile {
             return Err("Close the running playtest before switching projects or profiles.");
         }
         let live = args.iter().any(|s| s.contains("{playtestFile}"));
+        if report.is_some()
+            && args.iter().any(|s| {
+                ["{playtestFile}", "{level}", "{levelUid}", "{x}", "{y}"]
+                    .iter()
+                    .any(|t| s.contains(t))
+            })
+        {
+            return Err("Use project arguments for the checker.");
+        }
         if point.is_some()
             && !live
             && !["{x}", "{y}"]
@@ -268,6 +373,10 @@ impl Profile {
                     .unwrap_or_default()
                     .into(),
             ),
+            (
+                "report",
+                report.map(|p| p.to_string_lossy()).unwrap_or_default(),
+            ),
             ("project", path.to_string_lossy()),
             ("projectDir", parent.to_string_lossy()),
             (
@@ -293,10 +402,10 @@ impl Profile {
             while let Some((before, tail)) = rest.split_once('{') {
                 result.push_str(before);
                 rest = tail;
-                if let Some((_, value)) = tokens
-                    .iter()
-                    .find(|(key, _)| tail.strip_prefix(key).is_some_and(|s| s.starts_with('}')))
-                {
+                if let Some((_, value)) = tokens.iter().find(|(key, _)| {
+                    (*key != "report" || report.is_some())
+                        && tail.strip_prefix(key).is_some_and(|s| s.starts_with('}'))
+                }) {
                     if value.is_empty() {
                         return Err("Select a level to use this launch profile.");
                     }
@@ -360,43 +469,6 @@ impl EditorApp {
         }
         profiles.active = profiles.active.min(profiles.entries.len() - 1);
         profiles
-    }
-
-    pub(super) fn playtest_settings_row(&mut self, ui: &mut egui::Ui) {
-        let Some(path) = self.playtest_path() else {
-            ui.label(locale::tr(ui, "Save the project before playtesting."));
-            return;
-        };
-        let mut profiles = self.playtest_profiles(&path);
-        if profiles.entries[profiles.active].program.is_empty() {
-            ui.label(locale::tr(ui, "Not configured"));
-            ui.add_space((ui.available_width() - controls::FORM_ICON_SIZE).max(0.));
-        } else if let Some(index) = profiles.selector(ui, 1, self.playtest.running.is_none())
-            && index != profiles.active
-        {
-            profiles.active = index;
-            let mut dialog = Dialog {
-                path,
-                profiles,
-                error: String::new(),
-                point: None,
-            };
-            if let Err(error) = dialog.save(&mut self.settings) {
-                dialog.error = error;
-                self.playtest.dialog = Some(dialog);
-            }
-        }
-        if controls::form_icon_button(
-            ui,
-            egui::include_image!("../../assets/icons/settings.svg"),
-            "Playtest settings",
-            true,
-        )
-        .action_tooltip(locale::tr(ui, "Playtest settings"))
-        .clicked()
-        {
-            self.configure_playtest();
-        }
     }
 
     fn configure_playtest(&mut self) {
@@ -473,6 +545,7 @@ impl EditorApp {
     }
 
     pub(super) fn launch_saved_playtest(&mut self, ctx: &egui::Context) {
+        self.launch_saved_validation(ctx);
         if let Some(launch) = self.playtest.after_save.take()
             && !self.dirty
             && self.pending.is_none()
@@ -525,6 +598,7 @@ impl EditorApp {
     }
 
     pub(super) fn poll_playtest(&mut self, ctx: &egui::Context) {
+        self.poll_validation(ctx);
         // A failed, declined or conflicting save must not arm a later Ctrl+S.
         if self.saving.is_none() && self.hook_flow.is_none() && self.application_write.is_none() {
             self.playtest.cancel_launch();
@@ -625,20 +699,23 @@ impl EditorApp {
         if modal.inner == Some(true)
             && let Some(target) = target
         {
-            if let search::Destination::Level(key) = target
-                && let Some(point) = location.position
-                && let Some(level) = self.project.as_ref().and_then(|p| p.level(key))
-                && point[0] >= 0
-                && i64::from(point[0]) < level["pxWid"].as_i64().unwrap_or(0)
-                && point[1] >= 0
-                && i64::from(point[1]) < level["pxHei"].as_i64().unwrap_or(0)
-            {
-                self.bleep_point_effect(key, point.map(|v| v as f32), theme::ACCENT, 0.2, 5);
-            }
-            self.select_search_destination(target);
+            self.locate_issue(location, target);
         } else if modal.inner.is_none() && !modal.should_close() {
             self.playtest.failure = Some(failure);
         }
+    }
+    fn locate_issue(&mut self, location: &Location, target: search::Destination) {
+        if let search::Destination::Level(key) = target
+            && let Some(point) = location.position
+            && let Some(level) = self.project.as_ref().and_then(|p| p.level(key))
+            && point[0] >= 0
+            && i64::from(point[0]) < level["pxWid"].as_i64().unwrap_or(0)
+            && point[1] >= 0
+            && i64::from(point[1]) < level["pxHei"].as_i64().unwrap_or(0)
+        {
+            self.bleep_point_effect(key, point.map(|v| v as f32), theme::ACCENT, 0.2, 5);
+        }
+        self.select_search_destination(target);
     }
 }
 
@@ -669,7 +746,11 @@ impl EditorApp {
         if MAC_APP_STORE || self.zen || self.project.as_ref().is_none_or(|p| p.is_backup()) {
             0.
         } else {
-            PLAY_WIDTH + chrome::toolbar_frame().total_margin().sum().x + RIGHT_INSET
+            PLAY_WIDTH
+                + TOOLBAR_GAP
+                + TOOLBAR_HEIGHT
+                + chrome::toolbar_frame().total_margin().sum().x
+                + RIGHT_INSET
         }
     }
 
@@ -692,6 +773,7 @@ impl EditorApp {
                     ui.disable();
                 }
                 chrome::toolbar_frame().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = TOOLBAR_GAP;
                     ui.horizontal(|ui| {
                         let play = ui
                             .add_enabled_ui(!running || reload, |ui| {
@@ -734,12 +816,26 @@ impl EditorApp {
                         if play.clicked() {
                             self.request_playtest(ctx);
                         }
+                        if controls::icon_button(
+                            ui,
+                            egui::include_image!("../../assets/icons/settings.svg"),
+                            "Playtest settings",
+                            Vec2::splat(TOOLBAR_HEIGHT),
+                            theme::LIGHT,
+                        )
+                        .clicked()
+                        {
+                            self.configure_playtest();
+                        }
                     });
                 });
             });
     }
 
     pub(super) fn playtest_dialog(&mut self, ctx: &egui::Context) {
+        if self.validation_dialog(ctx) {
+            return;
+        }
         if self.playtest.dialog.is_none()
             && let Some(failure) = self.playtest.failure.take()
         {
@@ -831,7 +927,7 @@ impl Dialog {
             "Stored on this computer for this project only.",
         ));
         ui.horizontal(|ui| {
-            if let Some(index) = self.profiles.selector(ui, 3, true) {
+            if let Some(index) = self.profiles.selector(ui) {
                 self.profiles.active = index;
             }
             let Profiles { entries, active } = &mut self.profiles;
@@ -880,68 +976,7 @@ impl Dialog {
         let Profiles { entries, active } = &mut self.profiles;
         if let Some(profile) = entries.get_mut(*active) {
             ui.push_id(*active, |ui| {
-                let label_width = controls::PROPERTY_LABEL_WIDTH.min(ui.available_width() * 0.38);
-                for (label, value, hint, browse) in [
-                    ("Profile name", &mut profile.name, "", None),
-                    (
-                        "Program",
-                        &mut profile.program,
-                        "Executable path or command",
-                        Some(Browse::Program),
-                    ),
-                    (
-                        "Working directory",
-                        &mut profile.directory,
-                        "Project directory",
-                        Some(Browse::Directory),
-                    ),
-                    ("Arguments", &mut profile.arguments, "--level {level}", None),
-                ] {
-                    controls::form_row(ui, label, None, label_width, |ui| {
-                        let mut width = ui.available_width();
-                        if browse.is_some() {
-                            width -= controls::FORM_ICON_SIZE + ui.spacing().item_spacing.x;
-                        }
-                        let edit = controls::form_text_box(value).hint_text(locale::tr(ui, hint));
-                        let response =
-                            ui.add_sized([width.max(0.), ui.spacing().interact_size.y], edit);
-                        if response.hovered()
-                            && !response.has_focus()
-                            && ui
-                                .painter()
-                                .layout_no_wrap(
-                                    value.clone(),
-                                    theme::TextRole::FormValue.font(),
-                                    Color32::PLACEHOLDER,
-                                )
-                                .size()
-                                .x
-                                > response.rect.width() - 2. * f32::from(controls::FORM_TEXT_INSET)
-                        {
-                            response.detail_tooltip(value.as_str());
-                        }
-                        if let Some(kind) = browse
-                            && controls::form_icon_button(
-                                ui,
-                                egui::include_image!("../../assets/icons/folder.svg"),
-                                "Browse…",
-                                true,
-                            )
-                            .action_tooltip(locale::tr(ui, "Browse…"))
-                            .clicked()
-                        {
-                            let picker = FileDialog::new()
-                                .set_directory(self.path.parent().unwrap_or(Path::new(".")));
-                            let file = match kind {
-                                Browse::Program => picker.pick_file(),
-                                Browse::Directory => picker.pick_folder(),
-                            };
-                            if let Some(file) = file {
-                                *value = file.to_string_lossy().into_owned();
-                            }
-                        }
-                    });
-                }
+                profile.fields(ui, &self.path, false);
             });
             controls::help_paragraph(
                 ui,
