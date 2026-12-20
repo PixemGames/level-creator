@@ -109,6 +109,57 @@ struct Launch {
     session: Option<Session>,
 }
 
+// Opt-in, data-only package contract. Never resolve a path or launch a
+// program supplied by the project. Command-line wrappers check at runtime.
+fn check_playtest_revision(project: &Path, executable: &Path) -> Result<(), &'static str> {
+    const PROJECT: &str = "Invalid project playtest manifest. Check the .playtest.json file.";
+    const CLIENT: &str = "Missing or invalid client manifest. Extract the whole playtest package.";
+    fn read(path: &Path) -> Option<Value> {
+        let metadata = path.symlink_metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return None;
+        }
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+    let file = project.with_extension("playtest.json");
+    if !file.try_exists().map_err(|_| PROJECT)? {
+        return Ok(());
+    }
+    let required = read(&file).ok_or(PROJECT)?;
+    let name = required["client"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(PROJECT)?;
+    let minimum = required["minRevision"].as_u64().ok_or(PROJECT)?;
+    if required["version"] != 1 || !(1..=u32::MAX as u64).contains(&minimum) {
+        return Err(PROJECT);
+    }
+    let package = executable
+        .ancestors()
+        .nth(3)
+        .filter(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .unwrap_or(executable);
+    if !package
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    {
+        return Ok(());
+    }
+    let info = read(&package.with_extension("playtest.json")).ok_or(CLIENT)?;
+    let revision = info["revision"].as_u64().ok_or(CLIENT)?;
+    if info["version"] != 1 || info["client"] != name || !(1..=u32::MAX as u64).contains(&revision)
+    {
+        return Err(CLIENT);
+    }
+    if revision < minimum {
+        return Err(
+            "This project requires a newer playtest client. Close it and update the whole package.",
+        );
+    }
+    Ok(())
+}
+
 // Only a profile using {playtestFile} opts in. The game reads data, never commands.
 struct Session {
     folder: std::sync::Arc<tempfile::TempDir>,
@@ -429,6 +480,7 @@ impl Profile {
         } else {
             executable
         };
+        check_playtest_revision(path, &executable)?;
         let mut command = Command::new(&executable);
         #[cfg(target_os = "macos")]
         if executable.extension().is_some_and(|ext| ext == "app") {

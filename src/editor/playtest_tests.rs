@@ -11,6 +11,75 @@ fn profile(program: &str, arguments: &str) -> Profile {
 }
 
 #[test]
+fn playtest_revision_is_checked_on_start_reload_and_project_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let project = root.join("sample.ldtk");
+    let level = json!({"identifier":"Hall"});
+    let manifest = root.join("sample.playtest.json");
+    let client = root.join("Demo.playtest.json");
+    let exe = root.join("Demo.exe");
+    let p = profile(exe.to_str().unwrap(), "--request {playtestFile}");
+    let prepare = || p.prepare(&project, Some(&level), None, None);
+    assert!(prepare().is_ok());
+    let require = |revision| {
+        std::fs::write(
+            &manifest,
+            json!({"version":1,"client":"Demo","minRevision":revision}).to_string(),
+        )
+        .unwrap();
+    };
+    require(2);
+    assert!(prepare().is_err());
+    let check = profile(exe.to_str().unwrap(), "--output {report}");
+    assert!(
+        check
+            .prepare_check(&project, &root.join("result.json"))
+            .is_err()
+    );
+    assert!(
+        profile("just", "demo {level}")
+            .prepare(&project, Some(&level), None, None)
+            .is_ok()
+    );
+    std::fs::write(
+        &client,
+        r#"{"version":1,"client":"Demo","revision":3,"gameVersion":"0.1.5"}"#,
+    )
+    .unwrap();
+    let session = prepare().unwrap().session.unwrap();
+    require(3);
+    assert!(
+        check
+            .prepare_check(&project, &root.join("result.json"))
+            .is_ok()
+    );
+    require(4);
+    assert!(
+        p.prepare(&project, Some(&level), Some(&session), None)
+            .is_err()
+    );
+    for name in ["Demo.app", "Demo.app/Contents/MacOS/Demo"] {
+        let app = profile(root.join(name).to_str().unwrap(), "{project}");
+        assert!(app.prepare(&project, None, None, None).is_err());
+        require(2);
+        assert!(app.prepare(&project, None, None, None).is_ok());
+        require(4);
+    }
+    require(1);
+    for bad in [
+        r#"{"version":1,"client":"Other","revision":9}"#,
+        "{}",
+        "broken",
+    ] {
+        std::fs::write(&client, bad).unwrap();
+        assert!(prepare().is_err());
+    }
+    std::fs::write(&manifest, "{}").unwrap();
+    assert!(prepare().is_err());
+}
+
+#[test]
 fn templates_preserve_arguments_and_do_not_expand_inserted_values() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("游戏 {level}");
