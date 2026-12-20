@@ -450,9 +450,10 @@ mod tests {
             .unwrap()
             .run()
         };
-        assert!(run("/bin/true", "{project}").unwrap().is_empty());
-        assert!(run("/bin/false", "").is_err());
-        assert!(run("/bin/true", "{report}").is_err());
+        // Use POSIX shell builtins; macOS and Linux install true/false in different directories.
+        assert!(run("/bin/sh", "-c true {project}").unwrap().is_empty());
+        assert!(run("/bin/sh", "-c false").is_err());
+        assert!(run("/bin/sh", "-c true {report}").is_err());
         std::fs::write(
             dir.path().join("check.sh"),
             r#"echo '{"version":1,"issues":[{"severity":"error","message":"bad"}]}' > "$1"
