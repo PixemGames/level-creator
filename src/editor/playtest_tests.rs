@@ -22,7 +22,7 @@ fn templates_preserve_arguments_and_do_not_expand_inserted_values() {
         r#"--map {project} --room={level} "one {levelUid}" "" {unknown} | {projectDir}"#,
     );
     p.directory = "..".into();
-    let launch = p.prepare(&path, Some(&level), None).unwrap();
+    let launch = p.prepare(&path, Some(&level), None, None).unwrap();
     let command = launch.command;
     assert_eq!(command.get_program(), root.join("../my game"));
     assert_eq!(command.get_current_dir(), Some(root.join("..").as_path()));
@@ -42,24 +42,70 @@ fn templates_preserve_arguments_and_do_not_expand_inserted_values() {
 }
 
 #[test]
+fn play_from_here_preserves_zero_and_clears_the_point_on_normal_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project.ldtk");
+    let level = json!({"identifier":"Room", "uid":3});
+    let direct = profile("client", "--level {level} --x {x} --y={y}");
+    let launch = direct
+        .prepare(&path, Some(&level), None, Some([0, 37]))
+        .unwrap();
+    assert_eq!(
+        launch.command.get_args().collect::<Vec<_>>(),
+        ["--level", "Room", "--x", "0", "--y=37"]
+    );
+    let launch = direct.prepare(&path, Some(&level), None, None).unwrap();
+    assert_eq!(launch.command.get_args().last().unwrap(), "--y=-1");
+    for arg in ["--level {level}", "--x {x}", "--y {y}"] {
+        assert!(
+            profile("client", arg)
+                .prepare(&path, Some(&level), None, Some([0, 0]))
+                .is_err()
+        );
+    }
+    let p = profile("client", "--playtest {playtestFile}");
+    let live = p
+        .prepare(&path, Some(&level), None, Some([0, 37]))
+        .unwrap()
+        .session
+        .unwrap();
+    live.publish().unwrap();
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(live.path()).unwrap()).unwrap();
+    assert_eq!(read()["position"], json!([0, 37]));
+    let next = p
+        .prepare(&path, Some(&level), Some(&live), None)
+        .unwrap()
+        .session
+        .unwrap();
+    next.publish().unwrap();
+    assert_eq!(next.path(), live.path());
+    assert!(read().get("position").is_none());
+}
+
+#[test]
 fn validation_allows_a_plain_command_without_a_current_level() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("game.ldtk");
     let p = profile("runner", "");
-    let launch = p.prepare(&path, None, None).unwrap();
+    let launch = p.prepare(&path, None, None, None).unwrap();
     assert_eq!(launch.command.get_program(), "runner");
     assert_eq!(launch.command.get_current_dir(), Some(dir.path()));
     for args in ["{level}", "id={levelUid}", "\"unterminated"] {
-        assert!(profile("runner", args).prepare(&path, None, None).is_err());
+        assert!(
+            profile("runner", args)
+                .prepare(&path, None, None, None)
+                .is_err()
+        );
     }
-    assert!(profile(" ", "").prepare(&path, None, None).is_err());
+    assert!(profile(" ", "").prepare(&path, None, None, None).is_err());
     let mut p = p;
     p.directory = "missing".into();
-    assert!(p.prepare(&path, None, None).is_err());
+    assert!(p.prepare(&path, None, None, None).is_err());
 }
 
 fn dialog(path: &Path, p: Profile) -> Dialog {
     Dialog {
+        point: None,
         path: path.into(),
         profiles: Profiles {
             active: 0,
@@ -188,8 +234,8 @@ fn live_requests_are_scoped_to_a_project_and_profile() {
     let path = dir.path().join("project 关卡.ldtk");
     let level = json!({"identifier":"room", "uid":23});
     let mut p = profile("client", "-- --playtest {playtestFile}");
-    assert!(p.prepare(&path, None, None).is_err());
-    let start = p.prepare(&path, Some(&level), None).unwrap();
+    assert!(p.prepare(&path, None, None, None).is_err());
+    let start = p.prepare(&path, Some(&level), None, None).unwrap();
     let live = start.session.unwrap();
     let file = live.path();
     assert_eq!(start.command.get_args().last(), Some(file.as_os_str()));
@@ -201,11 +247,16 @@ fn live_requests_are_scoped_to_a_project_and_profile() {
         json!({"version":1,"revision":1,"level":"room","levelUid":23,"project":path})
     );
     assert!(
-        p.prepare(&dir.path().join("other.ldtk"), Some(&level), Some(&live))
-            .is_err()
+        p.prepare(
+            &dir.path().join("other.ldtk"),
+            Some(&level),
+            Some(&live),
+            None
+        )
+        .is_err()
     );
     p.arguments.push_str(" --world");
-    assert!(p.prepare(&path, Some(&level), Some(&live)).is_err());
+    assert!(p.prepare(&path, Some(&level), Some(&live), None).is_err());
     drop(live);
     assert!(!file.exists());
 }

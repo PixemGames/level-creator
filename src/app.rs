@@ -1095,7 +1095,7 @@ impl EditorApp {
         // In level view the outside right press opens the menu after it
         // starts the brush, so that stroke can still enter the level.
         let erasing_with_menu = !self.world
-            && self.world_context.menu_open()
+            && self.world_context.outside_level_menu()
             && (self.stroke && self.stroke_erase
                 || !menu_was_open
                     && self

@@ -58,6 +58,7 @@ struct Dialog {
     path: PathBuf,
     profiles: Profiles,
     error: String,
+    point: Option<[i32; 2]>,
 }
 
 struct Launch {
@@ -74,6 +75,7 @@ struct Session {
     revision: u64,
     level: String,
     uid: Option<i64>,
+    point: Option<[i32; 2]>,
 }
 
 impl Session {
@@ -83,19 +85,29 @@ impl Session {
 
     fn publish(&self) -> std::io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(self.folder.path())?;
-        serde_json::to_writer(
-            file.as_file_mut(),
-            &serde_json::json!({
-                "version": 1, "revision": self.revision, "project": self.project.to_string_lossy(),
-                "level": self.level, "levelUid": self.uid,
-            }),
-        )?;
+        let mut request = serde_json::json!({
+            "version": 1, "revision": self.revision, "project": self.project.to_string_lossy(),
+            "level": self.level, "levelUid": self.uid,
+        });
+        if let Some(point) = self.point {
+            request["position"] = serde_json::json!(point);
+        }
+        serde_json::to_writer(file.as_file_mut(), &request)?;
         file.persist(self.path())?;
         Ok(())
     }
 }
 
 impl Playtest {
+    #[cfg(test)]
+    pub(super) fn pending_point(&self) -> Option<[i32; 2]> {
+        self.dialog.as_ref()?.point
+    }
+
+    pub(super) fn can_launch(&self) -> bool {
+        self.running.as_ref().is_none_or(|r| r.session.is_some())
+    }
+
     pub(super) fn configuring(&self) -> bool {
         self.dialog.is_some()
     }
@@ -111,6 +123,7 @@ impl Profile {
         path: &Path,
         level: Option<&Value>,
         previous: Option<&Session>,
+        point: Option<[i32; 2]>,
     ) -> Result<Launch, &'static str> {
         let parent = path
             .parent()
@@ -126,7 +139,18 @@ impl Profile {
         {
             return Err("Close the running playtest before switching projects or profiles.");
         }
-        let session = if args.iter().any(|s| s.contains("{playtestFile}")) {
+        let live = args.iter().any(|s| s.contains("{playtestFile}"));
+        if point.is_some()
+            && !live
+            && !["{x}", "{y}"]
+                .iter()
+                .all(|token| self.arguments.contains(token))
+        {
+            return Err(
+                "To play from a point, include {playtestFile} or both {x} and {y} in the arguments.",
+            );
+        }
+        let session = if live {
             let id = level
                 .and_then(|v| v["identifier"].as_str())
                 .filter(|s| !s.is_empty())
@@ -145,11 +169,16 @@ impl Profile {
                 project: path.into(),
                 level: id.into(),
                 uid: level.and_then(|v| v["uid"].as_i64()),
+                point,
             })
         } else {
             None
         };
+        // No click means the game's normal spawn. Pixel (0, 0) is a valid click.
+        let [x, y] = point.unwrap_or([-1, -1]);
         let tokens = [
+            ("x", x.to_string().into()),
+            ("y", y.to_string().into()),
             (
                 "playtestFile",
                 session
@@ -269,6 +298,7 @@ impl EditorApp {
                 path,
                 profiles,
                 error: String::new(),
+                point: None,
             };
             if let Err(error) = dialog.save(&mut self.settings) {
                 dialog.error = error;
@@ -297,6 +327,7 @@ impl EditorApp {
                 profiles: self.playtest_profiles(&path),
                 path,
                 error: String::new(),
+                point: None,
             });
         } else {
             self.status = "Save the project before playtesting.".into();
@@ -305,15 +336,15 @@ impl EditorApp {
     }
 
     pub(super) fn request_playtest(&mut self, ctx: &egui::Context) {
+        self.request_playtest_at(ctx, None);
+    }
+
+    pub(super) fn request_playtest_at(&mut self, ctx: &egui::Context, point: Option<[i32; 2]>) {
         if MAC_APP_STORE
             || self.is_busy()
             || self.pending.is_some()
-            || self
-                .playtest
-                .running
-                .as_ref()
-                .is_some_and(|r| r.session.is_none())
-            || self.defer_ui_action(ctx, ui_commit::DeferredUiAction::Playtest)
+            || !self.playtest.can_launch()
+            || self.defer_ui_action(ctx, ui_commit::DeferredUiAction::Playtest(point))
         {
             return;
         }
@@ -331,11 +362,12 @@ impl EditorApp {
             .running
             .as_ref()
             .and_then(|r| r.session.as_ref());
-        let launch = match profile.prepare(&path, level, previous) {
+        let launch = match profile.prepare(&path, level, previous, point) {
             Ok(launch) => launch,
             Err(message) => {
                 self.playtest.dialog = Some(Dialog {
                     path,
+                    point,
                     error: if profile.program.is_empty() {
                         String::new()
                     } else {
@@ -497,17 +529,17 @@ impl EditorApp {
                                 )
                             })
                             .inner;
-                        if play
-                            .action_tooltip(locale::tr(
-                                ui,
-                                if reload {
-                                    "Save changes and reload the current level"
-                                } else {
-                                    "Save changes and launch the game"
-                                },
-                            ))
-                            .clicked()
-                        {
+                        chrome::source_tooltip(
+                            &play,
+                            if reload {
+                                "Save changes and reload the current level"
+                            } else {
+                                "Save changes and launch the game"
+                            },
+                            &["F5"],
+                            false,
+                        );
+                        if play.clicked() {
                             self.request_playtest(ctx);
                         }
                     });
@@ -539,7 +571,7 @@ impl EditorApp {
                         if self.panel == Some(Panel::Project) {
                             self.show_panel(None);
                         }
-                        self.request_playtest(ctx);
+                        self.request_playtest_at(ctx, dialog.point);
                     } else {
                         self.report_canvas_notice(
                             notifications::CanvasNotice::SavedPlaytestSettings,
@@ -715,7 +747,7 @@ impl Dialog {
             });
             controls::help_paragraph(
                 ui,
-                "Use {level} for the level ID, {levelUid} for its UID, {project} for the project file and {projectDir} for its folder. Games supporting live reload can use {playtestFile}. Quote arguments containing spaces.",
+                "Use {level} for the level ID, {levelUid} for its UID, {project} for the project file and {projectDir} for its folder. Quote arguments containing spaces. Use {playtestFile} for live reload, or {x} and {y} for level pixels (-1, -1 for the default spawn).",
             );
         }
         if !self.error.is_empty() {

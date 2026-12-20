@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) enum DeferredUiAction {
     Save(bool),
-    Playtest,
+    Playtest(Option<[i32; 2]>),
     Request(Action),
     Panel(Option<Panel>),
     Navigate {
@@ -173,7 +173,7 @@ impl EditorApp {
             DeferredUiAction::Save(save_as) => {
                 self.save(save_as);
             }
-            DeferredUiAction::Playtest => self.request_playtest(ctx),
+            DeferredUiAction::Playtest(point) => self.request_playtest_at(ctx, point),
             DeferredUiAction::Request(action) => self.request(ctx, action),
             DeferredUiAction::Panel(panel) => self.show_panel(panel),
             DeferredUiAction::Navigate { key, fit } => self.navigate_level(key, fit),

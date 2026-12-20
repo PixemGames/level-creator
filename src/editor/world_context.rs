@@ -13,6 +13,10 @@ impl WorldContext {
     pub(super) fn menu_open(&self) -> bool {
         self.menu.is_some()
     }
+
+    pub(super) fn outside_level_menu(&self) -> bool {
+        self.menu.is_some_and(|menu| menu.level.is_none())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -24,6 +28,7 @@ struct WorldMenu {
 #[derive(Clone, Copy)]
 enum MenuAction {
     New,
+    PlayHere([i32; 2]),
     Duplicate(LevelKey),
     Delete(LevelKey),
     World(usize),
@@ -192,13 +197,22 @@ impl EditorApp {
             }
             return true;
         }
+        // Plain right drag is the eraser inside a level. Alt+right opens only the
+        // playtest action there, leaving painting and the point picker untouched.
+        let local_menu = !self.world
+            && !MAC_APP_STORE
+            && !self.picking_field()
+            && !self.stroke
+            && self.gesture.is_none()
+            && ctx.input(|i| i.modifiers == egui::Modifiers::ALT);
         if !busy
             && !covered_by_search
             && response.hovered()
             && ctx.input(|i| {
                 i.pointer.secondary_pressed()
                     && !tools::space_secondary_pressed(i)
-                    && (i.modifiers.is_none()
+                    && (local_menu
+                        || i.modifiers.is_none()
                         || cfg!(target_os = "macos")
                             && i.modifiers.ctrl
                             && !i.modifiers.alt
@@ -208,9 +222,25 @@ impl EditorApp {
             && let Some(pointer) = ctx.pointer_hover_pos()
         {
             let position = self.context_pointer(ctx, rect, pointer);
-            let hit = self.level_at_world(position);
-            if self.world || hit.is_none() {
-                if let Some(key) = hit {
+            let hit = if local_menu {
+                self.selected.filter(|&key| {
+                    let project = self.project.as_ref().unwrap();
+                    let origin = navigation::level_world_origin(project, key);
+                    entity_tools::placement_in_level(
+                        project,
+                        key,
+                        [position[0] - origin[0], position[1] - origin[1]],
+                    )
+                })
+            } else {
+                self.level_at_world(position)
+            };
+            // World view has a menu everywhere. In level view use the regular
+            // menu outside a level and the playtest menu inside the active one.
+            if self.world || (local_menu && hit.is_some()) || (!local_menu && hit.is_none()) {
+                if self.world
+                    && let Some(key) = hit
+                {
                     self.navigate_level(key, false);
                 }
                 self.world_context.menu = Some(WorldMenu {
@@ -258,17 +288,31 @@ impl EditorApp {
             detail: None,
             enabled: true,
         };
-        let mut rows = vec![basic("New level", MenuAction::New)];
+        let local_only = !self.world && menu.level.is_some();
+        let mut rows = Vec::new();
+        if !local_only {
+            rows.push(basic("New level", MenuAction::New));
+        }
         if let Some(key) = menu.level {
-            rows.push(basic("Duplicate", MenuAction::Duplicate(key)));
-            rows.push(basic("Delete", MenuAction::Delete(key)));
+            if !local_only {
+                rows.push(basic("Duplicate", MenuAction::Duplicate(key)));
+                rows.push(basic("Delete", MenuAction::Delete(key)));
+            }
+            if !MAC_APP_STORE
+                && let Some(origin) = canvas::level_origin(self.project.as_ref().unwrap(), key)
+            {
+                let point = std::array::from_fn(|i| (menu.position[i] - origin[i]) as i32);
+                let mut row = basic("Play from here", MenuAction::PlayHere(point));
+                row.enabled = Some(key) == self.selected && self.playtest.can_launch();
+                rows.push(row);
+            }
         }
         let world_rows_start = rows.len();
         let heading = self
             .project
             .as_ref()
             .and_then(|p| p.json["worlds"].as_array())
-            .filter(|worlds| worlds.len() > 1)
+            .filter(|worlds| !local_only && worlds.len() > 1)
             .map(|worlds| {
                 rows.extend(worlds.iter().enumerate().map(|(index, world)| {
                     let name = text(world, "identifier", "World").to_uppercase();
@@ -473,6 +517,7 @@ impl EditorApp {
             self.world_context.menu = None;
         }
         match action {
+            Some(MenuAction::PlayHere(point)) => self.request_playtest_at(ctx, Some(point)),
             Some(MenuAction::New) => {
                 if !self.create_level_at(menu.position, false) {
                     self.world_context.no_room = true;
@@ -1380,6 +1425,51 @@ mod tests {
             assert!(app.world);
             assert_eq!(app.panel, Some(Panel::World));
             assert_eq!(app.project.as_ref().unwrap().json, before);
+        }
+    }
+
+    #[test]
+    fn play_from_here_uses_level_pixels_in_both_views_without_painting() {
+        if MAC_APP_STORE {
+            return;
+        }
+        for world in [false, true] {
+            let mut app = editor();
+            let dir = tempfile::tempdir().unwrap();
+            let project = app.project.as_mut().unwrap();
+            project.add_layer("Terrain", "IntGrid", 16).unwrap();
+            let level = project.level_mut(K).unwrap();
+            level["worldX"] = json!(-400);
+            level["worldY"] = json!(320);
+            project.save(dir.path().join("Local.ldtk")).unwrap();
+            let before = project.json.clone();
+            app.world = world;
+            app.viewport.zoom = 2.;
+            app.viewport.center = if world { [-272., 448.] } else { [128., 128.] };
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let pos = egui::pos2(440., 340.);
+            let mods = if world {
+                egui::Modifiers::NONE
+            } else {
+                egui::Modifiers::ALT
+            };
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)], mods);
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    &ctx,
+                    vec![button(pos, egui::PointerButton::Secondary, pressed, mods)],
+                    mods,
+                );
+                assert!(!app.stroke);
+            }
+            let output = frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+            let entry = label_center(&output, "PLAY FROM HERE");
+            click(&mut app, &ctx, entry);
+            assert_eq!(app.playtest.pending_point(), Some([148, 148]));
+            assert_eq!(app.project.as_ref().unwrap().json, before);
+            assert!(!app.dirty);
         }
     }
 

@@ -1128,6 +1128,17 @@ impl EditorApp {
             if focus || self.command_palette {
                 continue;
             }
+            if key == Key::F5 && modifiers.is_none() && !MAC_APP_STORE {
+                if self.selected.is_some()
+                    && matches!(self.panel, None | Some(Panel::Entity | Panel::World))
+                    && !self.world_context.picking
+                    && !self.picking_field()
+                    && !egui::Popup::is_any_open(ctx)
+                {
+                    self.request_playtest(ctx);
+                }
+                continue;
+            }
             if self.panel == Some(Panel::Rules)
                 && key == Key::R
                 && modifiers == egui::Modifiers::SHIFT
@@ -2228,6 +2239,47 @@ mod tests {
         );
         assert!(app.selection_group.is_none());
     }
+    #[test]
+    fn f5_plays_the_current_level_and_shift_f5_selects_the_fifth_visible_layer() {
+        if MAC_APP_STORE {
+            return;
+        }
+        let mut project = Project::new();
+        for n in 0..5 {
+            project
+                .add_layer(&format!("Layer{n}"), "IntGrid", 16)
+                .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        project.save(dir.path().join("Local.ldtk")).unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        let ctx = egui::Context::default();
+        let press = |app: &mut EditorApp, modifiers| {
+            let input = egui::RawInput {
+                events: vec![
+                    key_event(Key::F5, Key::F5, true, modifiers),
+                    key_event(Key::F5, Key::F5, false, modifiers),
+                ],
+                modifiers,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.shortcuts(ctx));
+        };
+        press(&mut app, egui::Modifiers::SHIFT);
+        assert_eq!(app.layer, 4);
+        assert!(!app.playtest.configuring());
+        app.switch_layer(0);
+        app.panel = Some(Panel::Project);
+        press(&mut app, egui::Modifiers::NONE);
+        assert!(!app.playtest.configuring());
+        app.panel = None;
+        press(&mut app, egui::Modifiers::NONE);
+        assert!(app.playtest.configuring());
+        assert_eq!(app.layer, 0);
+        assert_eq!(app.playtest.pending_point(), None);
+    }
+
     #[test]
     fn function_layer_keys_follow_filtered_list_but_number_keys_use_actual_order() {
         let mut p = Project::new();
