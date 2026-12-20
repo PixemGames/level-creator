@@ -2,6 +2,7 @@
 use super::*;
 use crate::app::chrome::ActionTooltip as _;
 use crate::theme::HELP_TEXT;
+use std::borrow::Cow;
 
 /// Paint a single cell caption and return whether it needed an ellipsis.
 pub(in crate::app) fn single_line_text(
@@ -1505,7 +1506,7 @@ fn select_chevron(ui: &egui::Ui, center: egui::Pos2, color: Color32) {
     ));
 }
 
-pub(in crate::app) fn form_combo(salt: impl std::hash::Hash) -> egui::ComboBox {
+fn form_combo(salt: impl std::hash::Hash) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(salt).popup_style(egui::style::StyleModifier::new(|style| {
         style.spacing.menu_margin = egui::Margin::ZERO;
         style
@@ -1596,6 +1597,12 @@ fn select_highlight(keys: &[Key], mut index: usize, last: usize) -> (usize, bool
     (index, false)
 }
 
+/// Limit the field to the standard combo width when a row also has sibling controls.
+pub(super) fn inline_select<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let width = ui.spacing().combo_width.min(ui.available_width()).max(40.);
+    ui.allocate_ui(egui::vec2(width, 30.), body).inner
+}
+
 /// Show translated labels for fixed project values, returning the stored key on change.
 pub(in crate::app) fn form_choice<'key, 'label>(
     ui: &mut egui::Ui,
@@ -1652,6 +1659,98 @@ impl<'a> From<(&'a str, bool)> for FormSelectOption<'a> {
     }
 }
 
+// Keep option indices independent of the extra visual rows that group headings occupy.
+// Flat, indexed lists have no metadata allocations and only format the visible labels.
+struct SelectHeading<'a> {
+    row: usize,
+    option: usize,
+    title: &'a str,
+}
+
+struct SelectRows<'f, 'a> {
+    count: usize,
+    label: &'f dyn Fn(usize) -> Cow<'a, str>,
+    headings: Vec<SelectHeading<'a>>,
+    disabled: Vec<usize>,
+}
+
+impl<'f, 'a> SelectRows<'f, 'a> {
+    fn flat(count: usize, label: &'f dyn Fn(usize) -> Cow<'a, str>) -> Self {
+        Self {
+            count,
+            label,
+            headings: Vec::new(),
+            disabled: Vec::new(),
+        }
+    }
+
+    fn enabled(&self, index: usize) -> bool {
+        index < self.count && self.disabled.binary_search(&index).is_err()
+    }
+
+    fn navigate(&self, current: Option<usize>, keys: &[Key]) -> (Option<usize>, bool) {
+        if self.disabled.is_empty() {
+            let last = self.count.saturating_sub(1);
+            let (index, enter) = select_highlight(keys, current.unwrap_or(0).min(last), last);
+            return ((index < self.count).then_some(index), enter);
+        }
+        let enabled = |&i: &usize| self.enabled(i);
+        let first = || (0..self.count).find(enabled);
+        let Some(mut index) = current.filter(enabled).or_else(first) else {
+            return (None, false);
+        };
+        for key in keys {
+            index = match key {
+                Key::ArrowUp => (0..index).rfind(enabled),
+                Key::ArrowDown => (index + 1..self.count).find(enabled),
+                Key::Home => first(),
+                Key::End => (0..self.count).rfind(enabled),
+                Key::Enter => return (Some(index), true),
+                _ => None,
+            }
+            .unwrap_or(index);
+        }
+        (Some(index), false)
+    }
+
+    fn row(&self, index: usize) -> usize {
+        index + self.headings.partition_point(|h| h.option <= index)
+    }
+
+    fn option_at(&self, row: usize) -> Option<usize> {
+        let group = self.headings.partition_point(|h| h.row < row);
+        if self.headings.get(group).is_some_and(|h| h.row == row) {
+            return None;
+        }
+        let index = row - group;
+        self.enabled(index).then_some(index)
+    }
+}
+
+/// A flat menu whose labels can be expensive. Resolve just the current title and
+/// the viewport, even when keyboard navigation jumps directly to the last row.
+pub(in crate::app) fn indexed_form_select<'a>(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + Copy,
+    height: f32,
+    count: usize,
+    current: Option<usize>,
+    placeholder: &str,
+    label: impl Fn(usize) -> Cow<'a, str>,
+) -> Option<usize> {
+    let current = current.filter(|&i| i < count);
+    let title = current.map(&label);
+    show_form_select(
+        ui,
+        salt,
+        height,
+        SelectRows::flat(count, &label),
+        current,
+        title.as_deref().unwrap_or(placeholder),
+        FormSelectAppearance::Normal,
+    )
+}
+
 /// Options can introduce group headings or remain visible while unavailable.
 pub(in crate::app) fn form_select<'a>(
     ui: &mut egui::Ui,
@@ -1662,11 +1761,37 @@ pub(in crate::app) fn form_select<'a>(
     name: &str,
     appearance: FormSelectAppearance,
 ) -> Option<usize> {
+    let label = |i: usize| Cow::Borrowed(options[i].into().label);
+    let mut rows = SelectRows::flat(options.len(), &label);
+    for (i, option) in options.iter().copied().enumerate() {
+        let option = option.into();
+        if let Some(heading) = option.heading {
+            rows.headings.push(SelectHeading {
+                row: i + rows.headings.len(),
+                option: i,
+                title: heading,
+            });
+        }
+        if !option.enabled {
+            rows.disabled.push(i);
+        }
+    }
+    show_form_select(ui, salt, height, rows, current, name, appearance)
+}
+
+fn show_form_select(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + Copy,
+    height: f32,
+    rows: SelectRows<'_, '_>,
+    current: Option<usize>,
+    name: &str,
+    appearance: FormSelectAppearance,
+) -> Option<usize> {
     let id = ui.make_persistent_id(egui::Id::new(salt));
     let mut selected = None;
     let highlighted_id = id.with("highlighted");
     let open = egui::ComboBox::is_open(ui.ctx(), id);
-    let rows = || options.iter().copied().map(Into::<FormSelectOption>::into);
     let mut highlighted = current;
     let mut keyboard_moved = false;
     if open && tab_leaves_select(ui.ctx()) {
@@ -1675,16 +1800,8 @@ pub(in crate::app) fn form_select<'a>(
         highlighted = ui.data(|data| data.get_temp(highlighted_id)).or(current);
         let keys = select_navigation(ui, false, |key| matches!(key, Key::Home | Key::End));
         if !keys.is_empty() {
-            let enabled: Vec<_> = rows()
-                .enumerate()
-                .filter_map(|(i, option)| option.enabled.then_some(i))
-                .collect();
-            let index = enabled
-                .iter()
-                .position(|&i| Some(i) == highlighted)
-                .unwrap_or(0);
-            let (next, enter) = select_highlight(&keys, index, enabled.len().saturating_sub(1));
-            highlighted = enabled.get(next).copied();
+            let (next, enter) = rows.navigate(highlighted, &keys);
+            highlighted = next;
             keyboard_moved = keys[0] != Key::Enter;
             if enter && highlighted.is_some() {
                 selected = highlighted;
@@ -1743,7 +1860,7 @@ pub(in crate::app) fn form_select<'a>(
         style.corner_radius = 3.into();
     }
     const ROW_HEIGHT: f32 = 17.;
-    let row_count = options.len() + rows().filter(|option| option.heading.is_some()).count();
+    let row_count = rows.count + rows.headings.len();
     let screen = ui.ctx().content_rect();
     let field_width = ui.available_width();
     let max_menu_width = field_width
@@ -1761,9 +1878,8 @@ pub(in crate::app) fn form_select<'a>(
         .selected_text(RichText::new(name).font(font.clone()))
         .show_ui(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            let highlighted_row = highlighted.and_then(|i| options.get(i)).copied();
-            if !highlighted_row.is_some_and(|row| row.into().enabled) {
-                highlighted = rows().position(|row| row.enabled);
+            if !highlighted.is_some_and(|i| rows.enabled(i)) {
+                highlighted = (0..rows.count).find(|&i| rows.enabled(i));
             }
             let start = ui.next_widget_position();
             if let Some(pointer) = ui.input(|input| {
@@ -1773,16 +1889,26 @@ pub(in crate::app) fn form_select<'a>(
                     .filter(|_| input.pointer.is_moving())
             }) && ui.clip_rect().contains(pointer)
                 && pointer.y >= start.y
+                && let Some(index) = rows.option_at(((pointer.y - start.y) / ROW_HEIGHT) as usize)
             {
-                let row = ((pointer.y - start.y) / ROW_HEIGHT) as usize;
-                let mut position = 0;
-                if let Some(index) = rows().position(|option| {
-                    position += 1 + usize::from(option.heading.is_some());
-                    position - 1 == row && option.enabled
-                }) {
-                    highlighted = Some(index);
-                }
+                highlighted = Some(index);
             }
+
+            // ComboBox already supplies a ScrollArea. Keep its full height and scroll to
+            // the logical target even when that row is outside this frame's viewport.
+            let y = |row: usize| start.y + row as f32 * ROW_HEIGHT;
+            if (keyboard_moved || !open)
+                && let Some(index) = highlighted
+            {
+                let target = Rect::from_min_size(
+                    egui::pos2(start.x, y(rows.row(index))),
+                    egui::vec2(1., ROW_HEIGHT),
+                );
+                ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
+            }
+            let clip = ui.clip_rect();
+            let first = (((clip.top() - start.y) / ROW_HEIGHT).floor() as usize).min(row_count);
+            let last = (((clip.bottom() - start.y) / ROW_HEIGHT).ceil() as usize).min(row_count);
             let mut width = ui.available_width();
             let mut caption = |text: &str, left: f32, font: FontId| {
                 let galley = single_line_galley(
@@ -1795,75 +1921,80 @@ pub(in crate::app) fn form_select<'a>(
                 width = width.max(left + galley.size().x + 9.);
                 galley
             };
-            let mut indent = 9.;
-            let rows: Vec<_> = rows()
-                .map(|option| {
-                    let heading = option.heading.map(|text| {
-                        indent = 30.;
-                        caption(text, 11., theme::TextRole::OptionTitle.font())
-                    });
-                    let label = caption(option.label, indent, font.clone());
-                    (option, heading, label, indent)
+            let mut group = rows.headings.partition_point(|h| h.row < first);
+            let visible: Vec<_> = (first..last)
+                .map(|row| {
+                    let index = row - group;
+                    if let Some(heading) = rows.headings.get(group)
+                        && heading.row == row
+                    {
+                        group += 1;
+                        return (
+                            None,
+                            11.,
+                            caption(heading.title, 11., theme::TextRole::OptionTitle.font()),
+                        );
+                    }
+                    let indent = if group == 0 { 9. } else { 30. };
+                    (
+                        Some(index),
+                        indent,
+                        caption(&(rows.label)(index), indent, font.clone()),
+                    )
                 })
                 .collect();
-            ui.set_min_width(width.min(max_menu_width));
-            for (index, (option, heading, label, indent)) in rows.into_iter().enumerate() {
-                if let Some(heading) = heading {
-                    let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), ROW_HEIGHT),
-                        Sense::hover(),
-                    );
-                    if heading.elided {
-                        response.detail_tooltip(heading.text());
-                    }
-                    ui.painter_at(rect).galley(
-                        rect.left_center() + egui::vec2(11., -heading.size().y * 0.5),
-                        heading,
-                        Color32::WHITE,
-                    );
-                }
+            // A scrolled popup must not change width as differently sized rows appear.
+            ui.set_min_width(if row_count as f32 * ROW_HEIGHT > popup_height {
+                max_menu_width
+            } else {
+                width.min(max_menu_width)
+            });
+            ui.set_height(row_count as f32 * ROW_HEIGHT);
+            ui.skip_ahead_auto_ids(first);
+            ui.add_space(first as f32 * ROW_HEIGHT);
+            for (index, indent, label) in visible {
+                let enabled = index.is_some_and(|i| rows.enabled(i));
                 let (rect, response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), ROW_HEIGHT),
-                    if option.enabled {
+                    if enabled {
                         Sense::click()
                     } else {
                         Sense::hover()
                     },
                 );
-                let active = option.enabled && Some(index) == highlighted;
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        option.enabled && ui.is_enabled(),
-                        active,
-                        option.label,
-                    )
-                });
-                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                let active = enabled && index == highlighted;
+                if index.is_some() {
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            enabled && ui.is_enabled(),
+                            active,
+                            label.text(),
+                        )
+                    });
+                }
+                let painter = ui.painter_at(rect);
                 if active {
                     painter.rect_filled(rect, 0., FORM_OPTION_HIGHLIGHT);
-                    if keyboard_moved || !open {
-                        response.scroll_to_me(None);
-                    }
                 }
-                let truncated = label.elided;
+                if enabled && response.clicked() {
+                    selected = index;
+                    ui.close();
+                } else if label.elided {
+                    response.detail_tooltip(label.text());
+                }
+                let color = if index.is_none() || active {
+                    Color32::WHITE
+                } else if enabled {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT
+                };
                 painter.galley(
                     rect.left_center() + egui::vec2(indent, -label.size().y * 0.5),
                     label,
-                    if !option.enabled {
-                        theme::TEXT
-                    } else if active {
-                        Color32::WHITE
-                    } else {
-                        theme::ACCENT
-                    },
+                    color,
                 );
-                if option.enabled && response.clicked() {
-                    selected = Some(index);
-                    ui.close();
-                } else if truncated {
-                    response.detail_tooltip(option.label);
-                }
             }
             if let Some(index) = highlighted {
                 ui.data_mut(|data| data.insert_temp(highlighted_id, index));
@@ -1908,6 +2039,54 @@ pub(in crate::app) fn form_select<'a>(
     }
     ui.set_style(previous_style);
     selected
+}
+
+/// Only existing atlas IDs are valid here. Unlike the definition picker, these
+/// fields cannot create an embedded tileset.
+pub(in crate::app) fn tileset_uid_select(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + Copy,
+    project: &Project,
+    current: i64,
+    allow_default: bool,
+) -> Option<i64> {
+    let placeholder = locale::tr(
+        ui,
+        if allow_default {
+            "Choose tileset"
+        } else {
+            "Select tileset"
+        },
+    );
+    let default_label = locale::tr(ui, "None / use default");
+    let fallback = locale::tr(ui, "Tileset");
+    let tilesets = canvas::values(&project.json["defs"]["tilesets"]);
+    let offset = usize::from(allow_default);
+    let index = if current == -1 {
+        None
+    } else {
+        tilesets
+            .iter()
+            .position(|d| d["uid"] == current)
+            .map(|i| i + offset)
+    };
+    let picked = indexed_form_select(
+        ui,
+        salt,
+        30.,
+        tilesets.len() + offset,
+        index,
+        placeholder,
+        |i| match i.checked_sub(offset) {
+            None => default_label.into(),
+            Some(i) => text(&tilesets[i], "identifier", fallback).into(),
+        },
+    )?;
+    let next = match picked.checked_sub(offset) {
+        None => -1,
+        Some(i) => tilesets[i]["uid"].as_i64()?,
+    };
+    (next != current).then_some(next)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3686,6 +3865,88 @@ mod tests {
         }
         draw(pointer(option_pos, true));
         assert_eq!(draw(pointer(option_pos, false)).1, Some(1));
+    }
+
+    #[test]
+    fn indexed_select_formats_only_the_viewport_and_reveals_keyboard_jumps() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        const COUNT: usize = 100_000;
+        let draw = |events| {
+            let mut label_count = 0;
+            let mut selected = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420., 300.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let calls = std::cell::Cell::new(0);
+                        selected = indexed_form_select(
+                            ui,
+                            "large",
+                            30.,
+                            COUNT,
+                            Some(COUNT - 2),
+                            "",
+                            |index| {
+                                calls.set(calls.get() + 1);
+                                format!("Item_{index}").into()
+                            },
+                        );
+                        label_count = calls.get();
+                    });
+                },
+            );
+            assert!(
+                label_count <= 22,
+                "formatted {label_count} labels in a 300-point window"
+            );
+            (output, selected, label_count)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let visible_count = |name: &str| {
+            // ScrollArea applies its offset after laying out the next frame.
+            draw(vec![]);
+            let (output, _, _) = draw(vec![]);
+            output
+                .shapes
+                .iter()
+                .filter(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.text() == name && s.clip_rect.contains(t.pos + t.galley.size() * 0.5))
+                })
+                .count()
+        };
+        assert_eq!(draw(vec![]).2, 1);
+        draw(vec![key(Key::Tab)]);
+        draw(vec![key(Key::Enter)]);
+        assert_eq!(
+            visible_count("Item_99998"),
+            2,
+            "current item in both field and viewport"
+        );
+        draw(vec![key(Key::Home)]);
+        assert_eq!(visible_count("Item_0"), 1, "Home scrolls to the first item");
+        draw(vec![key(Key::End)]);
+        assert_eq!(
+            visible_count("Item_99999"),
+            1,
+            "End scrolls past unrendered rows"
+        );
+        assert_eq!(draw(vec![key(Key::Enter)]).1, Some(COUNT - 1));
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 
     #[test]

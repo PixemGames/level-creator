@@ -641,6 +641,125 @@ fn file_path_editor(
     None
 }
 
+// One span per populated layer, not one label or reference object per entity.
+// Row zero clears the field. Resolved external levels keep their original world.
+struct EntitySpan<'a> {
+    start: usize,
+    world: Option<usize>,
+    level: &'a Value,
+    layer: &'a Value,
+    entities: &'a [Value],
+}
+
+struct EntityMenu<'a> {
+    spans: Vec<EntitySpan<'a>>,
+    count: usize,
+}
+
+impl<'a> EntityMenu<'a> {
+    fn new(project: &'a Project) -> Self {
+        let mut spans = Vec::new();
+        let mut count = 1;
+        for (key, level) in project.iter_levels_from(LevelKey::default()) {
+            for layer in canvas::values(&level["layerInstances"]) {
+                let entities = canvas::values(&layer["entityInstances"]);
+                if !entities.is_empty() {
+                    spans.push(EntitySpan {
+                        start: count,
+                        world: key.world,
+                        level,
+                        layer,
+                        entities,
+                    });
+                    count += entities.len();
+                }
+            }
+        }
+        Self { spans, count }
+    }
+
+    fn get(&self, index: usize) -> Option<(&EntitySpan<'a>, &'a Value)> {
+        let end = self.spans.partition_point(|span| span.start <= index);
+        let span = self.spans.get(end.checked_sub(1)?)?;
+        Some((span, span.entities.get(index - span.start)?))
+    }
+
+    fn selected(&self, value: &Value, hint: Option<usize>) -> Option<usize> {
+        let Some(iid) = value["entityIid"].as_str() else {
+            return Some(0);
+        };
+        // Validate the remembered position after undo, reordering or a project switch.
+        if let Some(index) = hint
+            && self.get(index).is_some_and(|(_, e)| e["iid"] == iid)
+        {
+            return Some(index);
+        }
+        let find = |span: &EntitySpan<'_>| {
+            span.entities
+                .iter()
+                .position(|e| e["iid"] == iid)
+                .map(|i| span.start + i)
+        };
+        self.spans
+            .iter()
+            .find(|s| s.layer["iid"] == value["layerIid"])
+            .and_then(find)
+            .or_else(|| self.spans.iter().find_map(find))
+    }
+
+    fn reference(&self, project: &Project, index: usize) -> Option<Value> {
+        if index == 0 {
+            return Some(Value::Null);
+        }
+        let (span, entity) = self.get(index)?;
+        let world = span.world.map_or(&project.json["dummyWorldIid"], |i| {
+            &project.json["worlds"][i]["iid"]
+        });
+        Some(
+            json!({"entityIid": entity["iid"].as_str()?, "layerIid": span.layer["iid"],
+            "levelIid": span.level["iid"], "worldIid": world}),
+        )
+    }
+}
+
+fn entity_reference_select(ui: &mut egui::Ui, project: &Project, value: &Value) -> Option<Value> {
+    let menu = EntityMenu::new(project);
+    let hint_id = ui.make_persistent_id("entity-reference-position");
+    let hint = ui.data(|d| d.get_temp::<usize>(hint_id));
+    let current = menu.selected(value, hint);
+    if let Some(i) = current
+        && Some(i) != hint
+    {
+        ui.data_mut(|d| d.insert_temp(hint_id, i));
+    }
+    let none = locale::tr(ui, "None");
+    let picked = panels::source_controls::indexed_form_select(
+        ui,
+        "ref",
+        30.,
+        menu.count,
+        current,
+        none,
+        |i| {
+            let Some((span, entity)) = menu.get(i) else {
+                return none.into();
+            };
+            format!(
+                "{} / {} ({}, {})",
+                text(span.level, "identifier", "Level"),
+                text(entity, "__identifier", "Entity"),
+                entity["px"][0],
+                entity["px"][1]
+            )
+            .into()
+        },
+    )?;
+    if Some(picked) == current {
+        return None;
+    }
+    menu.reference(project, picked)
+}
+
 fn scalar_editor_inner(
     ui: &mut egui::Ui,
     project: &Project,
@@ -785,103 +904,18 @@ fn scalar_editor_inner(
             });
             current = json!({"cx":x,"cy":y});
         }
-        "EntityRef" => {
-            let mut selected = current["entityIid"].as_str().unwrap_or("").to_owned();
-            let old = selected.clone();
-            let mut options = Vec::new();
-            for key in project.level_keys() {
-                if let Some(level) = project.level(key)
-                    && let Some(layers) = level["layerInstances"].as_array()
-                {
-                    for layer in layers {
-                        for entity in layer["entityInstances"].as_array().into_iter().flatten() {
-                            if let Some(iid) = entity["iid"].as_str() {
-                                options.push((iid, entity, layer, level, key.world));
-                            }
-                        }
-                    }
-                }
-            }
-            let label_for = |entity: &Value, level: &Value| {
-                format!(
-                    "{} / {} ({}, {})",
-                    text(level, "identifier", "Level"),
-                    text(entity, "__identifier", "Entity"),
-                    entity["px"][0],
-                    entity["px"][1]
-                )
-            };
-            let label = options
-                .iter()
-                .find(|(iid, _, _, _, _)| *iid == selected)
-                .map(|(_, entity, _, level, _)| label_for(entity, level))
-                .unwrap_or_else(|| "None".to_owned());
-            panels::source_controls::form_combo(ui.id().with("ref"))
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    let count = options.len() + 1;
-                    let spacing = ui.spacing().item_spacing.y;
-                    let row_height = ui.spacing().interact_size.y.max(
-                        ui.text_style_height(&egui::TextStyle::Button)
-                            + 2. * ui.spacing().button_padding.y,
-                    ) + spacing;
-                    let top = ui.max_rect().top();
-                    let clip = ui.clip_rect();
-                    let first =
-                        (((clip.top() - top) / row_height).floor().max(0.) as usize).min(count);
-                    let last = (((clip.bottom() - top) / row_height).ceil().max(0.) as usize + 1)
-                        .min(count);
-                    ui.set_height((row_height * count as f32 - spacing).max(0.));
-                    let rect = Rect::from_x_y_ranges(
-                        ui.max_rect().x_range(),
-                        (top + first as f32 * row_height)..=(top + last as f32 * row_height),
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                        ui.skip_ahead_auto_ids(first);
-                        for index in first..last {
-                            if index == 0 {
-                                ui.selectable_value(&mut selected, String::new(), "None");
-                            } else {
-                                let (iid, entity, _, level, _) = options[index - 1];
-                                ui.selectable_value(
-                                    &mut selected,
-                                    iid.to_owned(),
-                                    label_for(entity, level),
-                                );
-                            }
-                        }
-                    });
-                });
-            if selected != old {
-                current = options.into_iter().find(|(iid, _, _, _, _)| *iid == selected).map(|(iid, _, layer, level, world)| {
-                    let world = world.and_then(|i| project.json["worlds"].get(i)).map(|w| w["iid"].clone()).unwrap_or_else(|| project.json["dummyWorldIid"].clone());
-                    json!({"entityIid":iid,"layerIid":layer["iid"],"levelIid":level["iid"],"worldIid":world})
-                }).unwrap_or(Value::Null);
-                modified = true;
-            }
-        }
+        "EntityRef" => return entity_reference_select(ui, project, &current),
         "Tile" => {
             let mut uid = current["tilesetUid"]
                 .as_i64()
                 .or_else(|| definition["tilesetUid"].as_i64())
                 .unwrap_or(-1);
             let old_uid = uid;
-            panels::source_controls::form_combo(ui.id().with("tile-atlas"))
-                .selected_text(
-                    project
-                        .tileset(uid)
-                        .map(|d| text(d, "identifier", "Tileset"))
-                        .unwrap_or("Select tileset"),
-                )
-                .show_ui(ui, |ui| {
-                    if let Some(defs) = project.json["defs"]["tilesets"].as_array() {
-                        for d in defs {
-                            if let Some(id) = d["uid"].as_i64() {
-                                ui.selectable_value(&mut uid, id, text(d, "identifier", "Tileset"));
-                            }
-                        }
-                    }
-                });
+            if let Some(next) =
+                panels::source_controls::tileset_uid_select(ui, "tile-atlas", project, uid, false)
+            {
+                uid = next;
+            }
             let mut x = current["x"].as_i64().unwrap_or(0);
             let mut y = current["y"].as_i64().unwrap_or(0);
             let g = project
@@ -2112,6 +2146,42 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn reference_spans_follow_moved_entities_and_preserve_world_ids() {
+        let mut p = Project::new();
+        p.json["dummyWorldIid"] = json!("root");
+        p.json["levels"][0]["layerInstances"] = json!([
+            {"iid": "base", "entityInstances": [{"iid":"a"}, {"iid":"b"}]},
+            {"iid": "empty", "entityInstances": []}
+        ]);
+        p.json["worlds"] = json!([{"iid":"second", "levels":[{"iid":"remote",
+            "layerInstances":[{"iid":"other", "entityInstances":[{"iid":"c"}]}]
+        }]}]);
+        let menu = EntityMenu::new(&p);
+        assert_eq!(menu.spans.len(), 2);
+        assert_eq!(menu.count, 4);
+        assert_eq!(menu.reference(&p, 0), Some(Value::Null));
+        assert_eq!(menu.reference(&p, 1).unwrap()["worldIid"], "root");
+        let target = menu.reference(&p, 3).unwrap();
+        assert_eq!(
+            target,
+            json!({"entityIid":"c", "layerIid":"other", "levelIid":"remote", "worldIid":"second"})
+        );
+        assert_eq!(menu.selected(&target, None), Some(3));
+        p.json["levels"][0]["layerInstances"][0]["entityInstances"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let moved = EntityMenu::new(&p);
+        assert_eq!(moved.selected(&target, Some(3)), Some(2));
+        assert_eq!(moved.reference(&p, 2).unwrap(), target);
+        assert_eq!(
+            moved.selected(&json!({"entityIid":"missing"}), Some(2)),
+            None
+        );
+    }
+
     #[test]
     fn preview_154_large_reference_menu_scrolls_and_selects_last_entity() {
         let mut project = Project::new();

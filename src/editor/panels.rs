@@ -633,52 +633,45 @@ impl EditorApp {
             return;
         };
         let current_world = self.active_world;
-        let worlds = project.json["worlds"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .enumerate()
-                    .map(|(i, w)| (i, text(w, "identifier", "World").to_owned()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        ui.horizontal(|ui| {
-            let label = current_world
-                .and_then(|i| worlds.iter().find(|(id, _)| *id == i))
-                .map(|(_, s)| s.as_str())
-                .unwrap_or("World");
-            source_controls::form_combo("world-properties")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    if worlds.is_empty()
-                        && ui
-                            .selectable_label(current_world.is_none(), "World")
-                            .clicked()
-                    {
-                        self.navigate_world(None);
-                    }
-                    for (index, name) in &worlds {
-                        if ui
-                            .selectable_label(current_world == Some(*index), name)
-                            .clicked()
-                        {
-                            self.navigate_world(Some(*index));
-                        }
-                    }
+        let worlds = canvas::values(&project.json["worlds"]);
+        let root_only = worlds.is_empty();
+        let (selected, create) = ui
+            .horizontal(|ui| {
+                let fallback = locale::tr(ui, "World");
+                let selected = source_controls::inline_select(ui, |ui| {
+                    source_controls::indexed_form_select(
+                        ui,
+                        "world-properties",
+                        30.,
+                        worlds.len().max(1),
+                        if root_only { Some(0) } else { current_world },
+                        fallback,
+                        |i| {
+                            worlds
+                                .get(i)
+                                .map_or(fallback, |w| text(w, "identifier", fallback))
+                                .into()
+                        },
+                    )
                 });
-            if source_controls::button(ui, "+ World").clicked() {
-                self.create_form_world();
-            }
-        });
+                (selected, source_controls::button(ui, "+ World").clicked())
+            })
+            .inner;
+        if let Some(index) = selected {
+            self.navigate_world((!root_only).then_some(index));
+        }
+        if create {
+            self.create_form_world();
+        }
         if let Some(index) = current_world
             && source_controls::button(ui, "Duplicate world").clicked()
         {
-            let base = worlds
-                .iter()
-                .find(|(i, _)| *i == index)
-                .map(|(_, name)| format!("{name}_copy"))
-                .unwrap_or_else(|| "World_copy".into());
-            let name = unique_name(&base, worlds.iter().map(|(_, n)| n.as_str()));
+            let worlds = canvas::values(&self.project.as_ref().unwrap().json["worlds"]);
+            fn name_of(w: &Value) -> &str {
+                text(w, "identifier", "World")
+            }
+            let base = format!("{}_copy", worlds.get(index).map_or("World", name_of));
+            let name = unique_name(&base, worlds.iter().map(name_of));
             if let Some(world) = self.edit("World duplicated", |p| p.duplicate_world(index, &name))
             {
                 self.navigate_world(Some(world));
@@ -688,7 +681,7 @@ impl EditorApp {
             if source_controls::add_enabled_button(
                 ui,
                 current_world.is_some()
-                    || worlds.is_empty()
+                    || root_only
                         && self.project.as_ref().unwrap().json["flags"]
                             .as_array()
                             .is_none_or(|f| !f.contains(&json!("MultiWorlds"))),
@@ -856,38 +849,30 @@ impl EditorApp {
                 self.edit("Level properties changed", operation);
             }
         }
-        let destinations = self.project.as_ref().unwrap().json["worlds"]
-            .as_array()
-            .map(|worlds| {
-                worlds
+        let project = self.project.as_ref().unwrap();
+        let worlds = canvas::values(&project.json["worlds"]);
+        if !worlds.is_empty() {
+            let root = usize::from(
+                !canvas::values(&project.json["flags"])
                     .iter()
-                    .enumerate()
-                    .map(|(i, w)| (Some(i), text(w, "identifier", "World").to_owned()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if !destinations.is_empty() {
-            let mut destination = key.world;
-            source_controls::form_combo("level-world")
-                .selected_text(
-                    destinations
-                        .iter()
-                        .find(|(i, _)| *i == destination)
-                        .map(|(_, name)| name.as_str())
-                        .unwrap_or_else(|| locale::tr(ui, "Root world")),
-                )
-                .show_ui(ui, |ui| {
-                    if self.project.as_ref().unwrap().json["flags"]
-                        .as_array()
-                        .is_none_or(|flags| !flags.contains(&json!("MultiWorlds")))
-                    {
-                        ui.selectable_value(&mut destination, None, locale::tr(ui, "Root world"));
-                    }
-                    for (index, name) in &destinations {
-                        ui.selectable_value(&mut destination, *index, name);
-                    }
-                });
-            if destination != key.world {
+                    .any(|f| f == "MultiWorlds"),
+            );
+            let selected = key.world.map(|i| i + root).or((root == 1).then_some(0));
+            let fallback = locale::tr(ui, "Root world");
+            if let Some(index) = source_controls::indexed_form_select(
+                ui,
+                "level-world",
+                30.,
+                worlds.len() + root,
+                selected,
+                fallback,
+                |i| match i.checked_sub(root) {
+                    None => fallback.into(),
+                    Some(w) => text(&worlds[w], "identifier", "World").into(),
+                },
+            ) && index.checked_sub(root) != key.world
+            {
+                let destination = index.checked_sub(root);
                 let index = self
                     .project
                     .as_ref()
@@ -914,17 +899,19 @@ impl EditorApp {
         if !self.source_panel_active(ui) {
             ui.horizontal(|ui| {
                 ui.add(source_controls::form_text_box(&mut self.new_name));
-                source_controls::form_combo("new-layer-kind")
-                    .selected_text(locale::tr(ui, &self.new_kind))
-                    .show_ui(ui, |ui| {
-                        for kind in ["IntGrid", "Tiles", "AutoLayer", "Entities"] {
-                            ui.selectable_value(
-                                &mut self.new_kind,
-                                kind.to_owned(),
-                                locale::tr(ui, kind),
-                            );
-                        }
-                    });
+                if let Some(kind) = source_controls::inline_select(ui, |ui| {
+                    source_controls::form_choice(
+                        ui,
+                        "new-layer-kind",
+                        30.,
+                        &self.new_kind,
+                        ["IntGrid", "Tiles", "AutoLayer", "Entities"]
+                            .into_iter()
+                            .map(|v| (v, v)),
+                    )
+                }) {
+                    self.new_kind = kind.to_owned();
+                }
                 ui.add(egui::DragValue::new(&mut self.new_grid).range(1..=1024));
                 if source_controls::button(ui, "Add layer").clicked() {
                     let count = self
@@ -1568,45 +1555,11 @@ impl EditorApp {
         let mut array = def["isArray"].as_bool().unwrap_or(false);
         let old = (kind.clone(), array);
         ui.horizontal(|ui| {
-            source_controls::form_combo("field-type")
-                .selected_text(if kind.contains('.') {
-                    &kind
-                } else {
-                    locale::tr(ui, &kind)
-                })
-                .show_ui(ui, |ui| {
-                    for item in [
-                        "Int",
-                        "Float",
-                        "Bool",
-                        "String",
-                        "Multilines",
-                        "FilePath",
-                        "Color",
-                        "Point",
-                        "Tile",
-                        "EntityRef",
-                    ] {
-                        ui.selectable_value(&mut kind, item.into(), locale::tr(ui, item));
-                    }
-                    let p = self.project.as_ref().unwrap();
-                    for group in ["enums", "externalEnums"] {
-                        if let Some(defs) = p.json["defs"][group].as_array() {
-                            for d in defs {
-                                let name = format!(
-                                    "{}.{}",
-                                    if group == "enums" {
-                                        "LocalEnum"
-                                    } else {
-                                        "ExternEnum"
-                                    },
-                                    text(d, "identifier", "Enum")
-                                );
-                                ui.selectable_value(&mut kind, name.clone(), name);
-                            }
-                        }
-                    }
-                });
+            if let Some(next) = source_controls::inline_select(ui, |ui| {
+                field_type_select(ui, self.project.as_ref().unwrap(), &kind)
+            }) {
+                kind = next;
+            }
             source_controls::checkbox(ui, &mut array, "Array");
         });
         if old != (kind.clone(), array) {
@@ -2640,26 +2593,15 @@ impl EditorApp {
                                 ),
                             ],
                         ));
-                        let mut mode = text(selection, "mode", "Stamp").to_owned();
-                        let old = mode.clone();
-                        source_controls::form_combo(ui.id().with("mode"))
-                            .selected_text(
-                                RichText::new(locale::tr(ui, &mode))
-                                    .font(theme::TextRole::FormValue.font()),
+                        if let Some(mode) = source_controls::inline_select(ui, |ui| {
+                            source_controls::form_choice(
+                                ui,
+                                "mode",
+                                30.,
+                                text(selection, "mode", "Stamp"),
+                                [("Stamp", "Stamp"), ("Random", "Random")].into_iter(),
                             )
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut mode,
-                                    "Stamp".into(),
-                                    locale::tr(ui, "Stamp"),
-                                );
-                                ui.selectable_value(
-                                    &mut mode,
-                                    "Random".into(),
-                                    locale::tr(ui, "Random"),
-                                );
-                            });
-                        if mode != old {
+                        }) {
                             selection["mode"] = json!(mode);
                             edited = true;
                         }
@@ -2672,7 +2614,7 @@ impl EditorApp {
                                 .filter_map(|id| i32::try_from(id).ok())
                                 .collect();
                             if self.set_atlas_selection(uid, ids) {
-                                self.random_tiles = mode == "Random";
+                                self.random_tiles = selection["mode"] == "Random";
                             }
                         }
                         if source_controls::small_button(ui, "Remove").clicked() {
@@ -2987,26 +2929,9 @@ impl EditorApp {
         };
         ui.horizontal(|ui| {
             ui.label(locale::tr(ui, label));
-            source_controls::form_combo(ui.id().with(label))
-                .selected_text(
-                    p.tileset(*value)
-                        .map(|d| text(d, "identifier", "Tileset"))
-                        .unwrap_or_else(|| locale::tr(ui, "Choose tileset")),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(value, -1, locale::tr(ui, "None / use default"));
-                    if let Some(defs) = p.json["defs"]["tilesets"].as_array() {
-                        for d in defs {
-                            if let Some(uid) = d["uid"].as_i64() {
-                                ui.selectable_value(
-                                    value,
-                                    uid,
-                                    text(d, "identifier", locale::tr(ui, "Tileset")),
-                                );
-                            }
-                        }
-                    }
-                });
+            if let Some(uid) = source_controls::tileset_uid_select(ui, label, p, *value, true) {
+                *value = uid;
+            }
         });
     }
     pub(in crate::app) fn selected_tile_ids_for(&self, uid: i64) -> Vec<i32> {
@@ -3058,6 +2983,65 @@ impl EditorApp {
             json!({"tilesetUid":uid,"x":padding+x*(g+spacing),"y":padding+y*(g+spacing),"w":w*g+(w-1)*spacing,"h":h*g+(h-1)*spacing}),
         )
     }
+}
+
+fn field_type_select(ui: &mut egui::Ui, project: &Project, kind: &str) -> Option<String> {
+    const BUILTINS: [&str; 10] = [
+        "Int",
+        "Float",
+        "Bool",
+        "String",
+        "Multilines",
+        "FilePath",
+        "Color",
+        "Point",
+        "Tile",
+        "EntityRef",
+    ];
+    let defs = &project.json["defs"];
+    let local = canvas::values(&defs["enums"]);
+    let external = canvas::values(&defs["externalEnums"]);
+    let start = BUILTINS.len();
+    let external_start = start + local.len();
+    let current = match kind.split_once('.') {
+        Some(("LocalEnum", name)) => local
+            .iter()
+            .position(|d| d["identifier"] == name)
+            .map(|i| start + i),
+        Some(("ExternEnum", name)) => external
+            .iter()
+            .position(|d| d["identifier"] == name)
+            .map(|i| external_start + i),
+        _ => BUILTINS.iter().position(|&v| v == kind),
+    };
+    let key = |i: usize| -> std::borrow::Cow<'static, str> {
+        if i < start {
+            return BUILTINS[i].into();
+        }
+        let (prefix, def) = if i < external_start {
+            ("LocalEnum", &local[i - start])
+        } else {
+            ("ExternEnum", &external[i - external_start])
+        };
+        format!("{prefix}.{}", text(def, "identifier", "Enum")).into()
+    };
+    let language = locale::language(ui.ctx());
+    source_controls::indexed_form_select(
+        ui,
+        "field-type",
+        30.,
+        external_start + external.len(),
+        current,
+        kind,
+        |i| {
+            if i < start {
+                language.translate(BUILTINS[i]).into()
+            } else {
+                key(i)
+            }
+        },
+    )
+    .map(|i| key(i).into_owned())
 }
 
 fn snap_level_form_patch(p: &Project, key: LevelKey, patch: &mut Value) -> ldtk_core::Result<()> {
@@ -3311,6 +3295,100 @@ fn normalize_background_patch(level: &Value, patch: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_menus_return_field_keys_and_tileset_ids_in_both_languages() {
+        use egui::Key;
+        fn pick<T>(
+            language: locale::Language,
+            mut show: impl FnMut(&mut egui::Ui) -> Option<T>,
+            keys: &[Key],
+        ) -> Option<T> {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            locale::set(&ctx, language);
+            let mut selection = None;
+            for frame in [&[][..], &[Key::Tab], &[Key::Enter], keys] {
+                let events = frame
+                    .iter()
+                    .map(|&key| egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if let Some(value) = show(ui) {
+                                selection = Some(value);
+                            }
+                        });
+                    },
+                );
+            }
+            assert!(!egui::Popup::is_any_open(&ctx));
+            selection
+        }
+        let mut project = Project::new();
+        let defs = &mut project.json["defs"];
+        defs["enums"] = json!([{"identifier":"Local"}]);
+        defs["externalEnums"] = json!([{"identifier":"External"}]);
+        defs["tilesets"] =
+            json!([{"identifier":"Atlas", "uid":42}, {"identifier":"Extra", "uid":80}]);
+        for language in [
+            locale::Language::English,
+            locale::Language::SimplifiedChinese,
+        ] {
+            let field = |kind: &str, key| {
+                pick(
+                    language,
+                    |ui| {
+                        source_controls::inline_select(ui, |ui| {
+                            field_type_select(ui, &project, kind)
+                        })
+                    },
+                    &[key, Key::Enter],
+                )
+            };
+            assert_eq!(
+                field("EntityRef", Key::ArrowDown).as_deref(),
+                Some("LocalEnum.Local")
+            );
+            assert_eq!(
+                field("LocalEnum.Local", Key::ArrowDown).as_deref(),
+                Some("ExternEnum.External")
+            );
+            assert_eq!(
+                field("ExternEnum.External", Key::Home).as_deref(),
+                Some("Int")
+            );
+            for (allow_default, expected) in [(true, -1), (false, 42)] {
+                assert_eq!(
+                    pick(
+                        language,
+                        |ui| {
+                            source_controls::tileset_uid_select(
+                                ui,
+                                "atlas",
+                                &project,
+                                80,
+                                allow_default,
+                            )
+                        },
+                        &[Key::Home, Key::Enter]
+                    ),
+                    Some(expected)
+                );
+            }
+        }
+    }
 
     #[test]
     fn unknown_animation_tileset_form_waits_even_with_loss_checkbox_checked() {
