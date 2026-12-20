@@ -210,6 +210,26 @@ impl Settings {
         self.persist(&[], |_| {})
     }
 
+    pub(super) fn store_playtests(
+        &mut self,
+        project: &str,
+        profiles: Value,
+    ) -> std::io::Result<()> {
+        self.persist(&["playtests"], |settings| {
+            if !settings["playtests"].is_object() {
+                settings["playtests"] = json!({});
+            }
+            if profiles.is_null() {
+                settings["playtests"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(project);
+            } else {
+                settings["playtests"][project] = profiles;
+            }
+        })
+    }
+
     fn persist(
         &mut self,
         edited_keys: &[&str],

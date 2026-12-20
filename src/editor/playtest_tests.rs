@@ -1,0 +1,258 @@
+use super::*;
+use serde_json::json;
+
+fn profile(program: &str, arguments: &str) -> Profile {
+    Profile {
+        name: "Local".into(),
+        program: program.into(),
+        arguments: arguments.into(),
+        directory: String::new(),
+    }
+}
+
+#[test]
+fn templates_preserve_arguments_and_do_not_expand_inserted_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("游戏 {level}");
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("world 1.ldtk");
+    let level = json!({"identifier": "Room {project} \"A\"", "uid": 13});
+    let mut p = profile(
+        "./my game",
+        r#"--map {project} --room={level} "one {levelUid}" "" {unknown} | {projectDir}"#,
+    );
+    p.directory = "..".into();
+    let launch = p.prepare(&path, Some(&level)).unwrap();
+    let command = launch.command;
+    assert_eq!(command.get_program(), root.join("../my game"));
+    assert_eq!(command.get_current_dir(), Some(root.join("..").as_path()));
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [
+            "--map",
+            path.to_str().unwrap(),
+            "--room=Room {project} \"A\"",
+            "one 13",
+            "",
+            "{unknown}",
+            "|",
+            root.to_str().unwrap()
+        ]
+    );
+}
+
+#[test]
+fn validation_allows_a_plain_command_without_a_current_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.ldtk");
+    let p = profile("runner", "");
+    let launch = p.prepare(&path, None).unwrap();
+    assert_eq!(launch.command.get_program(), "runner");
+    assert_eq!(launch.command.get_current_dir(), Some(dir.path()));
+    for args in ["{level}", "id={levelUid}", "\"unterminated"] {
+        assert!(profile("runner", args).prepare(&path, None).is_err());
+    }
+    assert!(profile(" ", "").prepare(&path, None).is_err());
+    let mut p = p;
+    p.directory = "missing".into();
+    assert!(p.prepare(&path, None).is_err());
+}
+
+fn dialog(path: &Path, p: Profile) -> Dialog {
+    Dialog {
+        path: path.into(),
+        profiles: Profiles {
+            active: 0,
+            entries: vec![p],
+        },
+        error: String::new(),
+    }
+}
+
+#[test]
+fn local_profiles_survive_other_windows_and_stay_separate_by_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = || Settings::load_at(Some(dir.path().join("settings.json")));
+    let mut first = settings();
+    let mut second = settings();
+    let a = dir.path().join("one.ldtk");
+    let b = dir.path().join("two.ldtk");
+    let mut config = dialog(&a, profile("tool", ""));
+    config.profiles.entries.push(profile("tool", "{level}"));
+    assert!(config.save(&mut first).is_err());
+    config.profiles.entries[1].name = "Level".into();
+    config.profiles.active = 1;
+    config.save(&mut first).unwrap();
+    dialog(&b, profile("other", "")).save(&mut second).unwrap();
+    let mut app = EditorApp::empty();
+    app.settings = settings();
+    let profiles = app.playtest_profiles(&a);
+    assert_eq!(profiles.active, 1);
+    assert_eq!(profiles.entries[1].arguments, "{level}");
+    assert_eq!(app.playtest_profiles(&b).entries[0].program, "other");
+    config.profiles.entries.clear();
+    config.save(&mut first).unwrap();
+    app.settings = settings();
+    assert!(app.playtest_profiles(&a).entries[0].program.is_empty());
+    assert_eq!(app.playtest_profiles(&b).entries[0].program, "other");
+}
+
+fn project_with_profile(dir: &Path, profile: Profile) -> (EditorApp, egui::Context) {
+    let path = dir.join("Sample project.ldtk");
+    let mut project = Project::new();
+    project.save(&path).unwrap();
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let mut app = EditorApp::empty();
+    app.repaint = Some(ctx.clone());
+    app.set_project(project);
+    dialog(&path, profile).save(&mut app.settings).unwrap();
+    (app, ctx)
+}
+
+fn wait_for_playtest(app: &mut EditorApp, ctx: &egui::Context) {
+    let until = Instant::now() + std::time::Duration::from_secs(5);
+    while app.saving.is_some() || app.playtest.running.is_some() || app.hook_flow.is_some() {
+        assert!(Instant::now() < until, "{}", app.status);
+        app.poll_command(ctx);
+        app.poll_hooks(ctx);
+        app.poll_services(ctx);
+        app.poll_playtest(ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn missing_program_releases_launch_button_and_shows_error() {
+    if MAC_APP_STORE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = project_with_profile(dir.path(), profile("./missing", ""));
+    app.request_playtest(&ctx);
+    assert!(app.playtest.running.is_some());
+    wait_for_playtest(&mut app, &ctx);
+    assert!(app.status_error && app.status.contains("Could not start playtest"));
+}
+
+#[test]
+fn changed_document_does_not_launch_or_leave_a_pending_request() {
+    if MAC_APP_STORE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = project_with_profile(dir.path(), profile("./missing", ""));
+    let path = app.playtest_path().unwrap();
+    std::fs::write(path, "external change").unwrap();
+    for dirty in [false, true] {
+        app.dirty = dirty;
+        app.request_playtest(&ctx);
+        app.poll_playtest(&ctx);
+        assert!(app.external_changes.take().is_some());
+        assert!(app.playtest.after_save.is_none());
+        assert!(app.playtest.running.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dirty_project_is_saved_before_launch_and_repeated_clicks_are_ignored() {
+    if MAC_APP_STORE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("test game.sh");
+    std::fs::write(&stub, r#"grep -q "$1" "$2" && echo "$1" >> result"#).unwrap();
+    let (mut app, ctx) = project_with_profile(
+        dir.path(),
+        profile("/bin/sh", r#""test game.sh" {level} {project}"#),
+    );
+    app.project.as_mut().unwrap().json["levels"][0]["identifier"] = json!("EditedLevel");
+    app.dirty = true;
+    app.request_playtest(&ctx);
+    assert!(app.playtest.after_save.is_some());
+    assert!(app.playtest.running.is_none());
+    app.request_playtest(&ctx);
+    wait_for_playtest(&mut app, &ctx);
+    assert!(!app.status_error, "{}", app.status);
+    assert!(!app.dirty);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("result")).unwrap(),
+        "EditedLevel\n"
+    );
+}
+
+#[test]
+fn profile_menu_uses_shared_navigation_and_escape_only_closes_one_layer() {
+    if MAC_APP_STORE {
+        return;
+    }
+    for lang in [
+        locale::Language::English,
+        locale::Language::SimplifiedChinese,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = project_with_profile(dir.path(), profile("runner", "--one"));
+        locale::set(&ctx, lang);
+        app.configure_playtest();
+        let mut second = profile("runner", "--two");
+        second.name = "Save".into();
+        app.playtest
+            .dialog
+            .as_mut()
+            .unwrap()
+            .profiles
+            .entries
+            .push(second);
+        let frame = |app: &mut EditorApp, keys: &[Key]| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(560., 520.),
+                )),
+                events: keys
+                    .iter()
+                    .map(|&key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.playtest_dialog(ctx))
+        };
+        frame(&mut app, &[]);
+        frame(&mut app, &[]);
+        frame(&mut app, &[Key::Tab]);
+        let trigger = ctx
+            .memory(|m| m.focused())
+            .expect("profile selector receives focus");
+        frame(&mut app, &[Key::Enter]);
+        assert!(egui::ComboBox::is_open(&ctx, trigger));
+        frame(&mut app, &[Key::ArrowDown]);
+        frame(&mut app, &[Key::Escape]);
+        assert!(!egui::ComboBox::is_open(&ctx, trigger));
+        assert!(ctx.memory(|m| m.has_focus(trigger)));
+        assert_eq!(app.playtest.dialog.as_ref().unwrap().profiles.active, 0);
+        frame(&mut app, &[Key::Space]);
+        frame(&mut app, &[Key::ArrowDown, Key::Enter]);
+        assert_eq!(app.playtest.dialog.as_ref().unwrap().profiles.active, 1);
+        let visible = frame(&mut app, &[]);
+        // "Save" is the user's profile name even when the action label is translated.
+        assert!(visible.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "Save"
+        )));
+        frame(&mut app, &[Key::Escape]);
+        assert!(!app.playtest.configuring());
+        assert_eq!(
+            app.playtest_profiles(&app.playtest_path().unwrap())
+                .entries
+                .len(),
+            1
+        );
+        assert!(!app.dirty);
+    }
+}

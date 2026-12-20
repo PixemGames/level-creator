@@ -1,0 +1,593 @@
+//! Explicit, local launch profiles. Project files never supply the program to execute.
+use super::*;
+use chrome::{ActionTooltip as _, TOOLBAR_GAP, TOOLBAR_HEIGHT};
+use panels::source_controls as controls;
+use serde::{Deserialize, Serialize};
+use std::process::{Command, ExitStatus, Stdio};
+
+#[derive(Default)]
+pub(super) struct Playtest {
+    dialog: Option<Dialog>,
+    after_save: Option<Launch>,
+    running: Option<Receiver<std::io::Result<ExitStatus>>>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Profile {
+    name: String,
+    program: String,
+    directory: String,
+    arguments: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Profiles {
+    active: usize,
+    entries: Vec<Profile>,
+}
+
+struct Dialog {
+    path: PathBuf,
+    profiles: Profiles,
+    error: String,
+}
+
+struct Launch {
+    path: PathBuf,
+    command: Command,
+}
+
+impl Playtest {
+    pub(super) fn configuring(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    pub(super) fn cancel_launch(&mut self) {
+        self.after_save = None;
+    }
+}
+
+impl Profile {
+    fn prepare(&self, path: &Path, level: Option<&Value>) -> Result<Launch, &'static str> {
+        let parent = path
+            .parent()
+            .ok_or("Save the project before playtesting.")?;
+        let program = self.program.trim();
+        if program.is_empty() {
+            return Err("Choose a program to launch.");
+        }
+        let args = command_args::checked(&self.arguments)
+            .ok_or("Close the double quote in the arguments.")?;
+        let tokens = [
+            ("project", path.to_string_lossy()),
+            ("projectDir", parent.to_string_lossy()),
+            (
+                "level",
+                level
+                    .and_then(|v| v["identifier"].as_str())
+                    .unwrap_or_default()
+                    .into(),
+            ),
+            (
+                "levelUid",
+                level
+                    .and_then(|v| v["uid"].as_i64())
+                    .map(|uid| uid.to_string())
+                    .unwrap_or_default()
+                    .into(),
+            ),
+        ];
+        let expand = |input: &str| -> Result<String, &'static str> {
+            let mut rest = input;
+            let mut result = String::new();
+            // Single pass: an inserted path or identifier is always literal data.
+            while let Some((before, tail)) = rest.split_once('{') {
+                result.push_str(before);
+                rest = tail;
+                if let Some((_, value)) = tokens
+                    .iter()
+                    .find(|(key, _)| tail.strip_prefix(key).is_some_and(|s| s.starts_with('}')))
+                {
+                    if value.is_empty() {
+                        return Err("Select a level to use this launch profile.");
+                    }
+                    result.push_str(value);
+                    rest = tail.split_once('}').unwrap().1;
+                } else {
+                    result.push('{');
+                }
+            }
+            result.push_str(rest);
+            Ok(result)
+        };
+        let cwd = parent.join(expand(self.directory.trim())?);
+        if !cwd.is_dir() {
+            return Err("Working directory not found.");
+        }
+        let executable = PathBuf::from(program);
+        // Keep bare names on PATH. Resolve relative paths before changing the child cwd.
+        let executable = if executable.is_relative() && executable.components().count() > 1 {
+            cwd.join(executable)
+        } else {
+            executable
+        };
+        let mut command = Command::new(&executable);
+        #[cfg(target_os = "macos")]
+        if executable.extension().is_some_and(|ext| ext == "app") {
+            command = Command::new("/usr/bin/open");
+            command
+                .args(["-n", "-W", "-a"])
+                .arg(&executable)
+                .arg("--args");
+        }
+        command.current_dir(cwd).stdin(Stdio::null());
+        for arg in args {
+            command.arg(expand(&arg)?);
+        }
+        Ok(Launch {
+            path: path.to_owned(),
+            command,
+        })
+    }
+}
+
+impl EditorApp {
+    fn playtest_path(&self) -> Option<PathBuf> {
+        let project = self.project.as_ref().filter(|p| !p.is_backup())?;
+        std::path::absolute(project.path.as_ref()?).ok()
+    }
+
+    fn playtest_profiles(&self, path: &Path) -> Profiles {
+        let mut profiles: Profiles = serde_json::from_value(
+            self.settings.value["playtests"][path.to_string_lossy().as_ref()].clone(),
+        )
+        .unwrap_or_default();
+        if profiles.entries.is_empty() {
+            profiles.entries.push(Profile {
+                name: self.settings.language().translate("Default").to_owned(),
+                ..Default::default()
+            });
+        }
+        profiles.active = profiles.active.min(profiles.entries.len() - 1);
+        profiles
+    }
+
+    fn configure_playtest(&mut self) {
+        if MAC_APP_STORE || self.is_busy() {
+            return;
+        }
+        if let Some(path) = self.playtest_path() {
+            self.playtest.dialog = Some(Dialog {
+                profiles: self.playtest_profiles(&path),
+                path,
+                error: String::new(),
+            });
+        } else {
+            self.status = "Save the project before playtesting.".into();
+            self.status_error = true;
+        }
+    }
+
+    pub(super) fn request_playtest(&mut self, ctx: &egui::Context) {
+        if MAC_APP_STORE
+            || self.is_busy()
+            || self.pending.is_some()
+            || self.playtest.running.is_some()
+            || self.defer_ui_action(ctx, ui_commit::DeferredUiAction::Playtest)
+        {
+            return;
+        }
+        let Some(path) = self.playtest_path() else {
+            self.configure_playtest();
+            return;
+        };
+        let profiles = self.playtest_profiles(&path);
+        let profile = &profiles.entries[profiles.active];
+        let level = self
+            .selected
+            .and_then(|key| self.project.as_ref()?.level(key));
+        let launch = match profile.prepare(&path, level) {
+            Ok(launch) => launch,
+            Err(message) => {
+                self.playtest.dialog = Some(Dialog {
+                    path,
+                    error: if profile.program.is_empty() {
+                        String::new()
+                    } else {
+                        locale::tr_ctx(ctx, message).to_owned()
+                    },
+                    profiles,
+                });
+                return;
+            }
+        };
+        if !self.settle_deferred_auto_paint() {
+            return;
+        }
+        self.finish_gesture();
+        self.finish_stroke();
+        if self.dirty {
+            self.playtest.after_save = Some(launch);
+            self.save(false);
+        } else {
+            self.start_playtest(ctx, launch);
+        }
+    }
+
+    pub(super) fn launch_saved_playtest(&mut self, ctx: &egui::Context) {
+        if let Some(launch) = self.playtest.after_save.take()
+            && !self.dirty
+            && self.pending.is_none()
+            && self.playtest_path().as_ref() == Some(&launch.path)
+        {
+            self.start_playtest(ctx, launch);
+        }
+    }
+
+    fn start_playtest(&mut self, ctx: &egui::Context, mut launch: Launch) {
+        let conflicts = self.changed_document_files();
+        if !conflicts.is_empty() {
+            self.external_changes = Some(conflicts);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.playtest.running = Some(rx);
+        self.set_operation_status("Starting playtest…");
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(launch.command.status());
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn poll_playtest(&mut self, ctx: &egui::Context) {
+        // A failed, declined or conflicting save must not arm a later Ctrl+S.
+        if self.saving.is_none() && self.hook_flow.is_none() && self.application_write.is_none() {
+            self.playtest.cancel_launch();
+        }
+        let Some(rx) = &self.playtest.running else {
+            return;
+        };
+        let error = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => locale::tr_ctx(ctx, "Playtest interrupted.").to_owned(),
+            Ok(Ok(status)) if status.success() => {
+                self.playtest.running = None;
+                self.set_operation_status("Playtest finished.");
+                return;
+            }
+            Ok(Ok(status)) => locale::format_ctx(
+                ctx,
+                "Playtest ended with {status}.",
+                &[("status", &status.to_string())],
+            ),
+            Ok(Err(e)) => locale::format_ctx(
+                ctx,
+                "Could not start playtest ({error})",
+                &[("error", &e.to_string())],
+            ),
+        };
+        self.playtest.running = None;
+        self.status = error;
+        self.status_error = true;
+    }
+}
+
+const PLAY_WIDTH: f32 = 94.;
+const RIGHT_INSET: f32 = 6.;
+
+impl EditorApp {
+    pub(super) fn playtest_toolbar_width(&self) -> f32 {
+        if MAC_APP_STORE || self.zen || self.project.as_ref().is_none_or(|p| p.is_backup()) {
+            0.
+        } else {
+            PLAY_WIDTH
+                + TOOLBAR_GAP
+                + TOOLBAR_HEIGHT
+                + chrome::toolbar_frame().total_margin().sum().x
+                + RIGHT_INSET
+        }
+    }
+
+    pub(super) fn playtest_toolbar(&mut self, ctx: &egui::Context) {
+        if self.playtest_toolbar_width() == 0. {
+            return;
+        }
+        let running = self.playtest.running.is_some();
+        egui::Area::new(egui::Id::new("playtest-toolbar"))
+            .anchor(Align2::RIGHT_TOP, [-RIGHT_INSET, 4.])
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                if self.is_busy() || self.pending.is_some() || self.command_open {
+                    ui.disable();
+                }
+                chrome::toolbar_frame().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = TOOLBAR_GAP;
+                    ui.horizontal(|ui| {
+                        let play = ui
+                            .add_enabled_ui(!running, |ui| {
+                                let label =
+                                    locale::tr(ui, if running { "Running" } else { "Playtest" });
+                                controls::colored_button(
+                                    ui,
+                                    [PLAY_WIDTH, TOOLBAR_HEIGHT],
+                                    egui::Button::image_and_text(
+                                        egui::Image::new(egui::include_image!(
+                                            "../../assets/icons/playtest.svg"
+                                        ))
+                                        .fit_to_exact_size(Vec2::splat(14.)),
+                                        RichText::new(label)
+                                            .color(Color32::WHITE)
+                                            .font(theme::TextRole::OptionTitle.font()),
+                                    ),
+                                    theme::button::GUIDE,
+                                )
+                            })
+                            .inner;
+                        if play
+                            .action_tooltip(locale::tr(ui, "Save changes and launch the game"))
+                            .clicked()
+                        {
+                            self.request_playtest(ctx);
+                        }
+                        if controls::icon_button(
+                            ui,
+                            egui::include_image!("../../assets/icons/settings.svg"),
+                            "Playtest settings",
+                            Vec2::splat(TOOLBAR_HEIGHT),
+                            theme::LIGHT,
+                        )
+                        .clicked()
+                        {
+                            self.configure_playtest();
+                        }
+                    });
+                });
+            });
+    }
+
+    pub(super) fn playtest_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.playtest.dialog.take() else {
+            return;
+        };
+        if self.playtest_path().as_ref() != Some(&dialog.path) {
+            return;
+        }
+        let modal = project_dialogs::show_dialog(
+            ctx,
+            egui::Id::new("playtest-settings"),
+            "Playtest settings",
+            620.,
+            |ui| dialog.form(ui, self.playtest.running.is_none()),
+        );
+        if modal.should_close() || modal.inner == Some(Choice::Cancel) {
+            return;
+        }
+        if let Some(action) = modal.inner {
+            match dialog.save(&mut self.settings) {
+                Ok(()) => {
+                    if action == Choice::Run {
+                        self.request_playtest(ctx);
+                    } else {
+                        self.report_canvas_notice(
+                            notifications::CanvasNotice::SavedPlaytestSettings,
+                        );
+                    }
+                    return;
+                }
+                Err(error) => dialog.error = error,
+            }
+        }
+        self.playtest.dialog = Some(dialog);
+    }
+}
+
+#[derive(PartialEq)]
+enum Choice {
+    Run,
+    Save,
+    Cancel,
+}
+
+enum Browse {
+    Program,
+    Directory,
+}
+
+impl Dialog {
+    fn save(&self, settings: &mut Settings) -> Result<(), String> {
+        let mut names = HashSet::new();
+        let lang = settings.language();
+        for profile in &self.profiles.entries {
+            if profile.name.trim().is_empty() || !names.insert(profile.name.trim()) {
+                return Err(lang
+                    .translate("Give each launch profile a unique name.")
+                    .into());
+            }
+            if profile.program.trim().is_empty() {
+                return Err(lang.translate("Choose a program to launch.").into());
+            }
+            if command_args::checked(&profile.arguments).is_none() {
+                return Err(lang
+                    .translate("Close the double quote in the arguments.")
+                    .into());
+            }
+        }
+        let value = if self.profiles.entries.is_empty() {
+            Value::Null
+        } else {
+            serde_json::json!(self.profiles)
+        };
+        settings
+            .store_playtests(&self.path.to_string_lossy(), value)
+            .map_err(|e| e.to_string())
+    }
+
+    fn form(&mut self, ui: &mut egui::Ui, can_run: bool) -> Option<Choice> {
+        let Profiles { entries, active } = &mut self.profiles;
+        ui.label(locale::tr(
+            ui,
+            "Stored on this computer for this project only.",
+        ));
+        ui.horizontal(|ui| {
+            let width = ui.available_width()
+                - 3. * (controls::FORM_ICON_SIZE + ui.spacing().item_spacing.x);
+            let size = egui::vec2(width.max(0.), controls::FORM_ICON_SIZE);
+            ui.allocate_ui(size, |ui| {
+                let options: Vec<_> = entries.iter().map(|p| (p.name.as_str(), None)).collect();
+                if options.is_empty() {
+                    ui.disable();
+                }
+                if let Some(index) = controls::form_select(
+                    ui,
+                    "launch-profile",
+                    size.y,
+                    &options,
+                    options.get(*active).map(|_| *active),
+                    options.get(*active).map_or("", |o| o.0),
+                    controls::FormSelectAppearance::Normal,
+                ) {
+                    *active = index;
+                }
+            });
+            if controls::form_icon_button(
+                ui,
+                egui::include_image!("../../assets/icons/add.svg"),
+                "Add launch profile",
+                true,
+            )
+            .action_tooltip(locale::tr(ui, "Add launch profile"))
+            .clicked()
+            {
+                *active = entries.len();
+                entries.push(Profile {
+                    name: format!("{} {}", locale::tr(ui, "Profile"), *active + 1),
+                    ..Default::default()
+                });
+            }
+            if controls::form_icon_button(
+                ui,
+                egui::include_image!("../../assets/icons/copy.svg"),
+                "Duplicate",
+                !entries.is_empty(),
+            )
+            .action_tooltip(locale::tr(ui, "Duplicate"))
+            .clicked()
+            {
+                let mut next = entries[*active].clone();
+                *active = entries.len();
+                next.name = format!("{} ({})", next.name, *active + 1);
+                entries.push(next);
+            }
+            if controls::form_icon_button(
+                ui,
+                egui::include_image!("../../assets/icons/delete.svg"),
+                "Delete",
+                !entries.is_empty(),
+            )
+            .action_tooltip(locale::tr(ui, "Delete"))
+            .clicked()
+            {
+                entries.remove(*active);
+                *active = (*active).min(entries.len().saturating_sub(1));
+            }
+        });
+        if let Some(profile) = entries.get_mut(*active) {
+            ui.push_id(*active, |ui| {
+                let label_width = controls::PROPERTY_LABEL_WIDTH.min(ui.available_width() * 0.38);
+                for (label, value, hint, browse) in [
+                    ("Profile name", &mut profile.name, "", None),
+                    (
+                        "Program",
+                        &mut profile.program,
+                        "Executable path or command",
+                        Some(Browse::Program),
+                    ),
+                    (
+                        "Working directory",
+                        &mut profile.directory,
+                        "Project directory",
+                        Some(Browse::Directory),
+                    ),
+                    ("Arguments", &mut profile.arguments, "--level {level}", None),
+                ] {
+                    controls::form_row(ui, label, None, label_width, |ui| {
+                        let mut width = ui.available_width();
+                        if browse.is_some() {
+                            width -= controls::FORM_ICON_SIZE + ui.spacing().item_spacing.x;
+                        }
+                        let edit = controls::form_text_box(value).hint_text(locale::tr(ui, hint));
+                        let response =
+                            ui.add_sized([width.max(0.), ui.spacing().interact_size.y], edit);
+                        if response.hovered()
+                            && !response.has_focus()
+                            && ui
+                                .painter()
+                                .layout_no_wrap(
+                                    value.clone(),
+                                    theme::TextRole::FormValue.font(),
+                                    Color32::PLACEHOLDER,
+                                )
+                                .size()
+                                .x
+                                > response.rect.width() - 2. * f32::from(controls::FORM_TEXT_INSET)
+                        {
+                            response.detail_tooltip(value.as_str());
+                        }
+                        if let Some(kind) = browse
+                            && controls::form_icon_button(
+                                ui,
+                                egui::include_image!("../../assets/icons/folder.svg"),
+                                "Browse…",
+                                true,
+                            )
+                            .action_tooltip(locale::tr(ui, "Browse…"))
+                            .clicked()
+                        {
+                            let picker = FileDialog::new()
+                                .set_directory(self.path.parent().unwrap_or(Path::new(".")));
+                            let file = match kind {
+                                Browse::Program => picker.pick_file(),
+                                Browse::Directory => picker.pick_folder(),
+                            };
+                            if let Some(file) = file {
+                                *value = file.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                }
+            });
+            controls::help_paragraph(
+                ui,
+                "Use {level} for the current level ID, {levelUid} for its UID, {project} for the project file and {projectDir} for its folder. Quote arguments containing spaces with double quotes.",
+            );
+        }
+        if !self.error.is_empty() {
+            ui.colored_label(theme::ACCENT, &self.error);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled_ui(can_run && !entries.is_empty(), |ui| {
+                    project_dialogs::action_with_width(ui, "Save and play", true, 152.)
+                })
+                .inner
+                .clicked()
+            {
+                Some(Choice::Run)
+            } else if project_dialogs::action(ui, "Save", false).clicked() {
+                Some(Choice::Save)
+            } else if project_dialogs::action(ui, "Cancel", false).clicked() {
+                Some(Choice::Cancel)
+            } else {
+                None
+            }
+        })
+        .inner
+    }
+}
+
+#[cfg(test)]
+#[path = "playtest_tests.rs"]
+mod tests;

@@ -61,6 +61,8 @@ mod notifications;
 mod palette_popout;
 #[path = "editor/panels.rs"]
 mod panels;
+#[path = "editor/playtest.rs"]
+mod playtest;
 #[path = "editor/point_tools.rs"]
 mod point_tools;
 #[path = "editor/preview.rs"]
@@ -369,6 +371,7 @@ pub struct EditorApp {
     command_open: bool,
     command_title: String,
     command_cancelled: bool,
+    playtest: playtest::Playtest,
     hook_flow: Option<hooks::HookFlow>,
     resource_checks: std::collections::HashMap<PathBuf, Vec<i64>>,
     repaint: Option<egui::Context>,
@@ -617,6 +620,7 @@ impl EditorApp {
             command_open: false,
             command_title: String::new(),
             command_cancelled: false,
+            playtest: Default::default(),
             hook_flow: None,
             resource_checks: Default::default(),
             repaint: None,
@@ -1581,6 +1585,7 @@ impl EditorApp {
         self.poll_command(ctx);
         self.poll_hooks(ctx);
         self.poll_services(ctx);
+        self.poll_playtest(ctx);
         self.pointer_lifecycle(ctx);
         #[cfg(target_os = "macos")]
         if !self.is_busy()
@@ -1629,6 +1634,7 @@ impl EditorApp {
         self.shortcuts(ctx);
         self.sidebar(ctx);
         self.world_switcher(ctx);
+        self.playtest_toolbar(ctx);
         self.normalize_palette();
         // A canvas click can finish picking before the level panel handles that click.
         let level_point_picker_was_open = self.picking_point_in_level_panel();
@@ -1684,6 +1690,7 @@ impl EditorApp {
             self.show_panel(None);
         }
         self.dialogs(ctx, level_point_picker_was_open);
+        self.playtest_dialog(ctx);
         self.preview_backup_restore_dialog(ctx);
         self.world_form_dialog(ctx);
         self.definition_removal_dialog(ctx);

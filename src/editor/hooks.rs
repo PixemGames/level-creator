@@ -77,6 +77,7 @@ impl EditorApp {
             Continuation::AfterSave(saved_name) => {
                 if let Some(name) = saved_name {
                     self.report_saved_project(name);
+                    self.launch_saved_playtest(ctx);
                 }
                 if !self.dirty
                     && let Some(action) = self.pending.take()
@@ -173,6 +174,9 @@ impl EditorApp {
         )
         .inner;
         if let Some(decision) = decision {
+            if decision.is_none() {
+                self.playtest.cancel_launch();
+            }
             if let Some(trusted) = decision {
                 let iid = flow.project_iid.clone();
                 let saved = self.change_command_trust(&iid, Some(trusted));

@@ -254,7 +254,8 @@ impl EditorApp {
         });
     }
     pub(super) fn is_busy(&self) -> bool {
-        self.loading.is_some()
+        self.playtest.configuring()
+            || self.loading.is_some()
             || self.saving.is_some()
             || self.holding_save_completion()
             || self.save_failure.is_some()

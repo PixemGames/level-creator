@@ -204,9 +204,12 @@ impl EditorApp {
                     self.append_command_status(false);
                     if code == Some(0) && !self.command_cancelled {
                         self.command_open = false;
+                    } else {
+                        self.playtest.cancel_launch();
                     }
                 }
                 CommandEvent::Error(error) => {
+                    self.playtest.cancel_launch();
                     self.command_result = None;
                     self.command_cancel = None;
                     let detail = if error == EMPTY_COMMAND {

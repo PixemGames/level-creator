@@ -26,6 +26,7 @@ pub(super) enum CanvasNotice {
     OutOfBounds(String),
     EntityLimit { maximum: i64, identifier: String },
     SavedProject(String),
+    SavedPlaytestSettings,
     SavedTileSelection,
     EnteredFullscreen,
     SavingFailed,
@@ -70,6 +71,7 @@ impl CanvasNotice {
                 &[("count", &maximum.to_string()), ("entity", identifier)],
             ),
             Self::SavedProject(_) => locale::tr_ctx(ctx, SAVED_PROJECT_TITLE).into(),
+            Self::SavedPlaytestSettings => locale::tr_ctx(ctx, "Playtest settings saved.").into(),
             Self::SavedTileSelection => locale::tr_ctx(ctx, "Saved selection").into(),
             Self::EnteredFullscreen => locale::tr_ctx(ctx, "Press F11 to leave fullscreen").into(),
             Self::SavingFailed => locale::tr_ctx(ctx, "Saving failed!").into(),
@@ -263,6 +265,7 @@ impl EditorApp {
             let blink = !matches!(
                 entry.notice,
                 CanvasNotice::SavedProject(_)
+                    | CanvasNotice::SavedPlaytestSettings
                     | CanvasNotice::SavedTileSelection
                     | CanvasNotice::EnteredFullscreen
                     | CanvasNotice::LinkOpened
@@ -316,6 +319,7 @@ impl EditorApp {
                     | CanvasNotice::SymmetricRule
                     | CanvasNotice::LocateMissingPath => theme::notice::ERROR,
                     CanvasNotice::SavedProject(_)
+                    | CanvasNotice::SavedPlaytestSettings
                     | CanvasNotice::ValueReset
                     | CanvasNotice::EnteredFullscreen => theme::notice::SUCCESS,
                     CanvasNotice::SavedTileSelection

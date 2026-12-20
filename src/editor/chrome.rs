@@ -2,6 +2,17 @@ use super::*;
 use egui::emath::GuiRounding as _;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 300.;
+pub(super) const TOOLBAR_HEIGHT: f32 = 26.;
+pub(super) const TOOLBAR_GAP: f32 = 2.;
+pub(super) const WORLD_SWITCHER: &str = "world-switcher";
+
+pub(super) fn toolbar_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::DARK)
+        .corner_radius(3)
+        .inner_margin(2)
+}
+
 pub(super) const ZEN_EDGE_WIDTH: f32 = 17.;
 const SIDEBAR_GUIDE_FILL: Color32 = Color32::from_rgb(39, 63, 47);
 
@@ -1663,7 +1674,7 @@ impl EditorApp {
         }
         let origin = ctx.content_rect().left_top() + egui::vec2(SIDEBAR_WIDTH + 2., 4.);
         let mut requested = None;
-        egui::Area::new(egui::Id::new("world-switcher"))
+        egui::Area::new(egui::Id::new(WORLD_SWITCHER))
             .fixed_pos(origin)
             .order(egui::Order::Foreground)
             .constrain(false)
@@ -1671,66 +1682,68 @@ impl EditorApp {
                 if self.is_busy() || self.pending.is_some() {
                     ui.disable();
                 }
-                egui::Frame::new()
-                    .fill(theme::DARK)
-                    .corner_radius(3)
-                    .inner_margin(2)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.;
-                        // Allow wide glyphs to use spare canvas space without crowding out other tabs.
-                        let available = ctx.content_rect().right() - ui.next_widget_position().x;
-                        let max_width = (available / worlds.len() as f32 - 2.).max(42.);
-                        ui.horizontal(|ui| {
-                            for (index, world) in worlds.iter().enumerate() {
-                                let name = text(world, "identifier", "World");
-                                let active = self.active_world == Some(index);
-                                let caption = panels::source_controls::single_line_galley(
-                                    ui,
-                                    max_width - 2.,
-                                    &short_world_name(name),
-                                    FontId::new(12., egui::FontFamily::Name("heading".into())),
-                                    Color32::PLACEHOLDER,
-                                );
-                                let width = (caption.size().x + 2.).clamp(42., max_width);
-                                let (rect, response) =
-                                    ui.allocate_exact_size(egui::vec2(width, 26.), Sense::click());
-                                let (fill, border, text_color) = if active {
-                                    (theme::ACCENT, theme::LIGHT, Color32::BLACK)
-                                } else if response.hovered() || response.has_focus() {
-                                    (Color32::TRANSPARENT, Color32::WHITE, Color32::WHITE)
-                                } else {
-                                    (Color32::TRANSPARENT, theme::LIGHT, theme::ACCENT)
-                                };
-                                response.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::WidgetType::SelectableLabel,
-                                        ui.is_enabled(),
-                                        active,
-                                        name,
-                                    )
-                                });
-                                ui.painter().rect(
-                                    rect,
-                                    3.,
-                                    fill,
-                                    Stroke::new(1_f32, border),
-                                    StrokeKind::Inside,
-                                );
-                                if caption.elided || caption.text() != name {
-                                    response.clone().detail_tooltip(name);
-                                }
-                                let pos = rect.center() - caption.size() * 0.5;
-                                ui.painter_at(rect.shrink(1.))
-                                    .galley(pos, caption, text_color);
-                                if response
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    requested = Some(index);
-                                }
+                toolbar_frame().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(TOOLBAR_GAP);
+                    // Allow wide glyphs to use spare canvas space without crowding out other tabs.
+                    let available = ctx.content_rect().right()
+                        - ui.next_widget_position().x
+                        - self.playtest_toolbar_width()
+                        - TOOLBAR_GAP;
+                    let max_width = (available / worlds.len() as f32 - TOOLBAR_GAP).max(42.);
+                    ui.set_max_width(available.max(42.));
+                    ui.horizontal_wrapped(|ui| {
+                        for (index, world) in worlds.iter().enumerate() {
+                            let name = text(world, "identifier", "World");
+                            let active = self.active_world == Some(index);
+                            let caption = panels::source_controls::single_line_galley(
+                                ui,
+                                max_width - 2.,
+                                &short_world_name(name),
+                                FontId::new(12., egui::FontFamily::Name("heading".into())),
+                                Color32::PLACEHOLDER,
+                            );
+                            let width = (caption.size().x + 2.).clamp(42., max_width);
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(width, TOOLBAR_HEIGHT),
+                                Sense::click(),
+                            );
+                            let (fill, border, text_color) = if active {
+                                (theme::ACCENT, theme::LIGHT, Color32::BLACK)
+                            } else if response.hovered() || response.has_focus() {
+                                (Color32::TRANSPARENT, Color32::WHITE, Color32::WHITE)
+                            } else {
+                                (Color32::TRANSPARENT, theme::LIGHT, theme::ACCENT)
+                            };
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    ui.is_enabled(),
+                                    active,
+                                    name,
+                                )
+                            });
+                            ui.painter().rect(
+                                rect,
+                                3.,
+                                fill,
+                                Stroke::new(1_f32, border),
+                                StrokeKind::Inside,
+                            );
+                            if caption.elided || caption.text() != name {
+                                response.clone().detail_tooltip(name);
                             }
-                        });
+                            let pos = rect.center() - caption.size() * 0.5;
+                            ui.painter_at(rect.shrink(1.))
+                                .galley(pos, caption, text_color);
+                            if response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                requested = Some(index);
+                            }
+                        }
                     });
+                });
             });
         if let Some(index) = requested {
             self.switch_world(Some(index), !self.world);

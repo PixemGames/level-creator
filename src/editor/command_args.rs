@@ -1,4 +1,13 @@
 pub fn parse(command: &str) -> Vec<String> {
+    split(command).0
+}
+
+pub(super) fn checked(command: &str) -> Option<Vec<String>> {
+    let (args, quoted) = split(command);
+    (!quoted).then_some(args)
+}
+
+fn split(command: &str) -> (Vec<String>, bool) {
     let mut args = Vec::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -41,7 +50,7 @@ pub fn parse(command: &str) -> Vec<String> {
     if !last_space {
         args.push(arg.trim().to_owned());
     }
-    args
+    (args, quoted)
 }
 
 #[cfg(test)]

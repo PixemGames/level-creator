@@ -1,3 +1,4 @@
+use super::chrome::ActionTooltip as _;
 use super::panels::source_controls;
 use super::*;
 use crate::updater::{self, State, Updater};
@@ -194,22 +195,58 @@ impl EditorApp {
             _ => None,
         };
         if let Some((label, version)) = banner {
+            let label = locale::tr_ctx(ctx, &label);
+            let title = version.as_ref().map_or_else(
+                || label.to_owned(),
+                |version| {
+                    locale::format_ctx(
+                        ctx,
+                        "{label}\nVersion {version}",
+                        &[("label", label), ("version", version)],
+                    )
+                },
+            );
+            let dismissible = version.is_some() && !dialog.updater.busy();
+            let mut offset = egui::vec2(-10., 12.);
+            let mut limit = None;
+            let play = self.playtest_toolbar_width();
+            if play > 0. {
+                let screen = ctx.content_rect();
+                let tabs = ctx.memory(|m| {
+                    let layer = egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new(chrome::WORLD_SWITCHER),
+                    );
+                    m.area_rect(layer.id)
+                        .filter(|_| m.areas().is_visible(&layer))
+                });
+                let sidebar = screen.left() + chrome::SIDEBAR_WIDTH;
+                let start = tabs.map_or(sidebar, |rect| rect.right());
+                let text = ctx.fonts_mut(|fonts| {
+                    fonts.layout_no_wrap(
+                        title.clone(),
+                        theme::TextRole::NoticeTitle.font(),
+                        Color32::WHITE,
+                    )
+                });
+                // Reserve the icon, padding and (for updates) the separate close action.
+                let close = if dismissible { 44. } else { 0. };
+                let preferred = text.size().x + 48.;
+                if screen.right() - start >= play + preferred + close + 12. {
+                    offset.x -= play;
+                } else {
+                    offset.y = tabs.map_or(40., |r| (r.bottom() - screen.top() + 6.).max(40.));
+                    let room = screen.right() - sidebar - 50. - close;
+                    if room < preferred {
+                        limit = Some(room.max(40.));
+                    }
+                }
+            }
             egui::Area::new(id().with("banner"))
-                .anchor(Align2::RIGHT_TOP, egui::vec2(-10., 12.))
+                .anchor(Align2::RIGHT_TOP, offset)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let label = locale::tr(ui, &label);
-                        let title = version.as_ref().map_or_else(
-                            || label.to_owned(),
-                            |version| {
-                                locale::format(
-                                    ui,
-                                    "{label}\nVersion {version}",
-                                    &[("label", label), ("version", version)],
-                                )
-                            },
-                        );
                         let (icon, color) = if matches!(snapshot, State::Failed(_)) {
                             (
                                 egui::include_image!("../../assets/icons/warn.svg"),
@@ -224,10 +261,22 @@ impl EditorApp {
                         let icon = egui::Image::new(icon)
                             .fit_to_exact_size(Vec2::splat(18.))
                             .tint(color);
-                        let title = RichText::new(title)
+                        let caption = RichText::new(&title)
                             .font(theme::TextRole::NoticeTitle.font())
                             .color(color);
-                        if banner_button(ui, egui::Button::image_and_text(icon, title)).clicked() {
+                        let button = egui::Button::image_and_text(icon, caption);
+                        let response = if let Some(width) = limit {
+                            source_controls::colored_button(
+                                ui,
+                                [width, 32.],
+                                button.truncate().corner_radius(2),
+                                theme::LIGHT,
+                            )
+                            .action_tooltip(&title)
+                        } else {
+                            banner_button(ui, button)
+                        };
+                        if response.clicked() {
                             match snapshot {
                                 State::Available(_) => {
                                     download(&mut dialog, ctx);
@@ -237,8 +286,7 @@ impl EditorApp {
                                 _ => dialog.open = true,
                             }
                         }
-                        if version.is_some()
-                            && !dialog.updater.busy()
+                        if dismissible
                             && banner_button(
                                 ui,
                                 egui::Button::new(
@@ -718,6 +766,47 @@ mod tests {
                 !banner.intersects(version_rect),
                 "{banner:?} overlaps {version_rect:?}"
             );
+        }
+    }
+
+    #[test]
+    fn project_banner_clears_world_tabs_sidebar_and_playtest_in_narrow_windows() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = EditorApp::empty();
+        let mut project = Project::new();
+        for n in 1..=4 {
+            project.add_world(&format!("Map_{n}")).unwrap();
+        }
+        app.set_project(project);
+        for (width, status) in [
+            (560., State::Failed("offline".into())),
+            (560., State::Ready("2.0.0".into())),
+            (1000., State::Failed("offline".into())),
+        ] {
+            state(&ctx).lock().unwrap().updater.state = status;
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 480.));
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.world_switcher(ctx);
+                        app.playtest_toolbar(ctx);
+                        app.update_dialog(ctx);
+                    },
+                );
+            }
+            let area = |name| ctx.memory(|m| m.area_rect(egui::Id::new(name))).unwrap();
+            let tabs = area(chrome::WORLD_SWITCHER);
+            let play = area("playtest-toolbar");
+            let banner = banner_rect(&ctx).unwrap();
+            assert!(banner.left() >= chrome::SIDEBAR_WIDTH, "{banner:?}");
+            assert!(!tabs.intersects(play), "{tabs:?} overlaps {play:?}");
+            assert!(!banner.intersects(tabs), "{banner:?} overlaps {tabs:?}");
+            assert!(!banner.intersects(play), "{banner:?} overlaps {play:?}");
         }
     }
 
