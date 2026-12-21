@@ -1811,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "level-editor"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "cc",
  "core-foundation 0.10.1",
