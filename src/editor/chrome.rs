@@ -2,7 +2,9 @@ use super::*;
 use egui::emath::GuiRounding as _;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 300.;
+pub(super) const TOOLBAR_TOP: f32 = 4.;
 pub(super) const TOOLBAR_HEIGHT: f32 = 26.;
+pub(super) const TOOLBAR_ICON_SIZE: f32 = 14.;
 pub(super) const TOOLBAR_GAP: f32 = 2.;
 pub(super) const WORLD_SWITCHER: &str = "world-switcher";
 
@@ -1683,7 +1685,7 @@ impl EditorApp {
         if worlds.len() <= 1 {
             return;
         }
-        let origin = ctx.content_rect().left_top() + egui::vec2(SIDEBAR_WIDTH + 2., 4.);
+        let origin = ctx.content_rect().left_top() + egui::vec2(SIDEBAR_WIDTH + 2., TOOLBAR_TOP);
         let mut requested = None;
         egui::Area::new(egui::Id::new(WORLD_SWITCHER))
             .fixed_pos(origin)

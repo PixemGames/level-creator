@@ -109,12 +109,17 @@ struct Launch {
     session: Option<Session>,
 }
 
-// Opt-in, data-only package contract. Never resolve a path or launch a
-// program supplied by the project. Command-line wrappers check at runtime.
+struct PackageArguments {
+    playtest: &'static str,
+    check: &'static str,
+}
+
+// The project can opt into a known preset, never provide a program or raw arguments.
+// A missing preset does not disable revision checks for manually configured profiles.
 fn checked_playtest_client(
     project: &Path,
     executable: &Path,
-) -> Result<Option<String>, &'static str> {
+) -> Result<Option<PackageArguments>, &'static str> {
     const PROJECT: &str = "Invalid project playtest manifest. Check the .playtest.json file.";
     const CLIENT: &str = "Missing or invalid client manifest. Extract the whole playtest package.";
     fn read(path: &Path) -> Option<Value> {
@@ -160,7 +165,20 @@ fn checked_playtest_client(
             "This project requires a newer playtest client. Close it and update the whole package.",
         );
     }
-    Ok(Some(name.to_owned()))
+    let supported = if package == executable {
+        package
+            .extension()
+            .is_some_and(|ext| ext == "exe" || ext == "app")
+    } else {
+        executable == package.join("Contents").join("MacOS").join(name)
+    };
+    Ok(match required["argumentPreset"].as_str() {
+        Some("godot-playtest-v1") if supported => Some(PackageArguments {
+            playtest: "-- --playtest {playtestFile}",
+            check: "--headless -- --check-project {project} --report {report}",
+        }),
+        _ => None,
+    })
 }
 
 // Only a profile using {playtestFile} opts in. The game reads data, never commands.
@@ -272,25 +290,15 @@ impl Playtest {
 }
 
 impl Profile {
-    // Only the local program picker opts in. Neither manifest can supply
-    // command-line arguments, and manual edits (including clearing) stick.
+    // Only the local picker fills blanks. Manual edits (including clearing) stick.
     fn fill_package_arguments(&mut self, path: &Path, check: bool) {
         let program = Path::new(&self.program);
-        if !self.arguments.trim().is_empty()
-            || !program.is_absolute()
-            || !(program.ends_with("Abyss.exe")
-                || program.ends_with("Abyss.app")
-                || program.ends_with("Abyss.app/Contents/MacOS/Abyss"))
-            || !matches!(checked_playtest_client(path, program), Ok(Some(name)) if name == "Abyss")
+        if self.arguments.trim().is_empty()
+            && program.is_absolute()
+            && let Ok(Some(preset)) = checked_playtest_client(path, program)
         {
-            return;
+            self.arguments = if check { preset.check } else { preset.playtest }.into();
         }
-        self.arguments = if check {
-            "--headless -- --check-project {project} --report {report}"
-        } else {
-            "-- --playtest {playtestFile}"
-        }
-        .into();
     }
 
     fn fields(&mut self, ui: &mut egui::Ui, path: &Path, check: bool) {
@@ -889,7 +897,7 @@ impl EditorApp {
             .as_ref()
             .is_some_and(|r| r.session.is_some());
         egui::Area::new(egui::Id::new("playtest-toolbar"))
-            .anchor(Align2::RIGHT_TOP, [-RIGHT_INSET, 4.])
+            .anchor(Align2::RIGHT_TOP, [-RIGHT_INSET, chrome::TOOLBAR_TOP])
             .order(egui::Order::Foreground)
             .fade_in(false)
             .show(ctx, |ui| {
@@ -918,7 +926,7 @@ impl EditorApp {
                                         egui::Image::new(egui::include_image!(
                                             "../../assets/icons/playtest.svg"
                                         ))
-                                        .fit_to_exact_size(Vec2::splat(14.)),
+                                        .fit_to_exact_size(Vec2::splat(chrome::TOOLBAR_ICON_SIZE)),
                                         RichText::new(label)
                                             .color(Color32::WHITE)
                                             .font(theme::TextRole::OptionTitle.font()),
@@ -944,7 +952,7 @@ impl EditorApp {
                             ui,
                             egui::include_image!("../../assets/icons/settings.svg"),
                             "Playtest settings",
-                            Vec2::splat(TOOLBAR_HEIGHT),
+                            egui::vec2(TOOLBAR_HEIGHT, play.rect.height()),
                             theme::LIGHT,
                         )
                         .clicked()
@@ -1102,10 +1110,6 @@ impl Dialog {
             ui.push_id(*active, |ui| {
                 profile.fields(ui, &self.path, false);
             });
-            controls::help_paragraph(
-                ui,
-                "Use {level} for the level ID, {levelUid} for its UID, {project} for the project file and {projectDir} for its folder. Quote arguments containing spaces. Use {playtestFile} for live reload, or {x} and {y} for level pixels (-1, -1 for the default spawn).",
-            );
         }
         if !self.error.is_empty() {
             ui.colored_label(theme::ACCENT, &self.error);

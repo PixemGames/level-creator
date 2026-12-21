@@ -409,10 +409,6 @@ impl EditorApp {
                 620.,
                 |ui| {
                     profile.fields(ui, &path, true);
-                    controls::help_paragraph(
-                        ui,
-                        "Use {project} for the saved file and {projectDir} for its folder. Add {report} for a JSON issue list. Otherwise the exit code determines success. Clear the program to remove this local setting.",
-                    );
                     if !error.is_empty() {
                         ui.colored_label(theme::ACCENT, &error);
                     }

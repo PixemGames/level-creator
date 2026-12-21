@@ -139,9 +139,9 @@ scripts/package-macos
 
 项目可在 `world.ldtk` 旁放置 `world.playtest.json`，声明最低客户端修订号。例如 `{"version":1,"client":"Demo","minRevision":2}`。对应的 `Demo.exe` 或 `Demo.app` 旁放置 `Demo.playtest.json`，例如 `{"version":1,"client":"Demo","revision":3}`。两个文件均为不超过 4 KiB 的 UTF-8 JSON，修订号是正整数。这里的 `version` 表示文件格式。
 
-F5、从指定位置试玩、重载和项目检查都复用此规则。工程没有声明时沿用原流程。声明只用于比对本机已选程序的文件名和版本，不能指定可执行文件或参数。程序名匹配时缺少版本文件、格式有误或修订号过低都会提示更新。通过名称不同的包装命令启动时，由实际客户端在运行时检查。请完整解压，保留程序原名及旁边的版本文件。
+F5、从指定位置试玩、重载和项目检查都复用此规则。工程没有声明时沿用原流程。程序名匹配时缺少版本文件、格式有误或修订号过低都会提示更新。通过名称不同的包装命令启动时，由实际客户端在运行时检查。请完整解压，保留程序原名及旁边的版本文件。
 
-《深渊》团队在「试玩设置」或「项目检查」的程序选择器中选中匹配的 `Abyss.exe` 或 `Abyss.app` 后，编辑器会分别给空白参数填入 `-- --playtest {playtestFile}` 或 `--headless -- --check-project {project} --report {report}`。默认试玩当前单关，完整世界可在末尾加 `--world`。已有参数不会被覆盖。参数来自编辑器内置模板，确认后仍需手动保存。
+如果客户端支持以下两种命令行格式，可在工程的 `world.playtest.json` 中添加 `"argumentPreset": "godot-playtest-v1"`。手动选中名称和版本匹配的 `.exe` 或 `.app` 后，编辑器会为「试玩设置」补齐 `-- --playtest {playtestFile}`，为「项目检查」补齐 `--headless -- --check-project {project} --report {report}`。只填空白项，确认后仍需手动保存。清单不能指定程序路径或自定义命令行。省略模板或填写未知模板时，只校验版本，保留手动配置。
 
 ### 在原窗口重载关卡
 

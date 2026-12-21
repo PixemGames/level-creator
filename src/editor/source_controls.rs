@@ -1257,19 +1257,48 @@ pub(in crate::app) fn help_tooltip(
             below.then_some(egui::emath::RectAlign::BOTTOM_START),
         )
         .show(|ui| {
-            ui.set_max_width(chrome::tooltip_text_width(ui.ctx(), 0.));
-            ui.spacing_mut().item_spacing.y = 0.;
             let text = locale::tr(ui, help).replace("\\n", "\n");
+            // Tab-separated terms share a column. Measure the translated text in the
+            // actual heading font so the descriptions stay aligned at any UI scale.
+            let term_width = |ui: &egui::Ui, line: &str| {
+                let (term, _) = line.strip_prefix("**")?.split_once("**\t")?;
+                Some(
+                    ui.painter()
+                        .layout_no_wrap(
+                            term.to_owned(),
+                            theme::TextRole::TooltipHeading.font(),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x,
+                )
+            };
+            let column = text
+                .lines()
+                .filter_map(|line| term_width(ui, line))
+                .fold(0., f32::max);
+            let width = if column > 0. {
+                (ui.ctx().content_rect().width() - theme::TOOLTIP_PADDING.sum().x).clamp(1., 344.)
+            } else {
+                chrome::tooltip_text_width(ui.ctx(), 0.)
+            };
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.y = 0.;
             for (row, paragraph) in text.lines().enumerate() {
+                let term = term_width(ui, paragraph);
                 if row > 0 {
-                    ui.add_space(7.);
+                    ui.add_space(if term.is_some() { 2. } else { 7. });
                 }
                 let mut job = egui::text::LayoutJob::default();
                 for (index, part) in paragraph.split("**").enumerate() {
                     let bold = index % 2 == 1;
+                    let (part, indent) = match (term, part.strip_prefix('\t')) {
+                        (Some(width), Some(rest)) => (rest, column - width + 14.),
+                        _ => (part, 0.),
+                    };
                     job.append(
                         part,
-                        0.,
+                        indent,
                         egui::TextFormat {
                             font_id: if bold {
                                 theme::TextRole::TooltipHeading.font()

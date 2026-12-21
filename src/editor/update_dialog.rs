@@ -10,7 +10,6 @@ struct Dialog {
     updater: Updater,
     open: bool,
     token: String,
-    ignored: Option<String>,
 }
 
 fn id() -> egui::Id {
@@ -72,10 +71,6 @@ fn download(dialog: &mut Dialog, ctx: &egui::Context) {
         .download(token, move || ctx.request_repaint());
 }
 
-fn banner_button(ui: &mut egui::Ui, button: egui::Button<'_>) -> egui::Response {
-    source_controls::colored_button(ui, [0., 32.], button.corner_radius(2), theme::LIGHT)
-}
-
 impl EditorApp {
     pub(super) fn shutdown_updater(&self, ctx: &egui::Context) {
         if MAC_APP_STORE {
@@ -107,7 +102,6 @@ impl EditorApp {
         let state = state(ctx);
         let mut dialog = state.lock().unwrap_or_else(|e| e.into_inner());
         dialog.open = true;
-        dialog.ignored = None;
         if !dialog.updater.has_prepared_update()
             && matches!(
                 dialog.updater.state,
@@ -168,139 +162,15 @@ impl EditorApp {
             return;
         }
         let mut install = false;
-        let banner = match &snapshot {
-            State::Checking => Some(("Checking for update…".to_owned(), None)),
-            State::Available(release) if dialog.ignored.as_deref() != Some(&release.version) => {
-                Some(("Download update".into(), Some(release.version.clone())))
-            }
-            State::Downloading {
-                version,
-                done,
-                total,
-            } => Some((
-                locale::format_ctx(
-                    ctx,
-                    "Downloading update: {percent}%",
-                    &[(
-                        "percent",
-                        &(if *total == 0 { 0 } else { done * 100 / total }).to_string(),
-                    )],
-                ),
-                Some(version.clone()),
-            )),
-            State::Ready(version) if dialog.ignored.as_deref() != Some(version) => {
-                Some(("Install update and restart".into(), Some(version.clone())))
-            }
-            State::Failed(_) => Some(("Could not update · Details".into(), None)),
-            _ => None,
-        };
-        if let Some((label, version)) = banner {
-            let label = locale::tr_ctx(ctx, &label);
-            let title = version.as_ref().map_or_else(
-                || label.to_owned(),
-                |version| {
-                    locale::format_ctx(
-                        ctx,
-                        "{label}\nVersion {version}",
-                        &[("label", label), ("version", version)],
-                    )
-                },
-            );
-            let dismissible = version.is_some() && !dialog.updater.busy();
-            let mut offset = egui::vec2(-10., 12.);
-            let mut limit = None;
-            let play = self.playtest_toolbar_width();
-            if play > 0. {
-                let screen = ctx.content_rect();
-                let tabs = ctx.memory(|m| {
-                    let layer = egui::LayerId::new(
-                        egui::Order::Foreground,
-                        egui::Id::new(chrome::WORLD_SWITCHER),
-                    );
-                    m.area_rect(layer.id)
-                        .filter(|_| m.areas().is_visible(&layer))
-                });
-                let sidebar = screen.left() + chrome::SIDEBAR_WIDTH;
-                let start = tabs.map_or(sidebar, |rect| rect.right());
-                let text = ctx.fonts_mut(|fonts| {
-                    fonts.layout_no_wrap(
-                        title.clone(),
-                        theme::TextRole::NoticeTitle.font(),
-                        Color32::WHITE,
-                    )
-                });
-                // Reserve the icon, padding and (for updates) the separate close action.
-                let close = if dismissible { 44. } else { 0. };
-                let preferred = text.size().x + 48.;
-                if screen.right() - start >= play + preferred + close + 12. {
-                    offset.x -= play;
-                } else {
-                    offset.y = tabs.map_or(40., |r| (r.bottom() - screen.top() + 6.).max(40.));
-                    let room = screen.right() - sidebar - 50. - close;
-                    if room < preferred {
-                        limit = Some(room.max(40.));
-                    }
+        if self.update_banner(ctx, &snapshot) {
+            match snapshot {
+                State::Available(_) => {
+                    download(&mut dialog, ctx);
+                    dialog.open = true;
                 }
+                State::Ready(_) => install = true,
+                _ => dialog.open = true,
             }
-            egui::Area::new(id().with("banner"))
-                .anchor(Align2::RIGHT_TOP, offset)
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        let (icon, color) = if matches!(snapshot, State::Failed(_)) {
-                            (
-                                egui::include_image!("../../assets/icons/warn.svg"),
-                                theme::ACCENT,
-                            )
-                        } else {
-                            (
-                                egui::include_image!("../../assets/icons/appUpdate.svg"),
-                                Color32::WHITE,
-                            )
-                        };
-                        let icon = egui::Image::new(icon)
-                            .fit_to_exact_size(Vec2::splat(18.))
-                            .tint(color);
-                        let caption = RichText::new(&title)
-                            .font(theme::TextRole::NoticeTitle.font())
-                            .color(color);
-                        let button = egui::Button::image_and_text(icon, caption);
-                        let response = if let Some(width) = limit {
-                            source_controls::colored_button(
-                                ui,
-                                [width, 32.],
-                                button.truncate().corner_radius(2),
-                                theme::LIGHT,
-                            )
-                            .action_tooltip(&title)
-                        } else {
-                            banner_button(ui, button)
-                        };
-                        if response.clicked() {
-                            match snapshot {
-                                State::Available(_) => {
-                                    download(&mut dialog, ctx);
-                                    dialog.open = true;
-                                }
-                                State::Ready(_) => install = true,
-                                _ => dialog.open = true,
-                            }
-                        }
-                        if dismissible
-                            && banner_button(
-                                ui,
-                                egui::Button::new(
-                                    RichText::new("×")
-                                        .font(theme::TextRole::FormValue.font())
-                                        .color(Color32::WHITE),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            dialog.ignored = version;
-                        }
-                    });
-                });
         }
         if dialog.open {
             let modal = project_dialogs::show_dialog(
@@ -324,6 +194,95 @@ impl EditorApp {
         if install {
             self.request(ctx, Action::InstallUpdate);
         }
+    }
+
+    fn update_banner(&self, ctx: &egui::Context, snapshot: &State) -> bool {
+        let (label, version) = match snapshot {
+            State::Checking => ("Checking for update…", None),
+            State::Available(release) => ("Download update", Some(&release.version)),
+            State::Downloading { version, .. } => ("Downloading", Some(version)),
+            State::Ready(version) => ("Install update", Some(version)),
+            State::Failed(_) => ("Could not update · Details", None),
+            _ => return false,
+        };
+        let label = locale::tr_ctx(ctx, label);
+        let title = match version {
+            Some(version) => format!("v{version} {label}"),
+            None => label.to_owned(),
+        };
+        let font = theme::TextRole::OptionTitle.font();
+        let text = ctx
+            .fonts_mut(|fonts| fonts.layout_no_wrap(title.clone(), font.clone(), Color32::WHITE));
+        let spacing = &ctx.style().spacing;
+        let preferred = text.size().x.ceil()
+            + chrome::TOOLBAR_ICON_SIZE
+            + spacing.icon_spacing
+            + 2. * spacing.button_padding.x;
+        let frame = chrome::toolbar_frame();
+        let margin = frame.total_margin().sum().x;
+        let mut offset = egui::vec2(-10., chrome::TOOLBAR_TOP);
+        let mut width = preferred;
+        let play = self.playtest_toolbar_width();
+        if play > 0. {
+            let screen = ctx.content_rect();
+            let tabs = ctx.memory(|m| {
+                let layer = egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new(chrome::WORLD_SWITCHER),
+                );
+                m.area_rect(layer.id)
+                    .filter(|_| m.areas().is_visible(&layer))
+            });
+            let sidebar = screen.left() + chrome::SIDEBAR_WIDTH;
+            let start = tabs.map_or(sidebar, |rect| rect.right());
+            let right = screen.right() + offset.x - margin - chrome::TOOLBAR_GAP;
+            if right - start >= play + preferred {
+                offset.x -= play;
+            } else {
+                // Keep a single line below the toolbars when the world tabs need the row.
+                offset.y = tabs.map_or(40., |r| (r.bottom() - screen.top() + 6.).max(40.));
+                width = preferred.min((right - sidebar).max(40.));
+            }
+        }
+        egui::Area::new(id().with("banner"))
+            .anchor(Align2::RIGHT_TOP, offset)
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                frame
+                    .show(ui, |ui| {
+                        let (icon, color) = if matches!(snapshot, State::Failed(_)) {
+                            (
+                                egui::include_image!("../../assets/icons/warn.svg"),
+                                theme::ACCENT,
+                            )
+                        } else {
+                            (
+                                egui::include_image!("../../assets/icons/appUpdate.svg"),
+                                Color32::WHITE,
+                            )
+                        };
+                        let icon = egui::Image::new(icon)
+                            .fit_to_exact_size(Vec2::splat(chrome::TOOLBAR_ICON_SIZE))
+                            .tint(color);
+                        let caption = RichText::new(&title).font(font).color(color);
+                        let response = source_controls::colored_button(
+                            ui,
+                            [width, chrome::TOOLBAR_HEIGHT],
+                            egui::Button::image_and_text(icon, caption).truncate(),
+                            theme::LIGHT,
+                        );
+                        let clicked = response.clicked();
+                        if matches!(snapshot, State::Ready(_)) {
+                            response.action_tooltip(locale::tr(ui, "Install update and restart"));
+                        } else if width < preferred {
+                            response.action_tooltip(&title);
+                        }
+                        clicked
+                    })
+                    .inner
+            })
+            .inner
     }
 
     fn update_dialog_body(
@@ -575,6 +534,7 @@ mod tests {
         };
         app.ui_commit_raw_input(ctx, &mut input);
         ctx.run(input, |ctx| {
+            app.playtest_toolbar(ctx);
             app.dialogs(ctx, false);
             app.update_dialog(ctx);
             app.flush_ui_action(ctx);
@@ -769,6 +729,86 @@ mod tests {
     }
 
     #[test]
+    fn update_actions_share_the_playtest_row_and_show_one_versioned_label() {
+        let ctx = egui::Context::default();
+        locale::configure(&ctx, locale::Language::SimplifiedChinese);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut app = EditorApp::empty();
+        app.set_project(Project::new());
+        for (status, label) in [
+            (
+                State::Downloading {
+                    version: "0.2.2".into(),
+                    done: 100,
+                    total: 100,
+                },
+                "v0.2.2 正在下载",
+            ),
+            (State::Ready("0.2.2".into()), "v0.2.2 安装更新"),
+        ] {
+            state(&ctx).lock().unwrap().updater.state = status;
+            frame(&mut app, &ctx, vec![]);
+            let output = frame(&mut app, &ctx, vec![]);
+            let button = |caption, fill| {
+                let at = center(&output, caption);
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.fill == fill && r.rect.contains(at) => {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let play = button("试玩", theme::button::GUIDE);
+            let update = button(label, theme::LIGHT);
+            let gear = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == theme::LIGHT && r.rect.left() > play.right() =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("settings button to the right of Playtest");
+            assert_eq!(update.y_range(), play.y_range());
+            assert_eq!(gear.y_range(), play.y_range());
+            assert!(update.right() < play.left());
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == label
+                    && t.galley.rows.len() == 1 && !t.galley.elided
+            )));
+            assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "×"
+            )));
+        }
+    }
+
+    #[test]
+    fn download_banner_opens_progress_and_cancel_controls() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = EditorApp::empty();
+        app.set_project(Project::new());
+        state(&ctx).lock().unwrap().updater.state = State::Downloading {
+            version: "1.2.3".into(),
+            done: 1_048_576,
+            total: 2_097_152,
+        };
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, center(&output, "v1.2.3 Downloading"));
+        let output = frame(&mut app, &ctx, vec![]);
+        center(&output, "1.0 / 2.0 MiB");
+        center(&output, "Cancel download");
+    }
+
+    #[test]
     fn project_banner_clears_world_tabs_sidebar_and_playtest_in_narrow_windows() {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
@@ -949,11 +989,7 @@ mod tests {
                 egui::Event::Text("draft".into()),
             ],
         );
-        click(
-            &mut app,
-            &ctx,
-            center(&output, "Install update and restart\nVersion 1.1.0"),
-        );
+        click(&mut app, &ctx, center(&output, "v1.1.0 Install update"));
         for _ in 0..5 {
             frame(&mut app, &ctx, vec![]);
         }

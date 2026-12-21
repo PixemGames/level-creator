@@ -80,36 +80,53 @@ fn playtest_revision_is_checked_on_start_reload_and_project_check() {
 }
 
 #[test]
-fn abyss_picker_fills_only_blank_arguments_for_compatible_local_packages() {
+fn picker_fills_only_blank_arguments_for_compatible_local_packages() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("策划 project");
-    // Keep abyss.playtest.json and Abyss.playtest.json distinct on case-insensitive volumes.
+    // Keep demo.playtest.json and Demo.playtest.json distinct on case-insensitive volumes.
     let levels = root.join("levels");
     std::fs::create_dir_all(&levels).unwrap();
-    let project = levels.join("abyss.ldtk");
-    let client = root.join("Abyss.playtest.json");
-    let mut p = profile(root.join("Abyss.exe").to_str().unwrap(), "");
+    let project = levels.join("demo.ldtk");
+    let client = root.join("Demo.playtest.json");
+    let mut p = profile(root.join("Demo.exe").to_str().unwrap(), "");
     p.fill_package_arguments(&project, false);
     assert!(p.arguments.is_empty());
-    std::fs::write(
-        project.with_extension("playtest.json"),
-        r#"{"version":1,"client":"Abyss","minRevision":2,"arguments":"from project"}"#,
-    )
-    .unwrap();
+    let set_preset = |preset: Option<&str>| {
+        let mut manifest = json!({
+            "version": 1, "client": "Demo", "minRevision": 2, "arguments": "from project",
+        });
+        if let Some(preset) = preset {
+            manifest["argumentPreset"] = json!(preset);
+        }
+        std::fs::write(
+            project.with_extension("playtest.json"),
+            manifest.to_string(),
+        )
+        .unwrap();
+    };
+    set_preset(Some("godot-playtest-v1"));
     for bad in [None, Some(1)] {
         if let Some(revision) = bad {
             std::fs::write(
                 &client,
-                json!({"version":1,"client":"Abyss","revision":revision}).to_string(),
+                json!({"version":1,"client":"Demo","revision":revision}).to_string(),
             )
             .unwrap();
         }
         p.fill_package_arguments(&project, false);
         assert!(p.arguments.is_empty());
     }
-    std::fs::write(&client, r#"{"version":1,"client":"Abyss","revision":2}"#).unwrap();
+    std::fs::write(&client, r#"{"version":1,"client":"Demo","revision":2}"#).unwrap();
+    for preset in [None, Some("unknown"), Some("--arbitrary {project}")] {
+        set_preset(preset);
+        for check in [true, false] {
+            p.fill_package_arguments(&project, check);
+            assert!(p.arguments.is_empty());
+        }
+    }
+    set_preset(Some("godot-playtest-v1"));
     let level = json!({"identifier":"camp"});
-    for name in ["Abyss.exe", "Abyss.app", "Abyss.app/Contents/MacOS/Abyss"] {
+    for name in ["Demo.exe", "Demo.app", "Demo.app/Contents/MacOS/Demo"] {
         let mut p = profile(root.join(name).to_str().unwrap(), "  ");
         p.fill_package_arguments(&project, false);
         assert_eq!(p.arguments, "-- --playtest {playtestFile}");
@@ -118,7 +135,7 @@ fn abyss_picker_fills_only_blank_arguments_for_compatible_local_packages() {
             launch.command.get_args().last(),
             Some(launch.session.unwrap().path().as_os_str())
         );
-        p.arguments = "-- --playtest {playtestFile} --world --quest Q_LENS".into();
+        p.arguments = "-- --playtest {playtestFile} --mode test".into();
         let custom = p.arguments.clone();
         p.fill_package_arguments(&project, false);
         assert_eq!(p.arguments, custom);
@@ -130,7 +147,13 @@ fn abyss_picker_fills_only_blank_arguments_for_compatible_local_packages() {
         );
         assert!(p.prepare_check(&project, &root.join("report.json")).is_ok());
     }
-    for name in ["other.exe", "Abyss.cmd", "launcher"] {
+    for name in [
+        "other.exe",
+        "Demo.cmd",
+        "launcher",
+        "Demo.app/Contents/MacOS/other",
+        "Demo.app/tools/bin/Demo",
+    ] {
         let mut p = profile(root.join(name).to_str().unwrap(), "");
         p.fill_package_arguments(&project, true);
         assert!(p.arguments.is_empty());
@@ -699,15 +722,15 @@ fn playtest_and_checker_show_localized_help_for_each_field() {
     for (check, expected) in [
         (
             false,
-            &["不同名称", "Abyss.exe", "工程文件所在", "--world"][..],
+            &["不同名称", "选择要启动", "工程文件所在", "{playtestFile}"][..],
         ),
-        (true, &["检查已保存", "工程文件所在", "--report"][..]),
+        (true, &["检查已保存", "工程文件所在", "{report}"][..]),
     ] {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         locale::set(&ctx, locale::Language::SimplifiedChinese);
         ctx.style_mut(|style| style.interaction.tooltip_delay = 0.);
-        let mut profile = Profile::default();
+        let mut profile = profile("./game", "--test");
         let mut time = 0.;
         let mut draw = |pos| {
             time += 0.25;
@@ -741,7 +764,7 @@ fn playtest_and_checker_show_localized_help_for_each_field() {
             })
             .collect();
         assert_eq!(badges.len(), expected.len());
-        for (pos, text) in badges.into_iter().zip(expected) {
+        for (pos, text) in badges.iter().copied().zip(expected) {
             for _ in 0..4 {
                 draw(pos);
             }
@@ -750,6 +773,40 @@ fn playtest_and_checker_show_localized_help_for_each_field() {
                 egui::Shape::Text(t) if t.galley.text().contains(text))),
                 "missing help for {text}"
             );
+        }
+        let arguments = if check {
+            &["{project}", "{projectDir}", "{report}"][..]
+        } else {
+            &[
+                "{level}",
+                "{levelUid}",
+                "{project}",
+                "{projectDir}",
+                "{playtestFile}",
+                "{x}",
+                "{y}",
+            ][..]
+        };
+        for language in [
+            locale::Language::SimplifiedChinese,
+            locale::Language::English,
+        ] {
+            locale::set(&ctx, language);
+            let output = draw(*badges.last().unwrap());
+            let rows: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with('{') => Some(t),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rows.len(), arguments.len());
+            for (row, key) in rows.iter().zip(arguments) {
+                assert!(row.galley.text().starts_with(key));
+                assert_eq!(row.galley.rows.len(), 1, "{key} must stay on one line");
+                assert!(!row.galley.elided);
+            }
         }
     }
 }
@@ -767,6 +824,12 @@ fn local_settings_dialog_never_displays_the_background_operation_overlay() {
             app.playtest_dialog(ctx);
             app.service_dialogs(ctx);
         });
+        assert!(
+            !frame.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text().contains("{levelUid}")
+            )),
+            "the argument reference belongs in the tooltip"
+        );
         assert!(!frame.shapes.iter().any(|s| matches!(&s.shape,
             egui::Shape::Text(t) if t.galley.text()=="Please wait…"
         )));
