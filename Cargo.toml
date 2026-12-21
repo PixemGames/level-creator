@@ -31,6 +31,7 @@ sha2 = "0.10"
 semver = "1"
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 tempfile = "3"
+notify = "=8.2.0"
 
 [build-dependencies]
 cc = "1"
@@ -40,7 +41,7 @@ core-foundation = "0.10"
 wgpu = { version = "27", default-features = false, features = ["std", "metal", "wgsl"] }
 winit = { version = "=0.30.13", default-features = false }
 objc2 = "=0.6.5"
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSLocale", "NSObject", "NSAppleEventManager", "NSAppleEventDescriptor", "NSURL", "NSString", "NSDate", "NSError", "NSRunLoop", "objc2-core-services"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

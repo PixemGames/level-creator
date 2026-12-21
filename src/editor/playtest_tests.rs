@@ -7,7 +7,103 @@ fn profile(program: &str, arguments: &str) -> Profile {
         program: program.into(),
         arguments: arguments.into(),
         directory: String::new(),
+        show_viewport: false,
     }
+}
+
+#[test]
+fn godot_first_window_uses_the_local_client_and_respects_saved_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("room.ldtk");
+    let app = root.join("Demo.app");
+    let client = root.join("Demo.playtest.json");
+    let window = json!({"width":960,"height":540,"reserveHeight":60,"userDir":"DemoPlaytest"});
+    std::fs::write(
+        project.with_extension("playtest.json"),
+        json!({"version":1,"client":"Demo","minRevision":2,"argumentPreset":"godot-playtest-v1",
+               "macosWindow":window})
+        .to_string(),
+    )
+    .unwrap();
+    let mut info = json!({"version":1,"client":"Demo","revision":2});
+    let read = |data: &Value| {
+        std::fs::write(&client, data.to_string()).unwrap();
+        checked_playtest_client(&project, &app)
+            .unwrap()
+            .unwrap()
+            .macos_window
+    };
+    assert!(
+        read(&info).is_none(),
+        "the project cannot supply the window"
+    );
+    info["macosWindow"] = json!({"width":"invalid"});
+    assert!(read(&info).is_none());
+    info["macosWindow"] = window;
+    let spec = read(&info).unwrap();
+    assert!(
+        checked_playtest_client(&project, &root.join("Demo.exe"))
+            .unwrap()
+            .unwrap()
+            .macos_window
+            .is_none()
+    );
+    let initial =
+        |args: &str, screen| spec.resolution(root, &command_args::checked(args).unwrap(), screen);
+    let normal = "-- --play {file} --world";
+    assert_eq!(
+        initial("-- --playtest {playtestFile}", (1512, 919, 2)).as_deref(),
+        Some("1920x1080")
+    );
+    let mut launch = macos_launch_command(&app, initial(normal, (1512, 919, 2)));
+    launch.args(["--", "--play", "point.json", "--world"]);
+    assert_eq!(launch.get_program(), "/usr/bin/open");
+    assert_eq!(
+        launch.get_args().collect::<Vec<_>>(),
+        [
+            "-n",
+            "-W",
+            "-a",
+            app.to_str().unwrap(),
+            "--args",
+            "--resolution",
+            "1920x1080",
+            "--",
+            "--play",
+            "point.json",
+            "--world"
+        ]
+    );
+    assert_eq!(initial(normal, (1920, 1030, 1)).as_deref(), Some("960x540"));
+    assert_eq!(initial(normal, (900, 570, 2)).as_deref(), Some("1800x1020"));
+    for custom in [
+        "--headless -- --check-project {project}",
+        "--resolution 1300x780 -- --play {file}",
+        "--fullscreen -- --play {file}",
+        "--level {level}",
+    ] {
+        assert!(initial(custom, (1512, 919, 2)).is_none());
+    }
+    info["macosWindow"]["userDir"] = json!("../Other");
+    assert!(
+        read(&info)
+            .unwrap()
+            .resolution(
+                root,
+                &command_args::checked(normal).unwrap(),
+                (1512, 919, 2)
+            )
+            .is_none()
+    );
+    let prefs = root.join("DemoPlaytest/preferences");
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::write(
+        prefs.join("startup_display.cfg"),
+        "[display]\nwindow/size/window_width_override=2270",
+    )
+    .unwrap();
+    assert!(initial(normal, (1512, 919, 2)).is_none());
 }
 
 #[test]
@@ -80,7 +176,7 @@ fn playtest_revision_is_checked_on_start_reload_and_project_check() {
 }
 
 #[test]
-fn picker_fills_only_blank_arguments_for_compatible_local_packages() {
+fn picker_fills_blank_or_retired_defaults_only_for_compatible_local_packages() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("策划 project");
     // Keep demo.playtest.json and Demo.playtest.json distinct on case-insensitive volumes.
@@ -129,16 +225,38 @@ fn picker_fills_only_blank_arguments_for_compatible_local_packages() {
     for name in ["Demo.exe", "Demo.app", "Demo.app/Contents/MacOS/Demo"] {
         let mut p = profile(root.join(name).to_str().unwrap(), "  ");
         p.fill_package_arguments(&project, false);
-        assert_eq!(p.arguments, "-- --playtest {playtestFile}");
+        assert_eq!(p.arguments, "-- --play {file}");
         let launch = p.prepare(&project, Some(&level), None, None).unwrap();
+        let args = launch.command.get_args().collect::<Vec<_>>();
+        assert_eq!(args[args.len() - 3..args.len() - 1], ["--", "--playtest"]);
         assert_eq!(
             launch.command.get_args().last(),
             Some(launch.session.unwrap().path().as_os_str())
         );
-        p.arguments = "-- --playtest {playtestFile} --mode test".into();
+        p.arguments = "-- --playtest {playtestFile} --world --preset all".into();
+        p.fill_package_arguments(&project, false);
+        assert_eq!(p.arguments, "-- --play {file} --world --preset all");
+        std::fs::write(
+            &client,
+            r#"{"version":1,"client":"Demo","revision":2,"shortPlay":true}"#,
+        )
+        .unwrap();
+        let launch = p
+            .prepare(&project, Some(&level), None, Some([0, 10]))
+            .unwrap();
+        let args = launch.command.get_args().collect::<Vec<_>>();
+        let args = &args[args.len() - 6..];
+        assert_eq!(args[..2], ["--", "--play"]);
+        assert_eq!(args[2], launch.session.unwrap().path().as_os_str());
+        assert_eq!(args[3..], ["--world", "--preset", "all"]);
+        std::fs::write(&client, r#"{"version":1,"client":"Demo","revision":2}"#).unwrap();
+        p.arguments = "-- --play {file} --mode test".into();
         let custom = p.arguments.clone();
         p.fill_package_arguments(&project, false);
         assert_eq!(p.arguments, custom);
+        p.arguments = "--level {level}".into();
+        p.fill_package_arguments(&project, false);
+        assert_eq!(p.arguments, "-- --play {file}");
         p.arguments.clear();
         p.fill_package_arguments(&project, true);
         assert_eq!(
@@ -158,6 +276,81 @@ fn picker_fills_only_blank_arguments_for_compatible_local_packages() {
         p.fill_package_arguments(&project, true);
         assert!(p.arguments.is_empty());
     }
+}
+
+#[test]
+fn retired_example_in_saved_profiles_requires_a_matching_godot_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("map.ldtk");
+    let exe = dir.path().join("Demo.exe");
+    let program = exe.to_str().unwrap();
+    let mut app = EditorApp::empty();
+    app.settings = Settings::load_at(Some(dir.path().join("settings.json")));
+    let mut config = dialog(&path, profile(program, "--level {level}"));
+    for (name, program, args) in [
+        (
+            "World",
+            program,
+            r#"-- --project "{project}" --level {level} --x {x} --y {y} --world --quest Q_LENS:ready"#,
+        ),
+        (
+            "Preset",
+            program,
+            "-- --project {project} --level {level} --preset climb",
+        ),
+        ("Live", program, r#"-- --playtest "{playtestFile}" --world"#),
+        ("Custom", program, "--level {level} --x {x} --y {y}"),
+        ("Wrapper", "just", "demo --playtest {playtestFile}"),
+        ("Other", "my-game", "--level {level}"),
+        ("Blank", program, ""),
+    ] {
+        let mut entry = profile(program, args);
+        entry.name = name.into();
+        config.profiles.entries.push(entry);
+    }
+    config.save(&mut app.settings).unwrap();
+    std::fs::write(
+        exe.with_extension("playtest.json"),
+        r#"{"version":1,"client":"Demo","revision":2}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        app.playtest_profiles(&path).entries[0].arguments,
+        "--level {level}"
+    );
+    std::fs::write(
+        path.with_extension("playtest.json"),
+        r#"{"version":1,"client":"Demo","minRevision":2,"argumentPreset":"godot-playtest-v1"}"#,
+    )
+    .unwrap();
+    let loaded = app.playtest_profiles(&path);
+    assert_eq!(loaded.entries[0].arguments, "-- --play {file}");
+    assert_eq!(
+        loaded.entries[1].arguments,
+        "-- --play {file} --world --quest Q_LENS:ready"
+    );
+    assert_eq!(
+        loaded.entries[2].arguments,
+        "-- --play {file} --preset climb"
+    );
+    assert_eq!(loaded.entries[3].arguments, "-- --play {file} --world");
+    for (actual, saved) in loaded.entries.iter().zip(&config.profiles.entries).skip(4) {
+        assert_eq!(actual.arguments, saved.arguments);
+    }
+    assert_eq!(
+        app.settings.value["playtests"][path.to_string_lossy().as_ref()]["entries"][0]["arguments"],
+        "--level {level}"
+    );
+    config.profiles = loaded;
+    config.save(&mut app.settings).unwrap();
+    let saved = &app.settings.value["playtests"][path.to_string_lossy().as_ref()]["entries"];
+    assert_eq!(saved[0]["arguments"], GODOT_PLAYTEST_ARGS);
+    assert_eq!(saved[3]["arguments"], "-- --play {file} --world");
+    assert_eq!(
+        saved[1]["arguments"],
+        "-- --play {file} --world --quest Q_LENS:ready"
+    );
+    assert_eq!(saved[2]["arguments"], "-- --play {file} --preset climb");
 }
 
 #[test]
@@ -331,6 +524,7 @@ fn local_profiles_survive_other_windows_and_stay_separate_by_project() {
     config.profiles.entries.push(profile("tool", "{level}"));
     assert!(config.save(&mut first).is_err());
     config.profiles.entries[1].name = "Level".into();
+    config.profiles.entries[1].show_viewport = true;
     config.profiles.active = 1;
     config.save(&mut first).unwrap();
     dialog(&b, profile("other", "")).save(&mut second).unwrap();
@@ -339,6 +533,8 @@ fn local_profiles_survive_other_windows_and_stay_separate_by_project() {
     let profiles = app.playtest_profiles(&a);
     assert_eq!(profiles.active, 1);
     assert_eq!(profiles.entries[1].arguments, "{level}");
+    assert!(profiles.entries[1].show_viewport);
+    assert!(!profiles.entries[0].show_viewport);
     assert_eq!(app.playtest_profiles(&b).entries[0].program, "other");
     config.profiles.entries.clear();
     config.save(&mut first).unwrap();
@@ -437,7 +633,7 @@ fn live_requests_are_scoped_to_a_project_and_profile() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("project 关卡.ldtk");
     let level = json!({"identifier":"room", "uid":23});
-    let mut p = profile("client", "-- --playtest {playtestFile}");
+    let mut p = profile("client", "-- --play {file}");
     assert!(p.prepare(&path, None, None, None).is_err());
     let start = p.prepare(&path, Some(&level), None, None).unwrap();
     let live = start.session.unwrap();
@@ -596,7 +792,7 @@ fn profile_menu_uses_shared_navigation_and_escape_only_closes_one_layer() {
 fn only_current_complete_bounded_feedback_is_consumed_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("demo.ldtk");
-    let p = profile("client", "--play {playtestFile}");
+    let p = profile("client", "--play {file}");
     let level = json!({"identifier":"lake"});
     let mut session = p
         .prepare(&path, Some(&level), None, None)
@@ -633,9 +829,167 @@ fn only_current_complete_bounded_feedback_is_consumed_once() {
 }
 
 #[test]
+fn viewport_opt_in_waits_for_capability_before_changing_a_running_request() {
+    let path = std::env::temp_dir().join("demo.ldtk");
+    let ctx = egui::Context::default();
+    for supported in [true, false] {
+        let mut session = profile("client", "-- --play {file}")
+            .prepare(&path, Some(&json!({"identifier":"abc"})), None, None)
+            .unwrap()
+            .session
+            .unwrap();
+        session.publish().unwrap();
+        let file = session.path();
+        let original = std::fs::read(&file).unwrap();
+        session.set_view_enabled(&ctx, true);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        let mut reply = json!({"version":1,"revision":1,"ok":true});
+        if supported {
+            reply["viewportSupported"] = true.into();
+        }
+        std::fs::write(session.reply_path(), reply.to_string()).unwrap();
+        assert!(session.poll_reply(&ctx, false).unwrap().ok);
+        let new_request = std::fs::read(&file).unwrap();
+        assert_eq!(new_request != original, supported);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&new_request).unwrap()["revision"],
+            1
+        );
+    }
+}
+
+#[test]
+fn viewport_events_preserve_the_playtest_and_pan_only_on_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = profile("client", "-- --play {file}");
+    let (mut app, ctx) = project_with_profile(dir.path(), p.clone());
+    let path = app.playtest_path().unwrap();
+    let key = app.selected.unwrap();
+    let level = app.project.as_ref().unwrap().level(key).unwrap().clone();
+    let mut session = p
+        .prepare(&path, Some(&level), None, Some([0, 37]))
+        .unwrap()
+        .session
+        .unwrap();
+    let request = session.path();
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&request).unwrap()).unwrap();
+    session.publish().unwrap();
+    assert!(read().get("viewport").is_none());
+    std::fs::write(
+        session.reply_path(),
+        r#"{"version":1,"revision":1,"ok":true,"viewportSupported":true}"#,
+    )
+    .unwrap();
+    assert!(session.poll_reply(&ctx, false).unwrap().ok);
+    p.show_viewport = true;
+    session.set_view_enabled(&ctx, true);
+    let ticket = read()["viewport"].clone();
+    let file = session.folder.path().join("playtest.viewport.json");
+    let write = |revision: u64, ticket: &Value, x: f32| {
+        let tmp = file.with_extension("tmp");
+        std::fs::write(
+            &tmp,
+            json!({"version":1,"revision":revision,"request":ticket,
+            "view":{"level":level["identifier"],"iid":level["iid"],"player":[x,110],
+            "rect":[x-100.,60,200,100]}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::rename(tmp, &file).unwrap();
+    };
+    let (_tx, result) = mpsc::channel();
+    app.playtest.running = Some(Running {
+        program: "client".into(),
+        project: path.clone(),
+        result,
+        session: Some(session),
+    });
+    let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+    app.world = false;
+    app.viewport.zoom = 2.;
+    app.viewport.center = [700., 600.];
+    let frame = |app: &mut EditorApp| {
+        app.poll_playtest(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(canvas),
+                ..Default::default()
+            },
+            |ctx| {
+                app.position_playtest_view(ctx, canvas);
+                app.draw_playtest_view(&ctx.debug_painter(), canvas, key);
+            },
+        );
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Circle(circle) => Some(circle.center.x),
+            _ => None,
+        })
+    };
+    let wait_for_player = |app: &mut EditorApp, x: f32| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while frame(app) != Some(x) {
+            assert!(
+                Instant::now() < until,
+                "file notification did not reach the canvas"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    write(7, &ticket, 150.);
+    assert_eq!(frame(&mut app), None, "ignore a stale F5 response");
+    eframe::App::raw_input_hook(
+        &mut app,
+        &ctx,
+        &mut egui::RawInput {
+            events: vec![egui::Event::WindowFocused(true)],
+            ..Default::default()
+        },
+    );
+    let current = read();
+    assert_eq!(current["revision"], 1);
+    assert_eq!(current["position"], json!([0, 37]));
+    assert_ne!(current["viewport"], ticket);
+    write(1, &ticket, 150.);
+    assert_eq!(frame(&mut app), None);
+    write(1, &current["viewport"], 150.);
+    wait_for_player(&mut app, 400.);
+    assert_eq!(app.viewport.center, [150., 110.]);
+    assert_eq!(app.viewport.zoom, 2.);
+    app.viewport.center = [170., 130.];
+    app.request_playtest_view();
+    write(1, &read()["viewport"], 160.);
+    wait_for_player(&mut app, 380.);
+    assert_eq!(
+        app.viewport.center,
+        [170., 130.],
+        "a visible frame should not recenter"
+    );
+    let session = app
+        .playtest
+        .running
+        .as_mut()
+        .unwrap()
+        .session
+        .as_mut()
+        .unwrap();
+    let next = p
+        .prepare(&path, Some(&level), Some(session), None)
+        .unwrap()
+        .session
+        .unwrap();
+    assert_eq!(next.revision, 2);
+    assert_eq!(next.point, Some([0, 37]));
+    session.set_view_enabled(&ctx, false);
+    assert!(read().get("viewport").is_none());
+    assert_eq!(frame(&mut app), None);
+    assert!(!app.dirty);
+}
+
+#[test]
 fn startup_failure_keeps_game_diagnostics_after_client_exit() {
     let dir = tempfile::tempdir().unwrap();
-    let p = profile("client", "--play {playtestFile}");
+    let p = profile("client", "--play {file}");
     let (mut app, ctx) = project_with_profile(dir.path(), p.clone());
     locale::set(&ctx, locale::Language::SimplifiedChinese);
     let path = app.playtest_path().unwrap();
@@ -711,6 +1065,11 @@ fn project_check_resolves_paths_without_playtest_state() {
         output.as_os_str()
     );
     assert!(
+        profile("validator", "{file}")
+            .prepare_check(&path, &output)
+            .is_err()
+    );
+    assert!(
         profile("validator", "{playtestFile}")
             .prepare_check(&path, &output)
             .is_err()
@@ -722,7 +1081,13 @@ fn playtest_and_checker_show_localized_help_for_each_field() {
     for (check, expected) in [
         (
             false,
-            &["不同名称", "选择要启动", "工程文件所在", "{playtestFile}"][..],
+            &[
+                "不同名称",
+                "选择要启动",
+                "工程文件所在",
+                "{file}",
+                "视口同步",
+            ][..],
         ),
         (true, &["检查已保存", "工程文件所在", "{report}"][..]),
     ] {
@@ -730,7 +1095,7 @@ fn playtest_and_checker_show_localized_help_for_each_field() {
         theme::configure(&ctx);
         locale::set(&ctx, locale::Language::SimplifiedChinese);
         ctx.style_mut(|style| style.interaction.tooltip_delay = 0.);
-        let mut profile = profile("./game", "--test");
+        let mut profile = profile("./game", if check { "--test" } else { "" });
         let mut time = 0.;
         let mut draw = |pos| {
             time += 0.25;
@@ -753,6 +1118,10 @@ fn playtest_and_checker_show_localized_help_for_each_field() {
             )
         };
         let output = draw(egui::Pos2::ZERO);
+        if !check {
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "-- --play {file}")));
+        }
         let badges: Vec<_> = output
             .shapes
             .iter()
@@ -777,27 +1146,30 @@ fn playtest_and_checker_show_localized_help_for_each_field() {
         let arguments = if check {
             &["{project}", "{projectDir}", "{report}"][..]
         } else {
-            &[
-                "{level}",
-                "{levelUid}",
-                "{project}",
-                "{projectDir}",
-                "{playtestFile}",
-                "{x}",
-                "{y}",
-            ][..]
+            &["--", "--play", "{file}"][..]
         };
         for language in [
             locale::Language::SimplifiedChinese,
             locale::Language::English,
         ] {
             locale::set(&ctx, language);
-            let output = draw(*badges.last().unwrap());
+            let args = badges[if check { 2 } else { 3 }];
+            for _ in 0..4 {
+                draw(args);
+            }
+            let output = draw(args);
             let rows: Vec<_> = output
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text().starts_with('{') => Some(t),
+                    egui::Shape::Text(t)
+                        if t.galley.text().starts_with('{')
+                            || (!check
+                                && t.galley.text().starts_with("--")
+                                && t.galley.text() != GODOT_PLAYTEST_ARGS) =>
+                    {
+                        Some(t)
+                    }
                     _ => None,
                 })
                 .collect();

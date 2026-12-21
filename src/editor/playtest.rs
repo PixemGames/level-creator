@@ -7,6 +7,8 @@ use std::io::Read as _;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+#[path = "playtest_view.rs"]
+mod playtest_view;
 #[path = "validation.rs"]
 mod validation;
 
@@ -38,6 +40,8 @@ struct Reply {
     version: u32,
     revision: u64,
     ok: bool,
+    #[serde(default, rename = "viewportSupported")]
+    viewport_supported: bool,
     #[serde(default)]
     message: String,
     #[serde(default)]
@@ -66,6 +70,7 @@ struct Profile {
     program: String,
     directory: String,
     arguments: String,
+    show_viewport: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -109,9 +114,104 @@ struct Launch {
     session: Option<Session>,
 }
 
+// Keep the hint and the validated package preset identical. Godot consumes
+// the standalone separator before passing --play to the game.
+const GODOT_PLAYTEST_ARGS: &str = "-- --play {file}";
+
+fn uses_playtest_file(text: &str) -> bool {
+    text.contains("{file}") || text.contains("{playtestFile}")
+}
+
+// Recognize only the old hint and the documented package templates. Keep
+// extra game options verbatim, including quoted values.
+fn retired_playtest_suffix(arguments: &str) -> Option<&str> {
+    if arguments == "--level {level}" {
+        return Some("");
+    }
+    if let Some(tail) = arguments
+        .strip_prefix("-- --playtest {playtestFile}")
+        .or_else(|| arguments.strip_prefix(r#"-- --playtest "{playtestFile}""#))
+    {
+        return (tail.is_empty() || tail.starts_with(" --")).then_some(tail);
+    }
+    let tail = arguments
+        .strip_prefix("-- --project {project} --level {level}")
+        .or_else(|| arguments.strip_prefix(r#"-- --project "{project}" --level {level}"#))?;
+    let tail = tail.strip_prefix(" --x {x} --y {y}").unwrap_or(tail);
+    if tail.is_empty() || (tail.starts_with(" --") && !tail.contains('{')) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
 struct PackageArguments {
     playtest: &'static str,
+    short_play: bool,
     check: &'static str,
+    #[cfg(any(target_os = "macos", test))]
+    macos_window: Option<MacWindow>,
+}
+
+// Godot shows its native window before the game's first script runs. Only the
+// locally chosen client may declare a default size, in Cocoa points.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MacWindow {
+    width: u32,
+    height: u32,
+    reserve_height: u32,
+    user_dir: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacWindow {
+    fn resolution(
+        &self,
+        support: &Path,
+        args: &[String],
+        (width, height, scale): (u32, u32, u32),
+    ) -> Option<String> {
+        // Never override custom engine flags or Godot's own persisted client pixels.
+        if !matches!(args, [sep, flag, file, ..] if sep == "--" && matches!(flag.as_str(), "--play" | "--playtest") && matches!(file.as_str(), "{file}" | "{playtestFile}"))
+            || self.user_dir.is_empty()
+            || !self
+                .user_dir
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || !(1..=4).contains(&scale)
+            || support
+                .join(&self.user_dir)
+                .join("preferences/startup_display.cfg")
+                .try_exists()
+                .ok()?
+        {
+            return None;
+        }
+        let w = self.width.min(width).checked_mul(scale)?;
+        let h = self
+            .height
+            .min(height.checked_sub(self.reserve_height)?)
+            .checked_mul(scale)?;
+        (w > 0 && h > 0).then(|| format!("{w}x{h}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn initial_resolution(&self, args: &[String]) -> Option<String> {
+        let support = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
+        let screens = objc2_app_kit::NSScreen::screens(objc2::MainThreadMarker::new()?);
+        let area = screens.firstObject()?.visibleFrame().size;
+        // Godot 4.8 uses the maximum backing scale even on a mixed-DPI desktop.
+        let scale = (0..screens.count())
+            .map(|i| screens.objectAtIndex(i).backingScaleFactor() as u32)
+            .max()?;
+        self.resolution(
+            &support,
+            args,
+            (area.width as u32, area.height as u32, scale),
+        )
+    }
 }
 
 // The project can opt into a known preset, never provide a program or raw arguments.
@@ -174,15 +274,38 @@ fn checked_playtest_client(
     };
     Ok(match required["argumentPreset"].as_str() {
         Some("godot-playtest-v1") if supported => Some(PackageArguments {
-            playtest: "-- --playtest {playtestFile}",
+            playtest: GODOT_PLAYTEST_ARGS,
+            short_play: info["shortPlay"] == true,
             check: "--headless -- --check-project {project} --report {report}",
+            #[cfg(any(target_os = "macos", test))]
+            macos_window: package
+                .extension()
+                .filter(|ext| *ext == "app")
+                .and_then(|_| serde_json::from_value(info["macosWindow"].clone()).ok()),
         }),
         _ => None,
     })
 }
 
-// Only a profile using {playtestFile} opts in. The game reads data, never commands.
+#[cfg(any(target_os = "macos", test))]
+fn macos_launch_command(executable: &Path, resolution: Option<String>) -> Command {
+    let mut command = if executable.extension().is_some_and(|ext| ext == "app") {
+        let mut open = Command::new("/usr/bin/open");
+        open.args(["-n", "-W", "-a"]).arg(executable).arg("--args");
+        open
+    } else {
+        Command::new(executable)
+    };
+    // Godot consumes engine options before the profile's "--" separator.
+    if let Some(size) = resolution {
+        command.arg("--resolution").arg(size);
+    }
+    command
+}
+
+// Only a profile using the request file opts in. The game reads data, never commands.
 struct Session {
+    view: playtest_view::ViewLink,
     folder: std::sync::Arc<tempfile::TempDir>,
     profile: Profile,
     project: PathBuf,
@@ -247,6 +370,9 @@ impl Session {
             return None;
         }
         self.feedback = if reply.ok {
+            if reply.viewport_supported && !exiting {
+                self.enable_view_feedback(ctx);
+            }
             Feedback::Ready
         } else {
             Feedback::Failed
@@ -262,6 +388,9 @@ impl Session {
         });
         if let Some(point) = self.point {
             request["position"] = serde_json::json!(point);
+        }
+        if self.profile.show_viewport {
+            request["viewport"] = self.view.ticket().into();
         }
         serde_json::to_writer(file.as_file_mut(), &request)?;
         file.persist(self.path())?;
@@ -290,14 +419,26 @@ impl Playtest {
 }
 
 impl Profile {
-    // Only the local picker fills blanks. Manual edits (including clearing) stick.
+    // Only the picker fills blanks. Both the picker and saved profiles
+    // require a matching local package before upgrading an old template.
     fn fill_package_arguments(&mut self, path: &Path, check: bool) {
         let program = Path::new(&self.program);
-        if self.arguments.trim().is_empty()
-            && program.is_absolute()
+        let current = self.arguments.trim();
+        let suffix = if current.is_empty() {
+            ""
+        } else if !check && let Some(suffix) = retired_playtest_suffix(current) {
+            suffix
+        } else {
+            return;
+        };
+        if program.is_absolute()
             && let Ok(Some(preset)) = checked_playtest_client(path, program)
         {
-            self.arguments = if check { preset.check } else { preset.playtest }.into();
+            self.arguments = if check {
+                preset.check.into()
+            } else {
+                format!("{}{suffix}", preset.playtest)
+            };
         }
     }
 
@@ -341,7 +482,7 @@ impl Profile {
                 if check {
                     "{project} {report}"
                 } else {
-                    "--level {level}"
+                    GODOT_PLAYTEST_ARGS
                 },
                 None,
             ),
@@ -397,6 +538,13 @@ impl Profile {
         if picked_program {
             self.fill_package_arguments(path, check);
         }
+        if !check {
+            controls::form_row(ui, "Playtest view", "playtestViewport", label_width, |ui| {
+                ui.add_enabled_ui(uses_playtest_file(&self.arguments), |ui| {
+                    controls::checkbox(ui, &mut self.show_viewport, "Show camera and player");
+                });
+            });
+        }
     }
 
     fn prepare(
@@ -428,14 +576,14 @@ impl Profile {
         if program.is_empty() {
             return Err("Choose a program to launch.");
         }
-        let args = command_args::checked(&self.arguments)
+        let mut args = command_args::checked(&self.arguments)
             .ok_or("Close the double quote in the arguments.")?;
         if let Some(last) = previous
             && (last.profile != *self || last.project != path)
         {
             return Err("Close the running playtest before switching projects or profiles.");
         }
-        let live = args.iter().any(|s| s.contains("{playtestFile}"));
+        let live = args.iter().any(|s| uses_playtest_file(s));
         // F5 and the toolbar both reload the running session. A new "Play
         // from here" click replaces its point, including at pixel (0, 0).
         let point = point.or_else(|| {
@@ -447,11 +595,12 @@ impl Profile {
             }
         });
         if report.is_some()
-            && args.iter().any(|s| {
-                ["{playtestFile}", "{level}", "{levelUid}", "{x}", "{y}"]
-                    .iter()
-                    .any(|t| s.contains(t))
-            })
+            && (live
+                || args.iter().any(|s| {
+                    ["{level}", "{levelUid}", "{x}", "{y}"]
+                        .iter()
+                        .any(|t| s.contains(t))
+                }))
         {
             return Err("Use project arguments for the checker.");
         }
@@ -461,9 +610,7 @@ impl Profile {
                 .iter()
                 .all(|token| self.arguments.contains(token))
         {
-            return Err(
-                "To play from a point, include {playtestFile} or both {x} and {y} in the arguments.",
-            );
+            return Err("To play from a point, use {file} with a compatible client.");
         }
         let session = if live {
             let id = level
@@ -478,6 +625,7 @@ impl Profile {
                 (std::sync::Arc::new(dir), 1)
             };
             Some(Session {
+                view: Default::default(),
                 folder,
                 revision,
                 feedback: Feedback::Waiting(Instant::now()),
@@ -493,17 +641,15 @@ impl Profile {
         };
         // The normal spawn uses the command-line sentinel and no JSON position.
         let [x, y] = point.unwrap_or([-1, -1]);
+        let file = session
+            .as_ref()
+            .map(|s| s.path().to_string_lossy().into_owned())
+            .unwrap_or_default();
         let tokens = [
             ("x", x.to_string().into()),
             ("y", y.to_string().into()),
-            (
-                "playtestFile",
-                session
-                    .as_ref()
-                    .map(|s| s.path().to_string_lossy().into_owned())
-                    .unwrap_or_default()
-                    .into(),
-            ),
+            ("file", file.as_str().into()),
+            ("playtestFile", file.as_str().into()),
             (
                 "report",
                 report.map(|p| p.to_string_lossy()).unwrap_or_default(),
@@ -560,16 +706,28 @@ impl Profile {
         } else {
             executable
         };
-        checked_playtest_client(path, &executable)?;
+        let package = checked_playtest_client(path, &executable)?;
+        // A matched v1 package without shortPlay expects the longer spelling.
+        // Only translate the playtest flag, never custom programs or option values.
+        if package.as_ref().is_some_and(|p| !p.short_play)
+            && let Some(index) = args.windows(3).position(|w| {
+                w[0] == "--"
+                    && w[1] == "--play"
+                    && matches!(w[2].as_str(), "{file}" | "{playtestFile}")
+            })
+        {
+            args[index + 1] = "--playtest".into();
+        }
+        #[cfg(not(target_os = "macos"))]
         let mut command = Command::new(&executable);
         #[cfg(target_os = "macos")]
-        if executable.extension().is_some_and(|ext| ext == "app") {
-            command = Command::new("/usr/bin/open");
-            command
-                .args(["-n", "-W", "-a"])
-                .arg(&executable)
-                .arg("--args");
-        }
+        let mut command = macos_launch_command(
+            &executable,
+            package
+                .filter(|_| previous.is_none() && report.is_none())
+                .and_then(|p| p.macos_window)
+                .and_then(|window| window.initial_resolution(&args)),
+        );
         command.current_dir(cwd).stdin(Stdio::null());
         for arg in args {
             command.arg(expand(&arg)?);
@@ -598,6 +756,13 @@ impl EditorApp {
                 name: self.settings.language().translate("Default").to_owned(),
                 ..Default::default()
             });
+        }
+        // The settings dialog and F5 use the same effective arguments.
+        // Keep the stored profiles untouched until the user saves.
+        for profile in &mut profiles.entries {
+            if !profile.arguments.trim().is_empty() {
+                profile.fill_package_arguments(path, false);
+            }
         }
         profiles.active = profiles.active.min(profiles.entries.len() - 1);
         profiles
@@ -761,6 +926,7 @@ impl EditorApp {
                     });
                 }
             }
+            session.consume_view_event();
             if matches!(session.feedback, Feedback::Failed) && !waiting {
                 // The client explained the failure. Keep that over a generic exit status.
                 self.playtest.running = None;
@@ -993,6 +1159,20 @@ impl EditorApp {
         if let Some(action) = modal.inner {
             match dialog.save(&mut self.settings) {
                 Ok(()) => {
+                    if let Some(session) = self
+                        .playtest
+                        .running
+                        .as_mut()
+                        .and_then(|r| r.session.as_mut())
+                        && session.project == dialog.path
+                        && let Some(profile) = dialog
+                            .profiles
+                            .entries
+                            .iter()
+                            .find(|p| p.name == session.profile.name)
+                    {
+                        session.set_view_enabled(ctx, profile.show_viewport);
+                    }
                     if action == Choice::Run {
                         if self.panel == Some(Panel::Project) {
                             self.show_panel(None);

@@ -58,9 +58,10 @@
   "\"Out-of-bounds\" policy": "This option allows to define which IntGrid value should be returned when this rule inspects cells outside of layer bounds.\nThe default setting prevent rules from working on level edges if they are checking for layer values outside of level bounds.",
   "__info__": {
     "playtestProfileName": "Give each profile a unique name, such as Single level or Full world. Duplicate a profile to try other arguments. Save to use the selected profile for this project on this computer.",
-    "playtestProgram": "Choose the game to launch. If the project uses a preset, selecting a compatible client fills blank arguments. Existing arguments are kept.",
+    "playtestViewport": "Requires a compatible client and **{file}**. Show the camera frame and player on launch, reload, window resize or focus change. Returning to the editor brings an off-screen view into sight without changing zoom. Movement alone does not refresh it.",
+    "playtestProgram": "Choose the game to launch. Selecting a matching client fills blank arguments and replaces the old single-level example. Custom options are kept.",
     "playtestDirectory": "Leave blank to use the folder containing the .ldtk file. Relative paths start there.",
-    "playtestArguments": "**{level}**\tLevel identifier\\n**{levelUid}**\tNumeric level UID\\n**{project}**\tProject file path\\n**{projectDir}**\tProject folder\\n**{playtestFile}**\tLive reload file\\n**{x}**\tPixels from the left\\n**{y}**\tPixels from the top\\nPass x and y. (-1, -1) uses the default spawn.\\nDouble-quote arguments with spaces.\\nF5 reloads the same level at the chosen point or the default spawn.",
+    "playtestArguments": "**--**\tEnd of Godot options\\n**--play**\tRead the playtest file\\n**{file}**\tPlaytest file path\\nThe file includes the project, level and spawn point.\\nF5 reloads the same level at the chosen point or the default spawn.",
     "projectCheckProgram": "Choose a program to check the saved project. Clear this field and save to remove the local checker.",
     "projectCheckArguments": "**{project}**\tSaved project file path\\n**{projectDir}**\tProject folder\\n**{report}**\tJSON report path\\nUse the report to locate issues in the editor. Without it, the exit code determines success.\\nDouble-quote arguments with spaces.",
     "exportLevelBg": "Include the level background color or image in exported PNGs.",

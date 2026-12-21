@@ -1654,6 +1654,7 @@ impl EditorApp {
                 );
                 entity_inspector::remember_canvas(ctx, rect);
                 if self.project.is_some() {
+                    self.position_playtest_view(ctx, rect);
                     self.canvas_input(ctx, rect, &response);
                     self.update_world_hover(ctx, rect, response.hovered());
                 }
@@ -1665,6 +1666,7 @@ impl EditorApp {
                 if self.project.is_some() {
                     if let Some(key) = self.selected {
                         self.draw_project_canvas(ctx, ui.painter(), rect, key);
+                        self.draw_playtest_view(ui.painter(), rect, key);
                         self.draw_rule_hover(ctx, ui.painter(), rect, key);
                         self.draw_perlin_preview(ctx, ui.painter(), rect, key);
                         self.draw_world_selection(ui, rect);
@@ -1788,6 +1790,7 @@ impl eframe::App for EditorApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if self.project.is_some() && input.events.contains(&egui::Event::WindowFocused(true)) {
             self.refresh_command_trust();
+            self.request_playtest_view();
         }
         panels::source_colors::capture_color_clipboard(ctx, input);
         self.capture_clipboard_preview(ctx, input);
