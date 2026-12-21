@@ -35,9 +35,11 @@ def verify(godot, project, label, tile_count=2, health=25, multi_world=False, ov
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--godot", default="godot", help="Godot executable (default: godot on PATH)")
+    parser.add_argument("--godot", default=os.environ.get("GODOT", "godot"), help="Godot 4.8 stable executable (default: GODOT or godot on PATH)")
     args = parser.parse_args()
     version = subprocess.check_output([args.godot, "--version"], text=True).strip()
+    if version.split(".")[:3] != ["4", "8", "stable"]:
+        parser.error(f"Godot 4.8 stable required, found {version}")
     print(version)
     LOGS.mkdir(parents=True, exist_ok=True)
     (LOGS / "results.json").unlink(missing_ok=True)

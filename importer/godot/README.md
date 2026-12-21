@@ -4,6 +4,8 @@
 
 ## 安装到游戏
 
+目标工程和编辑器均使用 **Godot 4.8 stable**。其他版本不会注册地图导入器。
+
 1. 将这里的 **`addons/ldtk-importer/` 整个文件夹**复制到游戏的 `addons/` 下。目标为 `res://addons/ldtk-importer/plugin.cfg`。Godot 项目根目录是 `project.godot` 所在目录。
 2. 在 Godot 的「项目 → 项目设置 → 插件」启用 **LDTK**。
 3. **每个 `.ldtk` 工程单独使用一个目录**，将图集 PNG、背景图片及需要的外部 `.ldtkl` 一起放入，保持相对路径，例如 `res://maps/forest/world.ldtk`。同一工程内可以有多个关卡；不同工程不要共用生成的 `levels/` 和 `tilesets/` 目录，否则同名资源可能被覆盖。推荐直接在 LevelEditor 中编辑这份地图。
@@ -36,7 +38,7 @@ func _ready() -> void:
 
 ## 打开横版演示
 
-在仓库根目录执行，确保已安装的 Godot 可以通过 `godot` 命令调用。
+在仓库根目录执行。演示和测试默认调用 PATH 中的 `godot`，也可以将 `GODOT` 设为 4.8 stable 可执行文件的绝对路径。
 
 ```sh
 just demo-godot
@@ -64,7 +66,7 @@ python3 importer/godot/tests/run.py --godot /Applications/Godot.app/Contents/Mac
 
 ## 兼容范围
 
-本次验收目标为本机 Godot **4.7.2.stable.official.ed1daf0bf**，测试地图格式为 LDtk **1.5.3 / 1.5.4**。其他 Godot 版本、全部官方样例及每项高级导入选项尚未进行穷尽验证。Godot 3 不提供本插件使用的 `TileMapLayer`。
+已在 Linux x86_64 上使用 Godot **4.8.stable.official.6b1d9928d** 验证 LDtk **1.5.3 / 1.5.4** 地图。测试覆盖仓库内的最小地图和横版演示，未逐项验证全部官方样例和高级导入选项。
 
 测试图集使用 PNG；Aseprite 和编辑器内置图集不能据此视为已支持。先将游戏图集准备为 Godot 能加载的图片资源。
 
@@ -72,6 +74,6 @@ python3 importer/godot/tests/run.py --godot /Applications/Godot.app/Contents/Mac
 
 多世界当前保存为一个总场景；单独生成各关卡的 `levels/` 文件仅在单世界路径实现。多世界内的实体字段、关卡节点与原始世界顺序已经纳入检查。
 
-非空值和空的本地枚举数组在 Post-Import 阶段保留上游 `Array[String]` 类型。实测 Godot 4.7.2 的二进制场景重载会丢失字典内嵌数组的类型标记（值不变）；运行时给自己的强类型数组赋值时，可使用其 `assign()` 方法。这是独立最小 PackedScene 测试确认的引擎序列化行为。
+非空和空的本地枚举数组在 Post-Import 阶段均保留 `Array[String]` 类型。实测 Godot 4.8 重新加载二进制场景时，字典内嵌数组的值保持不变，但数组类型标记会丢失。运行时给自己的强类型数组赋值时，可使用其 `assign()` 方法。
 
 来源、许可证和本地改动见 [UPSTREAM.md](UPSTREAM.md)。实际检查、修复依据与保留限制见 [VALIDATION.md](VALIDATION.md)。

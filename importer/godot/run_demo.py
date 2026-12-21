@@ -2,6 +2,7 @@
 """Open the bundled LDtk platformer in an independent Godot demo project."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,9 +21,12 @@ def write_if_changed(path, contents):
 
 
 def main():
-    godot = shutil.which("godot")
+    godot = shutil.which(os.environ.get("GODOT", "godot"))
     if godot is None:
-        sys.exit("Godot command not found. Add your installed Godot executable to PATH.")
+        sys.exit("Godot 4.8 stable not found. Set GODOT or add it to PATH.")
+    version = subprocess.check_output([godot, "--version"], text=True).strip()
+    if version.split(".")[:3] != ["4", "8", "stable"]:
+        sys.exit(f"Godot 4.8 stable required, found {version}")
 
     samples = REPO / "examples/original"
     maps = PROJECT / "maps"
@@ -46,7 +50,7 @@ def main():
 [application]
 config/name="LevelEditor - LDtk Platformer Preview"
 run/main_scene="res://demo.tscn"
-config/features=PackedStringArray("4.3", "GL Compatibility")
+config/features=PackedStringArray("4.8", "GL Compatibility")
 
 [display]
 window/size/viewport_width=960

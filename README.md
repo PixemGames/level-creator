@@ -247,7 +247,7 @@ MCP 保存使用工程的备份设置，范围为 LDtk 项目文档及其外部�
 
 配套 Godot 插件在 [`importer/godot/`](importer/godot/README.md)，与 Rust 编辑器在同一仓库独立维护。将其 `addons/ldtk-importer/` 复制到游戏的 `addons/` 并启用插件后，Godot 可把 `.ldtk` 导入为场景和 `TileMapLayer`；实体与碰撞通过游戏自己的导入后脚本适配。
 
-打开本仓库的 LDtk 横版地图演示，或运行最小地图的导入检查。命令使用已安装的 Godot。
+横版演示、地图导入插件和验证工程仅支持 **Godot 4.8 stable**。命令默认调用 PATH 中的 `godot`，也可通过 `GODOT` 指定引擎路径。
 
 ```sh
 just demo-godot

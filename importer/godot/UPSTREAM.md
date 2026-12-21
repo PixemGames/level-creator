@@ -10,6 +10,7 @@ The upstream plugin name, author, node classes, install path and Post-Import int
 
 ## Local changes
 
+- `plugin.gd` and `plugin.cfg` target Godot 4.8 stable. The editor registers the importer only on this version.
 - `src/util/field-util.gd`: convert array elements using the same parser as scalar fields, preserving nullable Color/Point/Tile/EntityRef values and integer element types; retain upstream `Array[String]` for non-null and empty local-enum arrays.
 - `ldtk-importer.gd`: free temporary source and imported node trees after packing; complete reference cleanup for multi-world imports; register generated level resource UIDs.
 - `src/world.gd`: preserve the input world order instead of accessing a nonexistent world `depth` property; assign generated nodes to the packed multi-world scene so levels are not silently omitted.
