@@ -83,8 +83,10 @@ fn playtest_revision_is_checked_on_start_reload_and_project_check() {
 fn abyss_picker_fills_only_blank_arguments_for_compatible_local_packages() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("策划 project");
-    std::fs::create_dir(&root).unwrap();
-    let project = root.join("abyss.ldtk");
+    // Keep abyss.playtest.json and Abyss.playtest.json distinct on case-insensitive volumes.
+    let levels = root.join("levels");
+    std::fs::create_dir_all(&levels).unwrap();
+    let project = levels.join("abyss.ldtk");
     let client = root.join("Abyss.playtest.json");
     let mut p = profile(root.join("Abyss.exe").to_str().unwrap(), "");
     p.fill_package_arguments(&project, false);
