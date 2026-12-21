@@ -80,6 +80,62 @@ fn playtest_revision_is_checked_on_start_reload_and_project_check() {
 }
 
 #[test]
+fn abyss_picker_fills_only_blank_arguments_for_compatible_local_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("策划 project");
+    std::fs::create_dir(&root).unwrap();
+    let project = root.join("abyss.ldtk");
+    let client = root.join("Abyss.playtest.json");
+    let mut p = profile(root.join("Abyss.exe").to_str().unwrap(), "");
+    p.fill_package_arguments(&project, false);
+    assert!(p.arguments.is_empty());
+    std::fs::write(
+        project.with_extension("playtest.json"),
+        r#"{"version":1,"client":"Abyss","minRevision":2,"arguments":"from project"}"#,
+    )
+    .unwrap();
+    for bad in [None, Some(1)] {
+        if let Some(revision) = bad {
+            std::fs::write(
+                &client,
+                json!({"version":1,"client":"Abyss","revision":revision}).to_string(),
+            )
+            .unwrap();
+        }
+        p.fill_package_arguments(&project, false);
+        assert!(p.arguments.is_empty());
+    }
+    std::fs::write(&client, r#"{"version":1,"client":"Abyss","revision":2}"#).unwrap();
+    let level = json!({"identifier":"camp"});
+    for name in ["Abyss.exe", "Abyss.app", "Abyss.app/Contents/MacOS/Abyss"] {
+        let mut p = profile(root.join(name).to_str().unwrap(), "  ");
+        p.fill_package_arguments(&project, false);
+        assert_eq!(p.arguments, "-- --playtest {playtestFile}");
+        let launch = p.prepare(&project, Some(&level), None, None).unwrap();
+        assert_eq!(
+            launch.command.get_args().last(),
+            Some(launch.session.unwrap().path().as_os_str())
+        );
+        p.arguments = "-- --playtest {playtestFile} --world --quest Q_LENS".into();
+        let custom = p.arguments.clone();
+        p.fill_package_arguments(&project, false);
+        assert_eq!(p.arguments, custom);
+        p.arguments.clear();
+        p.fill_package_arguments(&project, true);
+        assert_eq!(
+            p.arguments,
+            "--headless -- --check-project {project} --report {report}"
+        );
+        assert!(p.prepare_check(&project, &root.join("report.json")).is_ok());
+    }
+    for name in ["other.exe", "Abyss.cmd", "launcher"] {
+        let mut p = profile(root.join(name).to_str().unwrap(), "");
+        p.fill_package_arguments(&project, true);
+        assert!(p.arguments.is_empty());
+    }
+}
+
+#[test]
 fn templates_preserve_arguments_and_do_not_expand_inserted_values() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("游戏 {level}");
@@ -111,7 +167,7 @@ fn templates_preserve_arguments_and_do_not_expand_inserted_values() {
 }
 
 #[test]
-fn play_from_here_preserves_zero_and_clears_the_point_on_normal_reload() {
+fn play_from_here_keeps_the_point_only_for_live_reloads_of_that_level() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("project.ldtk");
     let level = json!({"identifier":"Room", "uid":3});
@@ -148,7 +204,61 @@ fn play_from_here_preserves_zero_and_clears_the_point_on_normal_reload() {
         .unwrap();
     next.publish().unwrap();
     assert_eq!(next.path(), live.path());
+    assert_eq!(read()["position"], json!([0, 37]));
+    let prepare = |target: &Value, previous: Option<&Session>, point| {
+        p.prepare(&path, Some(target), previous, point)
+            .unwrap()
+            .session
+            .unwrap()
+    };
+    let moved = prepare(&level, Some(&next), Some([42, 0]));
+    let again = prepare(&level, Some(&moved), None);
+    again.publish().unwrap();
+    assert_eq!(read()["position"], json!([42, 0]));
+
+    let other = json!({"identifier":"Other", "uid":4});
+    let switched = prepare(&other, Some(&again), None);
+    switched.publish().unwrap();
     assert!(read().get("position").is_none());
+    assert_eq!(prepare(&level, Some(&switched), None).point, None);
+    let fresh = prepare(&level, None, None);
+    assert_eq!(fresh.point, None);
+    assert_eq!(prepare(&level, Some(&fresh), None).point, None);
+}
+
+#[test]
+fn point_tracks_level_identity_not_an_old_name_or_reused_uid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project.ldtk");
+    let p = profile("client", "--playtest {playtestFile}");
+    let reload = |from: Value, to: Value| {
+        let first = p.prepare(&path, Some(&from), None, Some([0, 0])).unwrap();
+        p.prepare(&path, Some(&to), first.session.as_ref(), None)
+            .unwrap()
+            .session
+            .unwrap()
+            .point
+    };
+    let room = json!({"identifier":"Room","uid":7,"iid":"a"});
+    assert_eq!(
+        reload(
+            room.clone(),
+            json!({"identifier":"Renamed","uid":7,"iid":"a"})
+        ),
+        Some([0, 0])
+    );
+    assert_eq!(
+        reload(room, json!({"identifier":"Room","uid":7,"iid":"b"})),
+        None
+    );
+    assert_eq!(
+        reload(json!({"identifier":"A"}), json!({"identifier":"A"})),
+        Some([0, 0])
+    );
+    assert_eq!(
+        reload(json!({"identifier":"A"}), json!({"identifier":"B"})),
+        None
+    );
 }
 
 #[test]
@@ -343,7 +453,8 @@ fn reload_publishes_only_after_save_and_reuses_one_child() {
         echo started >> count
         for i in $(seq 1 200); do
             if grep -q '"revision":2' "$1"; then
-                grep -q EditedLevel "$1" && grep -q EditedLevel "$2"
+                grep -q EditedLevel "$1" && grep -q EditedLevel "$2" &&
+                    grep -Fq '"position":[0,37]' "$1"
                 exit $?
             fi
             sleep .02
@@ -356,7 +467,7 @@ fn reload_publishes_only_after_save_and_reuses_one_child() {
         dir.path(),
         profile("/bin/sh", "client.sh {playtestFile} {project}"),
     );
-    app.request_playtest(&ctx);
+    app.request_playtest_at(&ctx, Some([0, 37]));
     let file = app
         .playtest
         .running
@@ -579,6 +690,66 @@ fn project_check_resolves_paths_without_playtest_state() {
             .prepare_check(&path, &output)
             .is_err()
     );
+}
+
+#[test]
+fn playtest_and_checker_show_localized_help_for_each_field() {
+    for (check, expected) in [
+        (
+            false,
+            &["不同名称", "Abyss.exe", "工程文件所在", "--world"][..],
+        ),
+        (true, &["检查已保存", "工程文件所在", "--report"][..]),
+    ] {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        locale::set(&ctx, locale::Language::SimplifiedChinese);
+        ctx.style_mut(|style| style.interaction.tooltip_delay = 0.);
+        let mut profile = Profile::default();
+        let mut time = 0.;
+        let mut draw = |pos| {
+            time += 0.25;
+            ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800., 600.),
+                    )),
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(600.);
+                        profile.fields(ui, Path::new("sample.ldtk"), check);
+                    });
+                },
+            )
+        };
+        let output = draw(egui::Pos2::ZERO);
+        let badges: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "?" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(badges.len(), expected.len());
+        for (pos, text) in badges.into_iter().zip(expected) {
+            for _ in 0..4 {
+                draw(pos);
+            }
+            assert!(
+                draw(pos).shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text().contains(text))),
+                "missing help for {text}"
+            );
+        }
+    }
 }
 
 #[test]

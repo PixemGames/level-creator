@@ -111,7 +111,10 @@ struct Launch {
 
 // Opt-in, data-only package contract. Never resolve a path or launch a
 // program supplied by the project. Command-line wrappers check at runtime.
-fn check_playtest_revision(project: &Path, executable: &Path) -> Result<(), &'static str> {
+fn checked_playtest_client(
+    project: &Path,
+    executable: &Path,
+) -> Result<Option<String>, &'static str> {
     const PROJECT: &str = "Invalid project playtest manifest. Check the .playtest.json file.";
     const CLIENT: &str = "Missing or invalid client manifest. Extract the whole playtest package.";
     fn read(path: &Path) -> Option<Value> {
@@ -123,7 +126,7 @@ fn check_playtest_revision(project: &Path, executable: &Path) -> Result<(), &'st
     }
     let file = project.with_extension("playtest.json");
     if !file.try_exists().map_err(|_| PROJECT)? {
-        return Ok(());
+        return Ok(None);
     }
     let required = read(&file).ok_or(PROJECT)?;
     let name = required["client"]
@@ -144,7 +147,7 @@ fn check_playtest_revision(project: &Path, executable: &Path) -> Result<(), &'st
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case(name))
     {
-        return Ok(());
+        return Ok(None);
     }
     let info = read(&package.with_extension("playtest.json")).ok_or(CLIENT)?;
     let revision = info["revision"].as_u64().ok_or(CLIENT)?;
@@ -157,7 +160,7 @@ fn check_playtest_revision(project: &Path, executable: &Path) -> Result<(), &'st
             "This project requires a newer playtest client. Close it and update the whole package.",
         );
     }
-    Ok(())
+    Ok(Some(name.to_owned()))
 }
 
 // Only a profile using {playtestFile} opts in. The game reads data, never commands.
@@ -168,11 +171,26 @@ struct Session {
     revision: u64,
     feedback: Feedback,
     level: String,
+    iid: Option<String>,
     uid: Option<i64>,
     point: Option<[i32; 2]>,
 }
 
 impl Session {
+    // A rename keeps the same level. Never transfer a click to a different
+    // level (including a deleted level recreated with the same name).
+    fn matches_level(&self, level: &Value) -> bool {
+        let iid = level["iid"].as_str();
+        let uid = level["uid"].as_i64();
+        if self.iid.is_some() || iid.is_some() {
+            self.iid.as_deref() == iid
+        } else if self.uid.is_some() || uid.is_some() {
+            self.uid == uid
+        } else {
+            level["identifier"] == self.level
+        }
+    }
+
     fn path(&self) -> PathBuf {
         self.folder.path().join("playtest.json")
     }
@@ -254,24 +272,63 @@ impl Playtest {
 }
 
 impl Profile {
+    // Only the local program picker opts in. Neither manifest can supply
+    // command-line arguments, and manual edits (including clearing) stick.
+    fn fill_package_arguments(&mut self, path: &Path, check: bool) {
+        let program = Path::new(&self.program);
+        if !self.arguments.trim().is_empty()
+            || !program.is_absolute()
+            || !(program.ends_with("Abyss.exe")
+                || program.ends_with("Abyss.app")
+                || program.ends_with("Abyss.app/Contents/MacOS/Abyss"))
+            || !matches!(checked_playtest_client(path, program), Ok(Some(name)) if name == "Abyss")
+        {
+            return;
+        }
+        self.arguments = if check {
+            "--headless -- --check-project {project} --report {report}"
+        } else {
+            "-- --playtest {playtestFile}"
+        }
+        .into();
+    }
+
     fn fields(&mut self, ui: &mut egui::Ui, path: &Path, check: bool) {
+        let mut picked_program = false;
         let label_width = controls::PROPERTY_LABEL_WIDTH.min(ui.available_width() * 0.38);
-        for (label, value, hint, browse) in [
-            ("Profile name", &mut self.name, "", None),
+        for (label, help, value, hint, browse) in [
+            (
+                "Profile name",
+                "playtestProfileName",
+                &mut self.name,
+                "",
+                None,
+            ),
             (
                 "Program",
+                if check {
+                    "projectCheckProgram"
+                } else {
+                    "playtestProgram"
+                },
                 &mut self.program,
                 "Executable path or command",
                 Some(Browse::Program),
             ),
             (
                 "Working directory",
+                "playtestDirectory",
                 &mut self.directory,
                 "Project directory",
                 Some(Browse::Directory),
             ),
             (
                 "Arguments",
+                if check {
+                    "projectCheckArguments"
+                } else {
+                    "playtestArguments"
+                },
                 &mut self.arguments,
                 if check {
                     "{project} {report}"
@@ -284,7 +341,7 @@ impl Profile {
             if check && label == "Profile name" {
                 continue;
             }
-            controls::form_row(ui, label, None, label_width, |ui| {
+            controls::form_row(ui, label, help, label_width, |ui| {
                 let mut width = ui.available_width();
                 if browse.is_some() {
                     width -= controls::FORM_ICON_SIZE + ui.spacing().item_spacing.x;
@@ -324,9 +381,13 @@ impl Profile {
                     };
                     if let Some(file) = file {
                         *value = file.to_string_lossy().into_owned();
+                        picked_program |= matches!(kind, Browse::Program);
                     }
                 }
             });
+        }
+        if picked_program {
+            self.fill_package_arguments(path, check);
         }
     }
 
@@ -367,6 +428,16 @@ impl Profile {
             return Err("Close the running playtest before switching projects or profiles.");
         }
         let live = args.iter().any(|s| s.contains("{playtestFile}"));
+        // F5 and the toolbar both reload the running session. A new "Play
+        // from here" click replaces its point, including at pixel (0, 0).
+        let point = point.or_else(|| {
+            let last = previous?;
+            if last.matches_level(level?) {
+                last.point
+            } else {
+                None
+            }
+        });
         if report.is_some()
             && args.iter().any(|s| {
                 ["{playtestFile}", "{level}", "{levelUid}", "{x}", "{y}"]
@@ -405,13 +476,14 @@ impl Profile {
                 profile: self.clone(),
                 project: path.into(),
                 level: id.into(),
+                iid: level.and_then(|v| v["iid"].as_str()).map(str::to_owned),
                 uid: level.and_then(|v| v["uid"].as_i64()),
                 point,
             })
         } else {
             None
         };
-        // No click means the game's normal spawn. Pixel (0, 0) is a valid click.
+        // The normal spawn uses the command-line sentinel and no JSON position.
         let [x, y] = point.unwrap_or([-1, -1]);
         let tokens = [
             ("x", x.to_string().into()),
@@ -480,7 +552,7 @@ impl Profile {
         } else {
             executable
         };
-        check_playtest_revision(path, &executable)?;
+        checked_playtest_client(path, &executable)?;
         let mut command = Command::new(&executable);
         #[cfg(target_os = "macos")]
         if executable.extension().is_some_and(|ext| ext == "app") {

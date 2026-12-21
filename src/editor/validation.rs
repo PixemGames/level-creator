@@ -16,7 +16,36 @@ fn fields(item: &Value) -> Value {
         .into()
 }
 
-// Keep stable IDs, logical fields and geometry, not render caches or tile arrays.
+// Hash authored visual values in drawing order. Keep the change report small
+// and ignore auto-generated tiles and editor-only cell metadata.
+fn artwork_fingerprint(level: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut art = Sha256::new();
+    serde_json::to_writer(&mut art, &level["bgRelPath"]).expect("hash background");
+    for layer in level["layerInstances"].as_array().into_iter().flatten() {
+        if layer["__type"] != "Tiles" && layer["__tilesetDefUid"].is_null() {
+            continue;
+        }
+        serde_json::to_writer(
+            &mut art,
+            &(
+                &layer["iid"],
+                &layer["__identifier"],
+                &layer["__tilesetDefUid"],
+                &layer["__tilesetRelPath"],
+                &layer["overrideTilesetUid"],
+                &layer["__opacity"],
+            ),
+        )
+        .expect("hash tile layer");
+        for tile in layer["gridTiles"].as_array().into_iter().flatten() {
+            serde_json::to_writer(&mut art, &(&tile["px"], &tile["t"], &tile["f"], &tile["a"]))
+                .expect("hash tile");
+        }
+    }
+    format!("{:x}", art.finalize())
+}
+
 fn snapshot<'a>(levels: impl IntoIterator<Item = &'a Value>) -> Value {
     use sha2::{Digest, Sha256};
     let mut result = serde_json::Map::new();
@@ -53,6 +82,7 @@ fn snapshot<'a>(levels: impl IntoIterator<Item = &'a Value>) -> Value {
                 "world": [level["worldX"],level["worldY"],level["worldDepth"],level["pxWid"],level["pxHei"]],
                 "fields": fields(level),
                 "entities": entities,
+                "art": artwork_fingerprint(level),
                 "grid": format!("{:x}",grid.finalize())
             }),
         );
@@ -600,6 +630,39 @@ mod tests {
         assert_ne!(moved, removed);
         level["layerInstances"][0]["intGridCsv"][0] = 1.into();
         assert_ne!(removed, snapshot([&level]));
+    }
+
+    #[test]
+    fn impact_tracks_authored_art_without_copying_tiles_or_render_caches() {
+        let level = serde_json::json!({
+            "iid":"l","identifier":"Camp","bgRelPath":"../art/backgrounds/camp.png",
+            "layerInstances":[{"iid":"layer","__type":"Tiles","__identifier":"Decorations",
+                "__opacity":1,"__tilesetDefUid":3,"overrideTilesetUid":null,
+                "gridTiles":[{"px":[0,24],"f":0,"t":3,"a":1,"d":[0]}]}]
+        });
+        let before = snapshot([&level]);
+        assert!(before["l"]["art"].is_string());
+        assert!(!before.to_string().contains("gridTiles"));
+        for (pointer, value) in [
+            ("/bgRelPath", Value::Null),
+            ("/layerInstances/0/__opacity", 0.5.into()),
+            ("/layerInstances/0/overrideTilesetUid", 9.into()),
+            ("/layerInstances/0/gridTiles/0/px/0", 24.into()),
+            ("/layerInstances/0/gridTiles/0/f", 1.into()),
+            ("/layerInstances/0/gridTiles/0/t", 5.into()),
+            ("/layerInstances/0/gridTiles/0/a", 0.4.into()),
+            ("/layerInstances/0/gridTiles", serde_json::json!([])),
+        ] {
+            let mut next = level.clone();
+            *next.pointer_mut(pointer).unwrap() = value;
+            let after = snapshot([&next]);
+            assert_ne!(before["l"]["art"], after["l"]["art"], "{pointer}");
+            assert_eq!(before["l"]["grid"], after["l"]["grid"]);
+        }
+        let mut cached = level;
+        cached["layerInstances"][0]["gridTiles"][0]["d"] = serde_json::json!([99]);
+        cached["layerInstances"][0]["autoLayerTiles"] = serde_json::json!([{"t":1}]);
+        assert_eq!(before, snapshot([&cached]));
     }
 
     #[test]
