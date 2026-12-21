@@ -634,6 +634,31 @@ mod tests {
     }
 
     #[test]
+    fn editor_wait_and_handshake_errors_keep_distinct_diagnostics() {
+        let zh = locale::Language::SimplifiedChinese;
+        let timeout = "Timed out waiting for the editor to exit. Update not installed.";
+        assert_eq!(zh.update_error(timeout), "等待编辑器退出超时，未安装更新。");
+        for (source, translated) in [
+            ("Editor update handshake failed", "编辑器更新连接失败"),
+            (
+                "Cannot open the editor process for updating",
+                "无法获取编辑器进程句柄",
+            ),
+            (
+                "Cannot wait for the editor process to exit",
+                "等待编辑器进程退出失败",
+            ),
+        ] {
+            let error = format!("{source}: access denied (os error 5)");
+            assert_eq!(
+                zh.update_error(&error),
+                format!("{translated}：access denied (os error 5)")
+            );
+            assert_eq!(locale::Language::English.update_error(&error), error);
+        }
+    }
+
+    #[test]
     fn helper_exit_details_follow_dialog_language_and_keep_the_os_status() {
         let ctx = egui::Context::default();
         locale::configure(&ctx, locale::Language::SimplifiedChinese);

@@ -51,6 +51,10 @@ impl Language {
             &[
                 "Update helper exited before the restart handshake ({detail})",
                 "Could not start the update helper: {detail}",
+                "Cannot open the editor process for updating: {detail}",
+                "Cannot wait for the editor process to exit: {detail}",
+                "Unexpected editor process wait status: {detail}",
+                "Editor update handshake failed: {detail}",
                 "Cannot start the local update handshake: {detail}",
                 "Cannot prepare this installation for replacement: {detail}",
                 "Cannot create update staging directory: {detail}",

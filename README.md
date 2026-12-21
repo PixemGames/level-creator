@@ -315,6 +315,8 @@ scripts/cargo run --release --example native_smoke -- examples/topdown/Typical_T
 
 源码和 Rust 发布源为 [bugs1111/LevelEditor](https://github.com/bugs1111/LevelEditor)。更新从该仓库的 Releases 获取匹配系统/架构的 Rust 包，下载后验证大小及 SHA-256。安装前处理未保存修改，复制的 Rust 更新助手负责替换、重启和失败回滚；开发目录中的 `cargo run` 不允许原地替换。
 
+Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，最多等待 120 秒。若旧版关闭后没有自动重启，再次打开时显示 `Editor did not exit`，请先保存工作并退出编辑器，再从 [Releases](https://github.com/bugs1111/LevelEditor/releases) 下载含此修复的 Windows 包，完整解压到新目录。旧版会使用自身附带的更新助手，可能需要手动升级这一次。
+
 公开 Releases 可直接检查更新。如果发布源需要身份验证，可在 `Check for updates` 窗口输入会话令牌，或由启动环境提供 `GH_TOKEN` / `GITHUB_TOKEN`。令牌需要仓库 Contents 读取权限，仅用于当前会话。
 
 发布前可随时运行 `just check`，包括工作区有未提交改动时。它通过 rustup 同步最新的 stable 工具链，在本机依次检查格式、运行 Clippy（警告即失败）、运行工作区测试和 `native_smoke` 示例测试，再编译 Release 版编辑器。GitHub 四平台构建共用这套检查。

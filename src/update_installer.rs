@@ -12,6 +12,8 @@ struct Plan {
     reopen: Option<PathBuf>,
     socket: String,
     nonce: String,
+    #[cfg(windows)]
+    editor_pid: u32,
 }
 fn path(value: &Value, name: &str) -> Result<PathBuf> {
     let path = PathBuf::from(
@@ -50,6 +52,12 @@ impl Plan {
             reopen: value["reopen"].as_str().map(PathBuf::from),
             socket,
             nonce,
+            #[cfg(windows)]
+            editor_pid: value["editor_pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|&pid| pid != 0)
+                .ok_or("Invalid editor process ID in update plan")?,
         })
     }
     fn write(&self, path: &Path) -> Result<()> {
@@ -58,7 +66,18 @@ impl Plan {
                 .ok_or("Installation paths must be valid Unicode")
                 .map(str::to_owned)
         };
-        let value = json!({"staged":text(&self.staged)?,"target":text(&self.target)?,"backup":text(&self.backup)?,"reopen":self.reopen.as_deref().map(text).transpose()?,"socket":self.socket,"nonce":self.nonce});
+        let mut value = json!({
+            "staged": text(&self.staged)?,
+            "target": text(&self.target)?,
+            "backup": text(&self.backup)?,
+            "socket": self.socket,
+            "nonce": self.nonce,
+        });
+        value["reopen"] = json!(self.reopen.as_deref().map(text).transpose()?);
+        #[cfg(windows)]
+        {
+            value["editor_pid"] = json!(self.editor_pid);
+        }
         fs::write(path, serde_json::to_vec(&value).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())
     }
@@ -117,6 +136,24 @@ fn prepare_helper(exe: &Path, work: &Path, os: &str) -> Result<PathBuf> {
     fs::copy(exe, &helper).map_err(|e| e.to_string())?;
     Ok(helper)
 }
+
+fn helper_command(exe: &Path, work: &Path) -> Result<Command> {
+    let helper = prepare_helper(exe, work, std::env::consts::OS)?;
+    let mut command = Command::new(helper);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Inheriting the installation as the working directory would keep
+        // it locked even after the editor has exited.
+        command.current_dir(work).creation_flags(0x08000000);
+    }
+    Ok(command)
+}
+
 pub(super) fn launch(prepared: &Prepared, reopen: Option<PathBuf>) -> Result<()> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let target = installed_root(&exe)?;
@@ -144,6 +181,8 @@ pub(super) fn launch(prepared: &Prepared, reopen: Option<PathBuf>) -> Result<()>
             .map_err(|e| e.to_string())?
             .to_string(),
         nonce,
+        #[cfg(windows)]
+        editor_pid: std::process::id(),
     };
     let plan_path = work.join("apply-update.json");
     // Prepare beside the installation before quitting, so permission/copy failures
@@ -156,19 +195,8 @@ pub(super) fn launch(prepared: &Prepared, reopen: Option<PathBuf>) -> Result<()>
     }
     let result = (|| {
         plan.write(&plan_path)?;
-        let helper = prepare_helper(&exe, work, std::env::consts::OS)?;
-        let mut command = Command::new(helper);
-        command
-            .arg("--apply-update")
-            .arg(&plan_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
+        let mut command = helper_command(&exe, work)?;
+        command.arg("--apply-update").arg(&plan_path);
         let mut child = command
             .spawn()
             .map_err(|e| format!("Could not start the update helper: {e}"))?;
@@ -185,8 +213,9 @@ pub(super) fn launch(prepared: &Prepared, reopen: Option<PathBuf>) -> Result<()>
                     if nonce.as_slice() != plan.nonce.as_bytes() {
                         continue;
                     }
-                    // Keep this OS socket alive until the *process* exits. Dropping an
-                    // App/viewport is not enough on Windows, where the old EXE is locked.
+                    // On Windows the nonce confirms the helper already holds
+                    // our process handle. Other platforms still wait for EOF.
+                    #[cfg(not(windows))]
                     std::mem::forget(stream);
                     return Ok(());
                 }
@@ -194,6 +223,12 @@ pub(super) fn launch(prepared: &Prepared, reopen: Option<PathBuf>) -> Result<()>
                 Err(error) => return Err(error.to_string()),
             }
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                // Failures opening the editor process happen before the nonce.
+                let diagnostic = work.join("apply-error.txt");
+                if let Ok(error) = fs::read_to_string(&diagnostic) {
+                    let _ = fs::remove_file(diagnostic);
+                    return Err(error);
+                }
                 return Err(format!(
                     "Update helper exited before the restart handshake ({status})"
                 ));
@@ -307,6 +342,33 @@ fn spawn_and_wait(exe: &Path, reopen: Option<&Path>, timeout: Duration) -> Resul
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+
+// A process can signal exit just before Windows releases its directory.
+// The same short-lived locks can affect a failed new launch during rollback.
+fn move_installation(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        let started = Instant::now();
+        loop {
+            let Err(error) = fs::rename(from, to) else {
+                return Ok(());
+            };
+            let locked = error.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                );
+            if !locked || started.elapsed() >= Duration::from_secs(30) {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    #[cfg(not(windows))]
+    fs::rename(from, to)
+}
+
 fn replace(plan: &Plan, restart: impl Fn(&Path, Option<&Path>) -> Result<()>) -> Result<()> {
     let product = validate_root(&plan.staged)?;
     validate_root(&plan.target)?;
@@ -322,30 +384,20 @@ fn replace(plan: &Plan, restart: impl Fn(&Path, Option<&Path>) -> Result<()>) ->
     {
         return Err("Update replacement paths are invalid".into());
     }
-    let started = Instant::now();
-    loop {
-        match fs::rename(&plan.target, &plan.backup) {
-            Ok(()) => break,
-            Err(error)
-                if cfg!(windows)
-                    && error.kind() == std::io::ErrorKind::PermissionDenied
-                    && started.elapsed() < Duration::from_secs(30) =>
-            {
-                std::thread::sleep(Duration::from_millis(100))
-            }
-            Err(error) => return Err(format!("Could not move the previous installation: {error}")),
-        }
-    }
-    if let Err(error) = fs::rename(&plan.staged, &plan.target) {
-        fs::rename(&plan.backup,&plan.target).map_err(|restore|format!("Could not install update ({error}); restore the previous application from {} ({restore})",plan.backup.display()))?;
+    move_installation(&plan.target, &plan.backup)
+        .map_err(|error| format!("Could not move the previous installation: {error}"))?;
+    if let Err(error) = move_installation(&plan.staged, &plan.target) {
+        move_installation(&plan.backup, &plan.target).map_err(|restore| {
+            format!("Could not install update ({error}); restore the previous application from {} ({restore})", plan.backup.display())
+        })?;
         return Err(format!(
             "Could not install update; previous installation restored: {error}"
         ));
     }
     if let Err(error) = restart(&executable(&plan.target, product), plan.reopen.as_deref()) {
-        fs::rename(&plan.target, &plan.staged)
+        move_installation(&plan.target, &plan.staged)
             .map_err(|e| format!("New executable did not start ({error}); rollback failed: {e}"))?;
-        fs::rename(&plan.backup, &plan.target).map_err(|e| {
+        move_installation(&plan.backup, &plan.target).map_err(|e| {
             format!(
                 "New executable did not start ({error}); previous application is at {}: {e}",
                 plan.backup.display()
@@ -375,26 +427,94 @@ pub fn apply_update_cli() -> Option<Result<()>> {
     }
     Some(result)
 }
-fn run_plan(path: &Path) -> Result<()> {
-    let plan = Plan::read(path)?;
+
+const EXIT_TIMEOUT: &str = "Timed out waiting for the editor to exit. Update not installed.";
+
+#[cfg(windows)]
+mod windows_exit {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+
+    pub(super) fn open(pid: u32) -> Result<OwnedHandle> {
+        // SAFETY: OpenProcess takes only scalar inputs. A non-null result
+        // transfers one non-inheritable, wait-only handle to OwnedHandle.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            return Err(format!(
+                "Cannot open the editor process for updating: {error}"
+            ));
+        }
+        // SAFETY: this is the only owner of the successful OpenProcess result.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    pub(super) fn wait(editor: &OwnedHandle, timeout: Duration) -> Result<()> {
+        let millis = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: the borrowed handle stays open throughout the wait.
+        match unsafe { WaitForSingleObject(editor.as_raw_handle(), millis) } {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err(EXIT_TIMEOUT.into()),
+            WAIT_FAILED => {
+                let error = std::io::Error::last_os_error();
+                Err(format!(
+                    "Cannot wait for the editor process to exit: {error}"
+                ))
+            }
+            status => Err(format!("Unexpected editor process wait status: {status}")),
+        }
+    }
+}
+
+fn wait_for_editor(plan: &Plan) -> Result<()> {
+    // Pin the live process before telling the editor it can quit. A later
+    // OpenProcess could race exit or attach to a recycled PID.
+    #[cfg(windows)]
+    let editor = windows_exit::open(plan.editor_pid)?;
     let address = plan
         .socket
         .parse()
         .map_err(|_| "Invalid handshake address".to_owned())?;
+    let handshake_error = |e| format!("Editor update handshake failed: {e}");
     let mut stream =
-        TcpStream::connect_timeout(&address, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        TcpStream::connect_timeout(&address, Duration::from_secs(10)).map_err(handshake_error)?;
     stream
         .write_all(plan.nonce.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
-        .map_err(|e| e.to_string())?;
-    let mut byte = [0];
-    match stream.read(&mut byte) {
-        Ok(0) => {}
-        Ok(_) => return Err("Invalid parent-process handshake".into()),
-        Err(_) => return Err("Editor did not exit; update was not installed".into()),
+        .map_err(handshake_error)?;
+    let timeout = Duration::from_secs(120);
+    #[cfg(windows)]
+    {
+        drop(stream);
+        windows_exit::wait(&editor, timeout)
     }
+    #[cfg(not(windows))]
+    {
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(handshake_error)?;
+        match stream.read(&mut [0]) {
+            Ok(0) => Ok(()),
+            Ok(_) => Err("Invalid parent-process handshake".into()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Err(EXIT_TIMEOUT.into())
+            }
+            Err(e) => Err(handshake_error(e)),
+        }
+    }
+}
+
+fn run_plan(path: &Path) -> Result<()> {
+    let plan = Plan::read(path)?;
+    wait_for_editor(&plan)?;
     let result = replace(&plan, spawn_editor);
     if let Err(error) = &result {
         let mut error = error.clone();
@@ -458,16 +578,25 @@ mod tests {
         fs::write(binary, bytes).unwrap();
         fs::write(marker, json!({"product": product, "layout": 1}).to_string()).unwrap();
     }
+    fn test_plan(dir: &Path) -> Plan {
+        Plan {
+            staged: dir.join("stage"),
+            target: dir.join("installed"),
+            backup: dir.join("backup"),
+            reopen: None,
+            socket: "127.0.0.1:1".into(),
+            nonce: "0".repeat(64),
+            #[cfg(windows)]
+            editor_pid: std::process::id(),
+        }
+    }
+
     #[test]
     fn replacement_restarts_the_new_executable_and_removes_only_its_backup() {
         let dir = tempfile::tempdir().unwrap();
         let plan = Plan {
-            staged: dir.path().join("stage"),
-            target: dir.path().join("installed"),
-            backup: dir.path().join("backup"),
             reopen: Some(dir.path().join("my project.ldtk")),
-            socket: "127.0.0.1:1".into(),
-            nonce: "0".repeat(64),
+            ..test_plan(dir.path())
         };
         package(&plan.target, b"old");
         package(&plan.staged, b"new");
@@ -483,14 +612,7 @@ mod tests {
     #[test]
     fn restart_failure_restores_the_previous_installation() {
         let dir = tempfile::tempdir().unwrap();
-        let plan = Plan {
-            staged: dir.path().join("stage"),
-            target: dir.path().join("installed"),
-            backup: dir.path().join("backup"),
-            reopen: None,
-            socket: "127.0.0.1:1".into(),
-            nonce: "0".repeat(64),
-        };
+        let plan = test_plan(dir.path());
         package_with_product(&plan.target, b"old", LEGACY_PRODUCT);
         package(&plan.staged, b"new");
         assert!(
@@ -535,6 +657,40 @@ mod tests {
             b"existing application"
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn waiting_for_a_live_editor_times_out_without_treating_it_as_an_exit() {
+        let editor = windows_exit::open(std::process::id()).unwrap();
+        let timeout = windows_exit::wait(&editor, Duration::ZERO).unwrap_err();
+        assert!(timeout.contains("Timed out waiting for the editor to exit"));
+        let error = windows_exit::open(0).unwrap_err();
+        assert!(error.starts_with("Cannot open the editor process for updating: "));
+        assert!(error.contains("os error"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_editor_pid_cannot_authorize_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.json");
+        for pid in [Value::Null, json!(0), json!(1u64 << 32), json!(-1)] {
+            let value = json!({
+                "target": dir.path(), "backup": dir.path(), "staged": dir.path(),
+                "socket": "127.0.0.1:1", "nonce": "a".repeat(64), "editor_pid": pid,
+            });
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(matches!(Plan::read(&path), Err(e) if e.contains("Invalid editor process ID")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fixture_running_editor() {
+        if std::env::var_os("LDTK_TEST_WAIT_FOR_EXIT").is_some() {
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        }
+    }
+
     #[test]
     fn fixture_helper_child() {
         if let Some(path) = std::env::var_os("LDTK_UPDATE_FIXTURE_PLAN") {
@@ -602,16 +758,40 @@ mod tests {
             );
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn rollback_waits_for_windows_to_release_the_new_directory() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let plan = test_plan(dir.path());
+        package(&plan.target, b"old");
+        package(&plan.staged, b"new");
+        let error = replace(&plan, |exe, _| {
+            // Windows may retain an open directory handle briefly after exit.
+            let directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS
+                .share_mode(0)
+                .open(exe.parent().unwrap())
+                .unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                drop(directory);
+            });
+            Err("fixture startup failed".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("Previous installation restored"), "{error}");
+        assert_eq!(fs::read(executable(&plan.target, PRODUCT)).unwrap(), b"old");
+        assert!(!plan.backup.exists());
+    }
+
     #[test]
     fn an_immediately_exiting_updated_process_is_not_accepted_as_a_successful_restart() {
         let dir = tempfile::tempdir().unwrap();
         let plan = Plan {
-            staged: dir.path().join("stage"),
-            target: dir.path().join("installed"),
-            backup: dir.path().join("backup"),
             reopen: Some(PathBuf::from("fixture_exits_without_a_ready_frame")),
-            socket: "127.0.0.1:1".into(),
-            nonce: "0".repeat(64),
+            ..test_plan(dir.path())
         };
         package(&plan.target, b"old installation");
         package(&plan.staged, b"new");
@@ -624,7 +804,11 @@ mod tests {
             spawn_and_wait(exe, reopen, Duration::from_secs(5))
         })
         .unwrap_err();
-        assert!(error.contains("exited before its first successful frame"));
+        assert!(
+            error.contains("exited before its first successful frame"),
+            "{error}"
+        );
+        assert!(error.contains("Previous installation restored"), "{error}");
         assert_eq!(
             fs::read(executable(&plan.target, PRODUCT)).unwrap(),
             b"old installation"
@@ -632,7 +816,7 @@ mod tests {
         assert!(!plan.backup.exists());
     }
     #[test]
-    fn update_helper_waits_for_process_socket_close_then_replaces_and_restarts() {
+    fn update_helper_waits_for_editor_exit_then_replaces_and_restarts() {
         exercise_update_helper(None);
     }
     #[cfg(target_os = "macos")]
@@ -647,6 +831,17 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let restart = dir.path().join("restarted.txt");
+        #[cfg(windows)]
+        let mut editor = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "updater::installer::tests::fixture_running_editor",
+            ])
+            .env("LDTK_TEST_WAIT_FOR_EXIT", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
         let plan = Plan {
             staged: dir.path().join("Stage.app"),
             target: dir.path().join("Level Editor.app"),
@@ -654,6 +849,8 @@ mod tests {
             reopen: Some(PathBuf::from("fixture_restarted_editor")),
             socket: listener.local_addr().unwrap().to_string(),
             nonce: "1".repeat(64),
+            #[cfg(windows)]
+            editor_pid: editor.id(),
         };
         package(&plan.staged, b"new installation");
         let test_binary = std::env::current_exe().unwrap();
@@ -682,10 +879,11 @@ mod tests {
             package(&plan.target, b"old installation");
             test_binary
         };
-        let helper = prepare_helper(&source, dir.path(), std::env::consts::OS).unwrap();
+        let mut command = helper_command(&source, dir.path()).unwrap();
+        #[cfg(windows)]
+        assert_eq!(command.get_current_dir(), Some(dir.path()));
         let plan_path = dir.path().join("apply.json");
         plan.write(&plan_path).unwrap();
-        let mut command = Command::new(helper);
         if release_bundle.is_some() {
             command.arg("--apply-update").arg(&plan_path);
         } else {
@@ -695,7 +893,7 @@ mod tests {
         }
         let mut child = command
             .env("LDTK_UPDATE_FIXTURE_RESTART", &restart)
-            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let start = Instant::now();
@@ -721,9 +919,22 @@ mod tests {
         assert!(!plan.backup.exists());
         assert!(
             !restart.exists(),
-            "helper cannot install while the parent socket is alive"
+            "helper cannot install while the editor is alive"
         );
         drop(socket);
+        #[cfg(windows)]
+        {
+            // Losing the handshake connection does not release a running editor.
+            std::thread::sleep(Duration::from_millis(350));
+            assert!(editor.try_wait().unwrap().is_none());
+            assert!(
+                plan.staged.exists(),
+                "helper replaced the editor before it exited"
+            );
+            assert!(child.try_wait().unwrap().is_none());
+            drop(editor.stdin.take());
+            assert!(editor.wait().unwrap().success());
+        }
         assert!(child.wait().unwrap().success());
         let start = Instant::now();
         while !restart.exists() {
