@@ -99,6 +99,12 @@ fn project_snapshot(project: &Project) -> Value {
 }
 
 impl Playtest {
+    pub(crate) fn project_saved(&mut self) {
+        if let Some(check) = &mut self.validation.running {
+            check.superseded = true;
+        }
+    }
+
     pub(crate) fn check_baseline(&mut self, project: Option<&Project>) {
         self.validation = Validation {
             baseline: project.map(|p| Arc::new(project_snapshot(p))),
@@ -107,13 +113,19 @@ impl Playtest {
     }
 }
 
+struct RunningCheck {
+    path: PathBuf,
+    rx: Receiver<io::Result<Vec<Issue>>>,
+    superseded: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Validation {
     baseline: Option<Arc<Value>>,
     expanded: bool,
     settings: Option<(PathBuf, Profile, String)>,
     pub(super) after_save: Option<Job>,
-    running: Option<(PathBuf, Receiver<io::Result<Vec<Issue>>>)>,
+    running: Option<RunningCheck>,
     results: Option<(PathBuf, Vec<Issue>)>,
 }
 
@@ -174,7 +186,13 @@ struct Report {
 }
 
 fn read_report(path: &Path) -> io::Result<Vec<Issue>> {
-    let metadata = path.symlink_metadata()?;
+    let metadata = path.symlink_metadata().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(error.kind(), "The checker did not write a report")
+        } else {
+            error
+        }
+    })?;
     if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
         return Err(io::Error::other("Invalid or oversized report"));
     }
@@ -200,7 +218,6 @@ fn read_report(path: &Path) -> io::Result<Vec<Issue>> {
 pub(super) struct Job {
     launch: Launch,
     temp: tempfile::TempDir,
-    structured: bool,
     changes: Option<(Arc<Value>, Value)>,
 }
 
@@ -212,7 +229,6 @@ impl Job {
         Ok(Self {
             launch,
             temp,
-            structured: profile.arguments.contains("{report}"),
             changes: None,
         })
     }
@@ -257,7 +273,7 @@ impl Job {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        let issues = if self.structured {
+        let issues = if self.launch.expects_report {
             read_report(&self.temp.path().join("report.json"))?
         } else {
             Vec::new()
@@ -308,6 +324,8 @@ impl EditorApp {
         .clicked();
         if !self.is_busy() && (configure || run) {
             if configure || profile.program.trim().is_empty() {
+                let mut profile = profile;
+                profile.fill_package_arguments(&path, true);
                 self.playtest.validation.settings = Some((path, profile, String::new()));
             } else {
                 self.request_validation(ui.ctx(), path, profile);
@@ -356,14 +374,18 @@ impl EditorApp {
             self.external_changes = Some(conflicts);
             return;
         }
-        if job.structured
+        if job.launch.expects_report
             && let (Some(before), Some(project)) =
                 (&self.playtest.validation.baseline, &self.project)
         {
             job.changes = Some((before.clone(), project_snapshot(project)));
         }
         let (tx, rx) = mpsc::channel();
-        self.playtest.validation.running = Some((job.launch.path.clone(), rx));
+        self.playtest.validation.running = Some(RunningCheck {
+            path: job.launch.path.clone(),
+            rx,
+            superseded: false,
+        });
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(job.run());
@@ -375,7 +397,12 @@ impl EditorApp {
         if self.is_busy() || self.external_changes.is_some() {
             return;
         }
-        let Some((path, rx)) = &self.playtest.validation.running else {
+        let Some(RunningCheck {
+            path,
+            rx,
+            superseded,
+        }) = &self.playtest.validation.running
+        else {
             return;
         };
         let result = match rx.try_recv() {
@@ -384,13 +411,24 @@ impl EditorApp {
             Ok(result) => result,
         };
         if self.playtest_path().as_ref() == Some(path) {
-            let issues = result.unwrap_or_else(|error| {
-                vec![Issue::error(locale::format_ctx(
-                    ctx,
-                    "Project check failed ({error})",
-                    &[("error", &error.to_string())],
-                ))]
-            });
+            let issues =
+                if *superseded || !path.is_file() || !self.changed_document_files().is_empty() {
+                    vec![Issue::error(
+                        locale::tr_ctx(
+                            ctx,
+                            "The project changed during the check. Run the check again.",
+                        )
+                        .to_owned(),
+                    )]
+                } else {
+                    result.unwrap_or_else(|error| {
+                        vec![Issue::error(locale::format_ctx(
+                            ctx,
+                            "Project check failed ({error})",
+                            &[("error", locale::tr_ctx(ctx, &error.to_string()))],
+                        ))]
+                    })
+                };
             self.playtest.validation.expanded = false;
             self.playtest.validation.results = Some((path.clone(), issues));
         }
@@ -603,6 +641,71 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_again_invalidates_a_pending_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.ldtk");
+        let mut project = Project::new();
+        project.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.repaint = Some(ctx.clone());
+        app.set_project(project);
+        let (tx, rx) = mpsc::channel();
+        app.playtest.validation.running = Some(RunningCheck {
+            path,
+            rx,
+            superseded: false,
+        });
+        app.project.as_mut().unwrap().json["levels"][0]["identifier"] = "After".into();
+        app.dirty = true;
+        app.save(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.is_busy() {
+            assert!(Instant::now() < deadline);
+            app.poll_services(&ctx);
+            app.poll_hooks(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.dirty);
+        tx.send(Ok(Vec::new())).unwrap();
+        app.poll_validation(&ctx);
+        let (_, issues) = app.playtest.validation.results.as_ref().unwrap();
+        assert!(!issues.is_empty());
+        assert!(app.playtest.validation.running.is_none());
+    }
+
+    #[test]
+    fn blank_matched_checker_requires_a_fresh_report_even_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.ldtk");
+        let program = dir.path().join("Game.exe");
+        std::fs::write(
+            path.with_extension("playtest.json"),
+            r#"{"version":1,"client":"Game","minRevision":2,"argumentPreset":"godot-playtest-v1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            program.with_extension("playtest.json"),
+            r#"{"version":1,"client":"Game","revision":2}"#,
+        )
+        .unwrap();
+        let profile = Profile {
+            program: program.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let job = Job::new(&path, &profile).unwrap();
+        assert!(job.launch.expects_report);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let error = job.run().err().expect("missing report must fail the check");
+            assert_eq!(error.to_string(), "The checker did not write a report");
+        }
+    }
 
     #[test]
     fn check_impact_snapshot_tracks_layout_and_entities_but_ignores_render_data() {

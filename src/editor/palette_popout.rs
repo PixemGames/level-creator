@@ -1,6 +1,5 @@
 //! TilePalette's unfitted hover expansion and source directional auto-closing.
 use super::*;
-use serde_json::json;
 
 fn tileset_selector_id() -> egui::Id {
     egui::Id::new("tile-palette-tileset-picker")
@@ -418,15 +417,8 @@ impl EditorApp {
         let previous_fit = fit;
         self.tile_palette_header(ctx, ui, uid, &mut fit);
         if previous_fit != fit {
-            if !self.settings.value["uiStates"].is_array() {
-                self.settings.value["uiStates"] = json!([]);
-            }
-            let states = self.settings.value["uiStates"].as_array_mut().unwrap();
-            states.retain(|s| s["id"] != fit_name);
-            if fit {
-                states.push(json!({"id":fit_name,"val":true}));
-            }
-            let _ = self.settings.save();
+            self.settings
+                .set_ui_state(&fit_name, fit.then_some(Value::Bool(true)));
         }
         let height = ui
             .available_height()
@@ -575,6 +567,7 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     fn bounds() -> Rect {
         Rect::from_min_max(egui::pos2(0., 100.), egui::pos2(500., 500.))
     }

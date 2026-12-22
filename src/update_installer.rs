@@ -390,6 +390,8 @@ fn replace(plan: &Plan, restart: impl Fn(&Path, Option<&Path>) -> Result<()>) ->
     {
         return Err("Update replacement paths are invalid".into());
     }
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    let confirm = macos::prepare_confirmation(&plan.target, &plan.staged);
     move_installation(&plan.target, &plan.backup)
         .map_err(|error| format!("Could not move the previous installation: {error}"))?;
     if let Err(error) = move_installation(&plan.staged, &plan.target) {
@@ -412,6 +414,10 @@ fn replace(plan: &Plan, restart: impl Fn(&Path, Option<&Path>) -> Result<()>) ->
         return Err(format!(
             "The updated editor could not start. Previous installation restored: {error}"
         ));
+    }
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    if let Err(error) = confirm() {
+        eprintln!("Could not record private update acknowledgement: {error}");
     }
     let _ = fs::remove_dir_all(&plan.backup);
     Ok(())
@@ -628,6 +634,11 @@ mod tests {
             reopen: Some(home.join("project with spaces.ldtk")),
             ..test_plan(parent)
         };
+        // A different update may not have finished cleaning up its own backup.
+        #[cfg(unix)]
+        let stale = parent.join(".level-editor-backup-old");
+        #[cfg(unix)]
+        fs::create_dir(&stale).unwrap();
         package(&plan.staged, b"new");
         replace(&plan, |exe, project| {
             assert_eq!(fs::read(exe).unwrap(), b"new");
@@ -638,11 +649,20 @@ mod tests {
         .unwrap();
         let active = macos::private_bundle(&home, "0.3.0", false).unwrap();
         assert_eq!(active, target);
+        assert!(macos::confirmed(&active).is_some());
+        #[cfg(unix)]
+        assert!(stale.is_dir());
         assert!(!macos::translocated(&active));
         assert!(macos::private_bundle(&home, "0.4.0", false).is_err());
         macos::seed(&original, &active).unwrap();
         package(&plan.staged, b"bad");
-        assert!(replace(&plan, |_, _| Err("failed to start".into())).is_err());
+        assert!(
+            replace(&plan, |_, _| {
+                assert!(macos::confirmed(&active).is_none());
+                Err("failed to start".into())
+            })
+            .is_err()
+        );
         assert_eq!(
             fs::read(macos::confirmed(&active).unwrap()).unwrap(),
             b"new"

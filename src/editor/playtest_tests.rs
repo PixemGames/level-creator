@@ -224,6 +224,16 @@ fn picker_fills_blank_or_retired_defaults_only_for_compatible_local_packages() {
     let level = json!({"identifier":"camp"});
     for name in ["Demo.exe", "Demo.app", "Demo.app/Contents/MacOS/Demo"] {
         let mut p = profile(root.join(name).to_str().unwrap(), "  ");
+        // A pasted program or an existing blank profile can bypass the picker.
+        let direct = p
+            .prepare(&project, Some(&level), None, Some([0, 10]))
+            .unwrap();
+        assert!(direct.session.is_some());
+        let report = root.join("check.json");
+        let check = p.prepare_check(&project, &report).unwrap();
+        assert!(check.expects_report);
+        assert!(check.command.get_args().any(|arg| arg == "--check-project"));
+        assert_eq!(check.command.get_args().last(), Some(report.as_os_str()));
         p.fill_package_arguments(&project, false);
         assert_eq!(p.arguments, "-- --play {file}");
         let launch = p.prepare(&project, Some(&level), None, None).unwrap();
@@ -334,9 +344,17 @@ fn retired_example_in_saved_profiles_requires_a_matching_godot_package() {
         "-- --play {file} --preset climb"
     );
     assert_eq!(loaded.entries[3].arguments, "-- --play {file} --world");
-    for (actual, saved) in loaded.entries.iter().zip(&config.profiles.entries).skip(4) {
+    for (actual, saved) in loaded.entries[4..7]
+        .iter()
+        .zip(&config.profiles.entries[4..7])
+    {
         assert_eq!(actual.arguments, saved.arguments);
     }
+    assert_eq!(loaded.entries[7].arguments, GODOT_PLAYTEST_ARGS);
+    assert_eq!(
+        app.settings.value["playtests"][path.to_string_lossy().as_ref()]["entries"][7]["arguments"],
+        ""
+    );
     assert_eq!(
         app.settings.value["playtests"][path.to_string_lossy().as_ref()]["entries"][0]["arguments"],
         "--level {level}"
@@ -856,6 +874,61 @@ fn viewport_opt_in_waits_for_capability_before_changing_a_running_request() {
             1
         );
     }
+}
+
+#[test]
+fn returning_from_playtest_follows_the_player_across_worlds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("MyWorld.ldtk");
+    let mut project = Project::new();
+    let world = project.add_world("SecondWorld").unwrap();
+    let target = project.add_level(Some(world), "Target", 256, 256).unwrap();
+    project.save(&path).unwrap();
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let mut app = EditorApp::empty();
+    app.repaint = Some(ctx.clone());
+    app.set_project(project);
+    app.world = false;
+    let src = app.selected.unwrap();
+    assert_ne!(src.world, target.world);
+    let project = app.project.as_ref().unwrap();
+    let level = project.level(target).unwrap();
+    let mut cfg = profile("client", "-- --play {file}");
+    cfg.show_viewport = true;
+    let mut session = cfg
+        .prepare(&path, project.level(src), None, None)
+        .unwrap()
+        .session
+        .unwrap();
+    session.publish().unwrap();
+    session.enable_view_feedback(&ctx);
+    let request = session.path();
+    let recv = session.folder.path().join("playtest.viewport.json");
+    let (_tx, result) = mpsc::channel();
+    app.playtest.running = Some(Running {
+        program: "client".into(),
+        project: path,
+        result,
+        session: Some(session),
+    });
+    let mut state = json!({"version":1,"revision":1,"view":{"level":level["identifier"],"iid":level["iid"],"player":[150,110],"rect":[50,60,200,100]}});
+    app.request_playtest_view();
+    let cur: Value = serde_json::from_slice(&std::fs::read(&request).unwrap()).unwrap();
+    state["request"] = cur["viewport"].clone();
+    std::fs::write(&recv, state.to_string()).unwrap();
+    app.poll_playtest(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 768.));
+    let _ = ctx.run(
+        egui::RawInput {
+            focused: true,
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| app.position_playtest_view(ctx, screen),
+    );
+    assert_eq!(app.active_world, target.world);
+    assert_eq!(app.selected, Some(target));
 }
 
 #[test]

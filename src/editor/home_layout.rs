@@ -321,22 +321,18 @@ impl EditorApp {
             theme::LIGHT,
         );
         let mut action = None;
-        let recent = self.settings.value["recentProjects"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let directories = self.settings.value["recentDirs"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        home_files::prepare(
-            ctx,
-            recent
-                .iter()
+        let history = |key: &str| {
+            self.settings.value[key]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
-                .collect(),
-        );
+                .collect::<Vec<_>>()
+        };
+        let recent = history("recentProjects");
+        let directories = history("recentDirs");
+        let missing = home_files::prepare(ctx, &recent, &directories);
         let files = Rect::from_min_max(
             main.min + egui::vec2(0., 30.),
             egui::pos2(main.right() - 250., main.bottom()),
@@ -399,6 +395,7 @@ impl EditorApp {
                     },
                 ),
                 entries,
+                &missing,
                 index == 0,
                 &search,
                 &mut action,
@@ -700,17 +697,17 @@ impl EditorApp {
     fn home_recent_list(
         &mut self,
         ui: &mut egui::Ui,
-        entries: &[Value],
+        entries: &[PathBuf],
+        missing_paths: &std::collections::HashSet<PathBuf>,
         files: bool,
         query: &str,
         action: &mut Option<Action>,
     ) {
-        let mut paths = entries.iter().filter_map(Value::as_str).peekable();
-        let has_history = paths.peek().is_some();
-        let entries: Vec<PathBuf> = paths
-            .filter(|path| matches_search(path, query))
-            .map(PathBuf::from)
-            .collect();
+        let has_history = !entries.is_empty();
+        let mut entries = entries
+            .iter()
+            .filter(|path| matches_search(&path.to_string_lossy(), query))
+            .peekable();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0., theme::DARK);
         ui.painter().rect_stroke(
@@ -747,7 +744,7 @@ impl EditorApp {
             locale::tr(ui, "Recent folders")
         };
         let show_title = matches_search(title, query);
-        if entries.is_empty() && !show_title {
+        if entries.peek().is_none() && !show_title {
             return;
         }
         let mut content = child(ui, rect.shrink(4.), "source-recent-inner");
@@ -772,16 +769,18 @@ impl EditorApp {
                     ui.add_space(3.);
                 }
                 ui.spacing_mut().item_spacing.y = 1.;
+                static SAMPLES: std::sync::LazyLock<PathBuf> =
+                    std::sync::LazyLock::new(|| resource_path("examples/original"));
                 for path in entries {
                     let directory = if files {
                         path.parent().unwrap_or(std::path::Path::new("."))
                     } else {
-                        &path
+                        path
                     };
                     let (color, forced) = self.settings.dir_color(directory);
                     let color =
                         Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8);
-                    let sample = path.starts_with(resource_path("examples/original"));
+                    let sample = path.starts_with(SAMPLES.as_path());
                     let (row, response) = ui.allocate_exact_size(
                         egui::vec2(
                             ui.available_width(),
@@ -812,7 +811,7 @@ impl EditorApp {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    let missing = !path.exists();
+                    let missing = missing_paths.contains(path);
                     let text_color = if missing {
                         Color32::from_rgb(255, 163, 134)
                     } else if sample {
@@ -832,13 +831,13 @@ impl EditorApp {
                     );
                     let menu_response = ui.interact(
                         menu_rect,
-                        ui.id().with(("recent-context", &path)),
+                        ui.id().with(("recent-context", path)),
                         Sense::click(),
                     );
                     let menu_frame = panels::source_controls::context_menu_frame(ui.style());
                     let menu = egui::Popup::menu(&menu_response)
                         .frame(menu_frame)
-                        .show(|ui| self.recent_path_menu(ui, &path, files, forced));
+                        .show(|ui| self.recent_path_menu(ui, path, files, forced));
                     let mut text_right = menu_rect.left() - 8.;
                     if files {
                         let mut backup = child(
@@ -849,7 +848,7 @@ impl EditorApp {
                             ),
                             &format!("recent-backups-{}", path.display()),
                         );
-                        self.home_backups_menu(&mut backup, &path);
+                        self.home_backups_menu(&mut backup, path);
                         if backup.min_size().x > 0. {
                             text_right = backup.max_rect().left() - 8.;
                         }
@@ -872,7 +871,7 @@ impl EditorApp {
                             text_width,
                         )
                     } else {
-                        path_job(&path, text_color, true, missing)
+                        path_job(path, text_color, true, missing)
                     };
                     if sample && !files {
                         for section in &mut job.sections {
@@ -915,10 +914,10 @@ impl EditorApp {
                     {
                         if files {
                             *action = Some(Action::Open(path.clone()));
-                        } else if !missing {
+                        } else if !matches!(path.try_exists(), Ok(false)) {
                             *action = Some(Action::BrowseInDir(path.clone()));
                         } else {
-                            self.settings.remove_recent("recentDirs", &path);
+                            self.settings.remove_recent("recentDirs", path);
                             if let Some(parent) = path.parent().filter(|parent| parent.is_dir()) {
                                 *action = Some(Action::BrowseInDir(parent.to_owned()));
                             } else {
@@ -929,7 +928,7 @@ impl EditorApp {
                     }
                     let context = egui::Popup::context_menu(&response)
                         .frame(menu_frame)
-                        .show(|ui| self.recent_path_menu(ui, &path, files, forced));
+                        .show(|ui| self.recent_path_menu(ui, path, files, forced));
                     panels::source_controls::menu_trigger(
                         ui,
                         menu_response,
@@ -1647,6 +1646,11 @@ mod tests {
         let missing = dir.path().join("deleted-folder");
         let mut app = EditorApp::empty();
         app.settings.value["recentDirs"] = serde_json::json!([missing]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !home_files::prepare(&ctx, &[], std::slice::from_ref(&missing)).contains(&missing) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let output = home_frame(&mut app, &ctx, vec![]);
         let displayed_path = missing.to_string_lossy().replace('\\', "/");
         let path = output

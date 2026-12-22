@@ -1,21 +1,25 @@
 use super::*;
 use crate::app::chrome::ActionTooltip as _;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
 
 #[derive(Default)]
-struct BackupIndex {
+struct HomeIndex {
     paths: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
+    missing: Arc<HashSet<PathBuf>>,
+    focused: bool,
+    generation: u64,
     entries: HashMap<PathBuf, Vec<ldtk_core::BackupInfo>>,
     frame: u64,
     loading: bool,
 }
-fn index(ctx: &egui::Context) -> Arc<Mutex<BackupIndex>> {
+fn index(ctx: &egui::Context) -> Arc<Mutex<HomeIndex>> {
     ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<Arc<Mutex<BackupIndex>>>(egui::Id::new("home-backups"))
+        d.get_temp_mut_or_default::<Arc<Mutex<HomeIndex>>>(egui::Id::new("home-backups"))
             .clone()
     })
 }
@@ -107,34 +111,84 @@ fn backup_menu_row(
     }
     response.clicked()
 }
-pub(super) fn prepare(ctx: &egui::Context, paths: Vec<PathBuf>) {
+pub(super) fn prepare(
+    ctx: &egui::Context,
+    paths: &[PathBuf],
+    directories: &[PathBuf],
+) -> Arc<HashSet<PathBuf>> {
     let state = index(ctx);
-    let mut guard = state.lock().unwrap();
     let frame = ctx.cumulative_frame_nr();
-    let refresh = guard.paths != paths || frame > guard.frame + 1;
+    let focused = ctx.input(|input| input.focused);
+    let mut guard = state.lock().unwrap();
+    let refresh = guard.paths != paths
+        || guard.directories != directories
+        || frame > guard.frame + 1
+        || (focused && !guard.focused);
     guard.frame = frame;
+    guard.focused = focused;
+    let missing = guard.missing.clone();
     if !refresh {
-        return;
+        return missing;
     }
-    guard.paths = paths.clone();
+    guard.paths = paths.to_vec();
+    guard.directories = directories.to_vec();
+    guard.generation += 1;
     guard.entries.clear();
+    if guard.loading {
+        return missing;
+    }
+    if paths.is_empty() && directories.is_empty() {
+        guard.missing = Arc::default();
+        return guard.missing.clone();
+    }
     guard.loading = true;
     drop(guard);
     let ctx = ctx.clone();
-    // One serial reader keeps the home screen responsive even with large
-    // projects. External level files are unnecessary for backup discovery.
+    // One reader coalesces changes, even if a network drive blocks a previous scan.
+    // Publish path status before the more expensive backup discovery.
     std::thread::spawn(move || {
-        let entries = paths
-            .iter()
-            .map(|path| (path.clone(), read_backups(path)))
-            .collect();
-        let mut state = state.lock().unwrap();
-        if state.paths == paths {
+        loop {
+            let (generation, paths, directories) = {
+                let state = state.lock().unwrap();
+                (
+                    state.generation,
+                    state.paths.clone(),
+                    state.directories.clone(),
+                )
+            };
+            let missing = paths
+                .iter()
+                .chain(&directories)
+                .filter(|path| matches!(path.try_exists(), Ok(false)))
+                .cloned()
+                .collect();
+            {
+                let mut state = state.lock().unwrap();
+                if state.generation != generation {
+                    continue;
+                }
+                state.missing = Arc::new(missing);
+            }
+            ctx.request_repaint();
+            let entries = paths
+                .into_iter()
+                .map(|path| {
+                    let backups = read_backups(&path);
+                    (path, backups)
+                })
+                .collect();
+            let mut state = state.lock().unwrap();
+            if state.generation != generation {
+                continue;
+            }
             state.entries = entries;
             state.loading = false;
+            drop(state);
+            ctx.request_repaint();
+            break;
         }
-        ctx.request_repaint();
     });
+    missing
 }
 pub(super) fn locate(path: &Path, select: bool) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -452,6 +506,55 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_paths_refresh_on_focus_and_history_changes_only() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("demo.ldtk");
+        let folder = dir.path().join("folder");
+        let state = index(&ctx);
+        let frame = |focused: bool, dirs: &[PathBuf]| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    focused,
+                    ..Default::default()
+                },
+                |ctx| {
+                    prepare(ctx, std::slice::from_ref(&project), dirs);
+                },
+            );
+        };
+        let wait = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let guard = state.lock().unwrap();
+                if !guard.loading {
+                    return guard.missing.clone();
+                }
+                drop(guard);
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let dirs = std::slice::from_ref(&folder);
+        frame(true, dirs);
+        let first = wait();
+        assert!(first.contains(&project) && first.contains(&folder));
+        std::fs::create_dir(&folder).unwrap();
+        frame(true, dirs);
+        assert!(Arc::ptr_eq(&first, &wait()));
+        frame(false, dirs);
+        frame(true, dirs);
+        assert!(!wait().contains(&folder));
+        frame(true, &[dir.path().join("other")]);
+        frame(true, &[]);
+        assert_eq!(*wait(), HashSet::from([project.clone()]));
+        Project::new().save(&project).unwrap();
+        let _ = ctx.run(Default::default(), |_| {});
+        frame(true, &[]);
+        assert!(wait().is_empty());
+    }
 
     #[test]
     fn backup_menu_highlights_the_whole_row_and_keeps_delete_distinct() {

@@ -195,7 +195,12 @@ impl Settings {
             }
         };
         match bytes {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            // A parse error must abort a later save instead of replacing a damaged profile
+            // with the defaults used to keep this window running.
+            Ok(bytes) => {
+                let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+                Ok(Some(serde_json::from_slice(json)?))
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 self.previous_profile = None;
                 Ok(None)
@@ -284,7 +289,7 @@ impl Settings {
                 .map(|&key| (key, merged[key].clone()))
                 .collect::<Vec<_>>()
         });
-        // History and trust edits operate on the latest lists while holding the lock.
+        // Apply per-entry edits to the latest lists while holding the lock.
         edit(&mut merged);
         if before.is_none_or(|values| values.into_iter().any(|(key, value)| merged[key] != value)) {
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -311,23 +316,28 @@ impl Settings {
     }
     pub fn set_ui_state_int(&mut self, id: &str, project_iid: Option<&str>, value: i64) {
         let id = project_iid.map_or_else(|| id.to_owned(), |iid| format!("{iid}_{id}"));
-        if !self.value["uiStates"].is_array() {
-            self.value["uiStates"] = json!([]);
-        }
-        let states = self.value["uiStates"].as_array_mut().unwrap();
-        if let Some(state) = states.iter_mut().find(|state| state["id"] == id) {
-            state["val"] = value.into();
-        } else {
-            states.push(json!({"id":id,"val":value}));
-        }
-        let _ = self.save();
+        self.set_ui_state(&id, Some(value.into()));
     }
     pub fn delete_ui_state(&mut self, id: &str, project_iid: Option<&str>) {
         let id = project_iid.map_or_else(|| id.to_owned(), |iid| format!("{iid}_{id}"));
-        if let Some(states) = self.value["uiStates"].as_array_mut() {
-            states.retain(|state| state["id"] != id);
-        }
-        let _ = self.save();
+        self.set_ui_state(&id, None);
+    }
+    pub(super) fn set_ui_state(&mut self, id: &str, value: Option<Value>) {
+        self.edit_lists(&["uiStates"], |profile| {
+            if !profile["uiStates"].is_array() {
+                profile["uiStates"] = json!([]);
+            }
+            let states = profile["uiStates"].as_array_mut().unwrap();
+            if let Some(value) = &value {
+                if let Some(state) = states.iter_mut().find(|state| state["id"] == id) {
+                    state["val"] = value.clone();
+                } else {
+                    states.push(json!({"id":id,"val":value}));
+                }
+            } else {
+                states.retain(|state| state["id"] != id);
+            }
+        });
     }
     pub fn ui_dir(
         &self,
@@ -340,8 +350,7 @@ impl Settings {
             .as_array()
             .and_then(|dirs| {
                 dirs.iter().find(|dir| {
-                    (project.is_none() || dir["project"].as_str() == project.as_deref())
-                        && dir["uiId"] == ui_id
+                    dir["project"].as_str() == project.as_deref() && dir["uiId"] == ui_id
                 })
             })
             .and_then(|dir| dir["path"].as_str())
@@ -357,23 +366,24 @@ impl Settings {
     pub fn store_ui_dir(&mut self, project: Option<&Path>, ui_id: &str, path: &Path) {
         let project = project.map(|p| p.to_string_lossy().replace('\\', "/"));
         let path = path.to_string_lossy().replace('\\', "/");
-        if !self.value["lastUiDirs"].is_array() {
-            self.value["lastUiDirs"] = json!([]);
-        }
-        let dirs = self.value["lastUiDirs"].as_array_mut().unwrap();
-        if let Some(dir) = dirs.iter_mut().find(|dir| {
-            (project.is_none() || dir["project"].as_str() == project.as_deref())
-                && dir["uiId"] == ui_id
-        }) {
-            dir["path"] = path.into();
-        } else {
-            let mut dir = json!({"uiId":ui_id,"path":path});
-            if let Some(project) = project {
-                dir["project"] = project.into();
+        self.edit_lists(&["lastUiDirs"], |profile| {
+            if !profile["lastUiDirs"].is_array() {
+                profile["lastUiDirs"] = json!([]);
             }
-            dirs.push(dir);
-        }
-        let _ = self.save();
+            let dirs = profile["lastUiDirs"].as_array_mut().unwrap();
+            if let Some(dir) = dirs
+                .iter_mut()
+                .find(|dir| dir["project"].as_str() == project.as_deref() && dir["uiId"] == ui_id)
+            {
+                dir["path"] = path.as_str().into();
+            } else {
+                let mut dir = json!({"uiId":ui_id,"path":path});
+                if let Some(project) = project.as_deref() {
+                    dir["project"] = project.into();
+                }
+                dirs.push(dir);
+            }
+        });
     }
 
     pub(super) fn most_recent_project(&self) -> Option<&Path> {
@@ -421,7 +431,7 @@ impl Settings {
     }
     pub fn force_dir_color(&mut self, path: &Path, color: Option<u32>) {
         let path = dir_color_key(path);
-        self.edit_history(&["recentDirColors"], |profile| {
+        self.edit_lists(&["recentDirColors"], |profile| {
             if !profile["recentDirColors"].is_array() {
                 profile["recentDirColors"] = json!([]);
             }
@@ -450,7 +460,7 @@ impl Settings {
         level_uid: i64,
         renamed_from: Option<&Path>,
     ) {
-        self.edit_history(
+        self.edit_lists(
             &["recentProjects", "recentDirs", "lastProject"],
             |profile| {
                 let recent = &mut profile["recentProjects"];
@@ -467,16 +477,16 @@ impl Settings {
         );
     }
     pub(super) fn remove_recent(&mut self, key: &str, path: &Path) {
-        self.edit_history(&[key], |profile| {
+        self.edit_lists(&[key], |profile| {
             remove_history_path(&mut profile[key], path)
         });
     }
     pub(super) fn clear_recent(&mut self, key: &str) {
-        self.edit_history(&[key], |profile| profile[key] = json!([]));
+        self.edit_lists(&[key], |profile| profile[key] = json!([]));
     }
-    fn edit_history(&mut self, keys: &[&str], edit: impl Fn(&mut Value)) {
+    fn edit_lists(&mut self, keys: &[&str], edit: impl Fn(&mut Value)) {
         if self.persist(keys, &edit).is_err() {
-            // Keep the history usable in this window. An unrelated preferences save
+            // Keep settings usable in this window. An unrelated preferences save
             // must not replay a whole stale list after the profile becomes writable.
             edit(&mut self.value);
             if let Some(baseline) = &mut self.last_saved {
@@ -770,6 +780,60 @@ mod tests {
         s.force_dir_color(Path::new("/a"), None);
         assert!(s.value["recentDirColors"].as_array().unwrap().is_empty());
     }
+    #[test]
+    fn bom_profiles_load_and_damaged_profiles_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            "\u{feff}{\"language\":\"zh-CN\",\"playtests\":{\"p\":{}}}",
+        )
+        .unwrap();
+        let mut settings = Settings::load_at(Some(path.clone()));
+        assert_eq!(settings.value["language"], "zh-CN");
+        settings.set_ui_state_int("HideSamplesOnHome", None, 1);
+        let saved = Settings::load_at(Some(path.clone()));
+        assert!(saved.value["playtests"]["p"].is_object());
+
+        let broken = br#"{"language":"zh-CN","playtests":{"p":"#;
+        std::fs::write(&path, broken).unwrap();
+        let mut settings = Settings::load_at(Some(path.clone()));
+        settings.set_ui_state_int("HideSamplesOnHome", None, 1);
+        assert!(settings.save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn separate_windows_merge_ui_changes_by_id_and_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let load = || Settings::load_at(Some(path.clone()));
+        let mut first = load();
+        let mut second = load();
+        first.set_ui_state_int("HideSamplesOnHome", None, 1);
+        second.set_ui_state_int("LayerUIFilter", Some("A"), 2);
+        let saved = load();
+        assert_eq!(saved.ui_state_int("HideSamplesOnHome", None, 0), 1);
+        first.delete_ui_state("HideSamplesOnHome", None);
+        second.set_ui_state_int("LayerUIFilter", Some("B"), 3);
+        let saved = load();
+        assert_eq!(saved.ui_state_int("HideSamplesOnHome", None, 0), 0);
+        assert_eq!(saved.ui_state_int("LayerUIFilter", Some("A"), 0), 2);
+        assert_eq!(saved.ui_state_int("LayerUIFilter", Some("B"), 0), 3);
+        let a = Some(Path::new("a.ldtk"));
+        let b = Some(Path::new("b.ldtk"));
+        first.store_ui_dir(a, "PickImage", Path::new("one"));
+        second.store_ui_dir(b, "PickImage", Path::new("two"));
+        first.store_ui_dir(None, "PickImage", Path::new("global"));
+        let saved = load();
+        for (project, expected) in [(a, "one"), (b, "two"), (None, "global")] {
+            assert_eq!(
+                saved.ui_dir(project, "PickImage", None),
+                Some(expected.into())
+            );
+        }
+    }
+
     #[test]
     fn source_ui_state_ids_are_project_scoped_and_persist_without_duplicates() {
         let mut s = Settings::default();

@@ -377,6 +377,7 @@ impl EditorApp {
                     self.sync_mcp_server();
                     self.animation_cache = None;
                     self.dirty = false;
+                    self.playtest.project_saved();
                     self.history.clear_modified_levels();
                     self.file_snapshot = snapshot;
                     let saved_name = self

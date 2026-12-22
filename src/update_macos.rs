@@ -48,8 +48,55 @@ pub(super) fn seed(original: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn managed(bundle: &Path) -> bool {
+    bundle
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|p| p.ends_with("Library/Application Support/level-editor/updates"))
+}
+
+// A rename preserves both identities. An earlier acknowledgement must not authorize
+// the next staged bundle, and a rollback must restore the previous acknowledgement.
+#[cfg(unix)]
+fn bundle_id(bundle: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = bundle.symlink_metadata()?;
+    let exe = executable(bundle, PRODUCT).symlink_metadata()?;
+    Ok(format!(
+        "{}:{}:{}:{}",
+        dir.dev(),
+        dir.ino(),
+        exe.dev(),
+        exe.ino()
+    ))
+}
+
+#[cfg(unix)]
+const CONFIRMATION: &str = ".level-editor-confirmed";
+
+#[cfg(unix)]
+pub(super) fn prepare_confirmation(
+    target: &Path,
+    staged: &Path,
+) -> impl FnOnce() -> std::io::Result<()> {
+    // Capture the staged identity before the swap. A concurrent updater could
+    // replace the target again while we wait for the first frame.
+    let id = managed(target).then(|| bundle_id(staged));
+    move || {
+        if let Some(id) = id {
+            let parent = target.parent().unwrap();
+            let mut receipt = tempfile::NamedTempFile::new_in(parent)?;
+            receipt.write_all(id?.as_bytes())?;
+            receipt.persist(parent.join(CONFIRMATION))?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn confirmed(target: &Path) -> Option<PathBuf> {
-    // replace() keeps its backup until the new process acknowledges its first frame.
+    // Older installations have no receipt. With an outstanding backup, require
+    // proof that this exact installation acknowledged its first frame.
     for entry in fs::read_dir(target.parent()?).ok()? {
         if entry
             .ok()?
@@ -57,6 +104,12 @@ pub(super) fn confirmed(target: &Path) -> Option<PathBuf> {
             .to_string_lossy()
             .starts_with(".level-editor-backup-")
         {
+            #[cfg(unix)]
+            if fs::read_to_string(target.parent()?.join(CONFIRMATION)).ok()?
+                == bundle_id(target).ok()?
+            {
+                break;
+            }
             return None;
         }
     }
@@ -126,10 +179,7 @@ pub(super) fn verify_update(original: &Path, candidate: &Path, current: &str) ->
 pub(super) fn update_target(original: PathBuf, update: &Path) -> Result<PathBuf> {
     let isolated = translocated(&original);
     // The next upgrade from an already forwarded copy stays in its current directory.
-    let managed = original
-        .parent()
-        .and_then(Path::parent)
-        .is_some_and(|p| p.ends_with("Library/Application Support/level-editor/updates"));
+    let managed = managed(&original);
     if !isolated && !managed {
         return Ok(original);
     }

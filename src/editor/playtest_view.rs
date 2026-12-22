@@ -212,10 +212,11 @@ impl EditorApp {
         let (Some(snapshot), Some(project)) = (self.playtest_view(), self.project.as_ref()) else {
             return;
         };
-        let Some(key) = project
-            .levels_in_world(self.active_world)
-            .find_map(|(key, level)| snapshot.matches(level).then_some(key))
-        else {
+        let Some(key) = project.iter_level_keys().find(|&key| {
+            project
+                .level(key)
+                .is_some_and(|level| snapshot.matches(level))
+        }) else {
             return;
         };
         let offset = if self.world {
@@ -224,7 +225,7 @@ impl EditorApp {
             [0.; 2]
         };
         let (frame, player) = snapshot.geometry(offset);
-        let switch = !self.world && self.selected != Some(key);
+        let switch = key.world != self.active_world || (!self.world && self.selected != Some(key));
         if switch {
             self.navigate_level(key, false);
             if self.selected != Some(key) {

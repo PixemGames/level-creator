@@ -112,6 +112,7 @@ struct Launch {
     path: PathBuf,
     command: Command,
     session: Option<Session>,
+    expects_report: bool,
 }
 
 // Keep the hint and the validated package preset identical. Godot consumes
@@ -419,10 +420,9 @@ impl Playtest {
 }
 
 impl Profile {
-    // Only the picker fills blanks. Both the picker and saved profiles
-    // require a matching local package before upgrading an old template.
+    // Only a matching local package can supply defaults or upgrade an old template.
     fn fill_package_arguments(&mut self, path: &Path, check: bool) {
-        let program = Path::new(&self.program);
+        let program = Path::new(self.program.trim());
         let current = self.arguments.trim();
         let suffix = if current.is_empty() {
             ""
@@ -443,7 +443,7 @@ impl Profile {
     }
 
     fn fields(&mut self, ui: &mut egui::Ui, path: &Path, check: bool) {
-        let mut picked_program = false;
+        let mut refresh_arguments = false;
         let label_width = controls::PROPERTY_LABEL_WIDTH.min(ui.available_width() * 0.38);
         for (label, help, value, hint, browse) in [
             (
@@ -497,6 +497,8 @@ impl Profile {
                 }
                 let edit = controls::form_text_box(value).hint_text(locale::tr(ui, hint));
                 let response = ui.add_sized([width.max(0.), ui.spacing().interact_size.y], edit);
+                refresh_arguments |=
+                    matches!(browse, Some(Browse::Program)) && response.lost_focus();
                 if response.hovered()
                     && !response.has_focus()
                     && ui
@@ -530,12 +532,12 @@ impl Profile {
                     };
                     if let Some(file) = file {
                         *value = file.to_string_lossy().into_owned();
-                        picked_program |= matches!(kind, Browse::Program);
+                        refresh_arguments |= matches!(kind, Browse::Program);
                     }
                 }
             });
         }
-        if picked_program {
+        if refresh_arguments {
             self.fill_package_arguments(path, check);
         }
         if !check {
@@ -576,14 +578,11 @@ impl Profile {
         if program.is_empty() {
             return Err("Choose a program to launch.");
         }
-        let mut args = command_args::checked(&self.arguments)
-            .ok_or("Close the double quote in the arguments.")?;
         if let Some(last) = previous
             && (last.profile != *self || last.project != path)
         {
             return Err("Close the running playtest before switching projects or profiles.");
         }
-        let live = args.iter().any(|s| uses_playtest_file(s));
         // F5 and the toolbar both reload the running session. A new "Play
         // from here" click replaces its point, including at pixel (0, 0).
         let point = point.or_else(|| {
@@ -594,6 +593,84 @@ impl Profile {
                 None
             }
         });
+        // The normal spawn uses the command-line sentinel and no JSON position.
+        let [x, y] = point.unwrap_or([-1, -1]);
+        let tokens = [
+            ("x", x.to_string().into()),
+            ("y", y.to_string().into()),
+            (
+                "report",
+                report.map(|p| p.to_string_lossy()).unwrap_or_default(),
+            ),
+            ("project", path.to_string_lossy()),
+            ("projectDir", parent.to_string_lossy()),
+            (
+                "level",
+                level
+                    .and_then(|v| v["identifier"].as_str())
+                    .unwrap_or_default()
+                    .into(),
+            ),
+            (
+                "levelUid",
+                level
+                    .and_then(|v| v["uid"].as_i64())
+                    .map(|uid| uid.to_string())
+                    .unwrap_or_default()
+                    .into(),
+            ),
+        ];
+        let expand = |input: &str, file: &str| -> Result<String, &'static str> {
+            let files = [("file", file.into()), ("playtestFile", file.into())];
+            let mut rest = input;
+            let mut result = String::new();
+            // Single pass: an inserted path or identifier is always literal data.
+            while let Some((before, tail)) = rest.split_once('{') {
+                result.push_str(before);
+                rest = tail;
+                if let Some((_, value)) = tokens.iter().chain(&files).find(|(key, _)| {
+                    (*key != "report" || report.is_some())
+                        && tail.strip_prefix(key).is_some_and(|s| s.starts_with('}'))
+                }) {
+                    if value.is_empty() {
+                        return Err("Select a level to use this launch profile.");
+                    }
+                    result.push_str(value);
+                    rest = tail.split_once('}').unwrap().1;
+                } else {
+                    result.push('{');
+                }
+            }
+            result.push_str(rest);
+            Ok(result)
+        };
+        let cwd = parent.join(expand(self.directory.trim(), "")?);
+        if !cwd.is_dir() {
+            return Err("Working directory not found.");
+        }
+        let executable = PathBuf::from(program);
+        // Keep bare names on PATH. Resolve relative paths before changing the child cwd.
+        let executable = if executable.is_relative() && executable.components().count() > 1 {
+            cwd.join(executable)
+        } else {
+            executable
+        };
+        let package = checked_playtest_client(path, &executable)?;
+        // Resolve the actual executable first. A pasted or saved blank profile may
+        // never have gone through the picker, including paths relative to the cwd.
+        let arguments = match &package {
+            Some(preset) if self.arguments.trim().is_empty() => {
+                if report.is_some() {
+                    preset.check
+                } else {
+                    preset.playtest
+                }
+            }
+            _ => self.arguments.as_str(),
+        };
+        let mut args =
+            command_args::checked(arguments).ok_or("Close the double quote in the arguments.")?;
+        let live = args.iter().any(|s| uses_playtest_file(s));
         if report.is_some()
             && (live
                 || args.iter().any(|s| {
@@ -604,11 +681,7 @@ impl Profile {
         {
             return Err("Use project arguments for the checker.");
         }
-        if point.is_some()
-            && !live
-            && !["{x}", "{y}"]
-                .iter()
-                .all(|token| self.arguments.contains(token))
+        if point.is_some() && !live && !["{x}", "{y}"].iter().all(|token| arguments.contains(token))
         {
             return Err("To play from a point, use {file} with a compatible client.");
         }
@@ -639,74 +712,10 @@ impl Profile {
         } else {
             None
         };
-        // The normal spawn uses the command-line sentinel and no JSON position.
-        let [x, y] = point.unwrap_or([-1, -1]);
         let file = session
             .as_ref()
             .map(|s| s.path().to_string_lossy().into_owned())
             .unwrap_or_default();
-        let tokens = [
-            ("x", x.to_string().into()),
-            ("y", y.to_string().into()),
-            ("file", file.as_str().into()),
-            ("playtestFile", file.as_str().into()),
-            (
-                "report",
-                report.map(|p| p.to_string_lossy()).unwrap_or_default(),
-            ),
-            ("project", path.to_string_lossy()),
-            ("projectDir", parent.to_string_lossy()),
-            (
-                "level",
-                level
-                    .and_then(|v| v["identifier"].as_str())
-                    .unwrap_or_default()
-                    .into(),
-            ),
-            (
-                "levelUid",
-                level
-                    .and_then(|v| v["uid"].as_i64())
-                    .map(|uid| uid.to_string())
-                    .unwrap_or_default()
-                    .into(),
-            ),
-        ];
-        let expand = |input: &str| -> Result<String, &'static str> {
-            let mut rest = input;
-            let mut result = String::new();
-            // Single pass: an inserted path or identifier is always literal data.
-            while let Some((before, tail)) = rest.split_once('{') {
-                result.push_str(before);
-                rest = tail;
-                if let Some((_, value)) = tokens.iter().find(|(key, _)| {
-                    (*key != "report" || report.is_some())
-                        && tail.strip_prefix(key).is_some_and(|s| s.starts_with('}'))
-                }) {
-                    if value.is_empty() {
-                        return Err("Select a level to use this launch profile.");
-                    }
-                    result.push_str(value);
-                    rest = tail.split_once('}').unwrap().1;
-                } else {
-                    result.push('{');
-                }
-            }
-            result.push_str(rest);
-            Ok(result)
-        };
-        let cwd = parent.join(expand(self.directory.trim())?);
-        if !cwd.is_dir() {
-            return Err("Working directory not found.");
-        }
-        let executable = PathBuf::from(program);
-        // Keep bare names on PATH. Resolve relative paths before changing the child cwd.
-        let executable = if executable.is_relative() && executable.components().count() > 1 {
-            cwd.join(executable)
-        } else {
-            executable
-        };
-        let package = checked_playtest_client(path, &executable)?;
         // A matched v1 package without shortPlay expects the longer spelling.
         // Only translate the playtest flag, never custom programs or option values.
         if package.as_ref().is_some_and(|p| !p.short_play)
@@ -730,12 +739,13 @@ impl Profile {
         );
         command.current_dir(cwd).stdin(Stdio::null());
         for arg in args {
-            command.arg(expand(&arg)?);
+            command.arg(expand(&arg, &file)?);
         }
         Ok(Launch {
             path: path.to_owned(),
             command,
             session,
+            expects_report: report.is_some() && arguments.contains("{report}"),
         })
     }
 }
@@ -760,9 +770,7 @@ impl EditorApp {
         // The settings dialog and F5 use the same effective arguments.
         // Keep the stored profiles untouched until the user saves.
         for profile in &mut profiles.entries {
-            if !profile.arguments.trim().is_empty() {
-                profile.fill_package_arguments(path, false);
-            }
+            profile.fill_package_arguments(path, false);
         }
         profiles.active = profiles.active.min(profiles.entries.len() - 1);
         profiles
