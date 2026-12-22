@@ -59,6 +59,7 @@ impl Language {
                 "Cannot prepare this installation for replacement: {detail}",
                 "Cannot create update staging directory: {detail}",
                 "Invalid update ZIP: {detail}",
+                "Release service returned HTTP {detail}. Retry later or open the Releases page.",
             ],
         )
     }

@@ -26,7 +26,7 @@
 | 格式/导入导出 | PNG/CSV/Super Simple/Tiled/GameMaker；14 官方样本实际导出；Ogmo 3.3+；保留源实验性限制并报告 |
 | 命令/搜索/设置/帮助 | 原生参数/输出/取消、保存/加载钩子/信任、搜索、uiStates/lastUiDirs/recentDirColors、帮助/Markdown 发布说明 |
 | macOS 集成 | document-open AppleEvent、启动前队列/运行时唤醒、Unicode、冷/热启动、签名包和文件类型声明 |
-| Rust 自动更新 | 指定私有 GitHub Releases、会话认证、平台匹配、SHA-256、取消与解包；未保存保护、Rust helper 替换、首帧 ACK、失败回滚及缓存清理；临时安装与真实输入回归通过 |
+| Rust 自动更新 | 从公开 GitHub Releases 匿名检查和下载更新，支持打开发行页面、平台匹配、SHA-256 校验、取消与解包。保留未保存保护、Rust helper 替换、首帧 ACK、失败回滚及缓存清理。临时安装与真实输入回归通过 |
 | 流畅性 | 裁剪/批次绘制、后台加载、128MiB 资源缓存、局部历史/增量重算；实测区分 App 更新、CPU 渲染、帧间隔、GPU 呈现 |
 
 ## 验收边界

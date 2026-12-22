@@ -9,7 +9,6 @@ use std::time::Duration;
 struct Dialog {
     updater: Updater,
     open: bool,
-    token: String,
 }
 
 fn id() -> egui::Id {
@@ -51,24 +50,13 @@ pub(super) fn is_open(ctx: &egui::Context) -> bool {
         .unwrap_or_else(|error| error.into_inner())
         .open
 }
-fn token(dialog: &Dialog) -> Option<String> {
-    if dialog.token.trim().is_empty() {
-        updater::environment_token()
-    } else {
-        Some(dialog.token.trim().to_owned())
-    }
-}
 fn check(dialog: &mut Dialog, ctx: &egui::Context) {
-    let token = token(dialog);
     let ctx = ctx.clone();
-    dialog.updater.check(token, move || ctx.request_repaint());
+    dialog.updater.check(move || ctx.request_repaint());
 }
 fn download(dialog: &mut Dialog, ctx: &egui::Context) {
-    let token = token(dialog);
     let ctx = ctx.clone();
-    dialog
-        .updater
-        .download(token, move || ctx.request_repaint());
+    dialog.updater.download(move || ctx.request_repaint());
 }
 
 impl EditorApp {
@@ -413,14 +401,6 @@ impl EditorApp {
             self.settings.value["autoInstallUpdates"] = serde_json::json!(automatic);
             let _ = self.settings.save();
         }
-        ui.label(RichText::new(locale::tr(ui, "If authentication is required, use a token with Contents read access. The token is used only for this session.")).small());
-        ui.add(
-            source_controls::form_text_box(&mut dialog.token)
-                .id(id().with("session-token"))
-                .desired_width(f32::INFINITY)
-                .password(true)
-                .hint_text(locale::tr(ui, "Session token, or GH_TOKEN / GITHUB_TOKEN")),
-        );
         source_controls::hyperlink(ui, "Open Releases", updater::RELEASES_URL);
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
@@ -1030,31 +1010,35 @@ mod tests {
         assert!(app.pending.is_none());
     }
     #[test]
-    fn session_token_is_password_masked_and_never_written_to_settings() {
+    fn failed_update_offers_public_releases_without_asking_for_credentials() {
         let ctx = egui::Context::default();
-        theme::configure(&ctx);
+        locale::configure(&ctx, locale::Language::SimplifiedChinese);
+        ctx.style_mut(|style| style.animation_time = 0.);
         let mut app = EditorApp::empty();
-        let shared = state(&ctx);
         {
-            let mut d = shared.lock().unwrap();
-            d.open = true;
-            d.updater.state = State::Current("0.1.0".into());
+            let shared = state(&ctx);
+            let mut dialog = shared.lock().unwrap();
+            dialog.open = true;
+            dialog.updater.state = State::Failed(
+                "Release service returned HTTP 403. Retry later or open the Releases page.".into(),
+            );
         }
         frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
-        ctx.memory_mut(|m| m.request_focus(id().with("session-token")));
-        let output = frame(
-            &mut app,
-            &ctx,
-            vec![egui::Event::Text("fixture-session-token".into())],
-        );
-        assert_eq!(shared.lock().unwrap().token, "fixture-session-token");
-        assert!(
-            !app.settings
-                .value
-                .to_string()
-                .contains("fixture-session-token")
-        );
-        assert!(!output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("fixture-session-token"))));
+        let output = frame(&mut app, &ctx, vec![]);
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let label = text.galley.text();
+                assert!(
+                    !label.contains("令牌") && !label.contains("token"),
+                    "{label}"
+                );
+            }
+        }
+        center(&output, "更新服务返回 HTTP 403。请稍后重试或打开发行页面。");
+        let clicked = click(&mut app, &ctx, center(&output, "打开发行页面"));
+        assert!(clicked.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::OpenUrl(url)
+                if url.url == "https://github.com/PixemGames/level-editor/releases")
+        }));
     }
 }

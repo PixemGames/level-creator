@@ -1,4 +1,4 @@
-//! Native release checking, authenticated asset downloads and verified staging.
+//! Public release checking, anonymous asset downloads and verified staging.
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -50,14 +50,6 @@ pub fn target() -> Option<&'static str> {
         ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
         _ => None,
     }
-}
-pub fn environment_token() -> Option<String> {
-    ["GH_TOKEN", "GITHUB_TOKEN"].into_iter().find_map(|key| {
-        std::env::var(key)
-            .ok()
-            .map(|token| token.trim().to_owned())
-            .filter(|token| !token.is_empty())
-    })
 }
 pub fn prior_install_failure() -> Option<String> {
     installer::prior_failure()
@@ -175,7 +167,7 @@ impl Updater {
         updater.test_check = true;
         updater
     }
-    pub fn check(&mut self, token: Option<String>, wake: impl Fn() + Send + 'static) {
+    pub fn check(&mut self, wake: impl Fn() + Send + 'static) {
         #[cfg(test)]
         if self.test_check {
             let (sender, receiver) = mpsc::channel();
@@ -185,9 +177,9 @@ impl Updater {
             wake();
             return;
         }
-        self.check_feed(Feed::github(), token, wake);
+        self.check_feed(Feed::github(), wake);
     }
-    fn check_feed(&mut self, feed: Feed, token: Option<String>, wake: impl Fn() + Send + 'static) {
+    fn check_feed(&mut self, feed: Feed, wake: impl Fn() + Send + 'static) {
         if self.busy() {
             return;
         }
@@ -200,12 +192,12 @@ impl Updater {
         std::thread::spawn(move || {
             drop(previous);
             cleanup_pending_work();
-            let result = check_release(&feed, env!("CARGO_PKG_VERSION"), token, &cancel);
+            let result = check_release(&feed, env!("CARGO_PKG_VERSION"), &cancel);
             let _ = sender.send(Event::Checked(result));
             wake();
         });
     }
-    pub fn download(&mut self, token: Option<String>, wake: impl Fn() + Send + 'static) {
+    pub fn download(&mut self, wake: impl Fn() + Send + 'static) {
         if self.busy() {
             return;
         }
@@ -223,7 +215,7 @@ impl Updater {
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         std::thread::spawn(move || {
-            let result = stage_release(&Feed::github(), &release, token, &cancel, |done, total| {
+            let result = stage_release(&Feed::github(), &release, &cancel, |done, total| {
                 let _ = sender.send(Event::Progress(done, total));
                 wake();
             });
@@ -322,7 +314,6 @@ impl Updater {
 struct Feed {
     latest: String,
     assets: String,
-    auth_origin: String,
     https: bool,
 }
 impl Feed {
@@ -330,18 +321,15 @@ impl Feed {
         Self {
             latest: API.into(),
             assets: ASSETS.into(),
-            auth_origin: "https://api.github.com".into(),
             https: true,
         }
     }
 }
 struct Http {
     agent: ureq::Agent,
-    token: Option<String>,
-    auth_origin: String,
     https: bool,
 }
-fn origin(url: &str) -> Result<String> {
+fn validate_url(url: &str, https_only: bool) -> Result<()> {
     let uri = url
         .parse::<ureq::http::Uri>()
         .map_err(|_| "Invalid release URL".to_owned())?;
@@ -350,10 +338,13 @@ fn origin(url: &str) -> Result<String> {
     if !matches!(scheme, "http" | "https") || authority.as_str().contains('@') {
         return Err("Invalid release URL".into());
     }
-    Ok(format!("{scheme}://{authority}"))
+    if https_only && scheme != "https" {
+        return Err("Update redirect attempted an insecure connection".into());
+    }
+    Ok(())
 }
 impl Http {
-    fn new(feed: &Feed, token: Option<String>) -> Self {
+    fn new(feed: &Feed) -> Self {
         let config = ureq::Agent::config_builder()
             .https_only(feed.https)
             .max_redirects(0)
@@ -365,8 +356,6 @@ impl Http {
             .build();
         Self {
             agent: config.into(),
-            token,
-            auth_origin: feed.auth_origin.clone(),
             https: feed.https,
         }
     }
@@ -379,11 +368,8 @@ impl Http {
         let mut url = url.to_owned();
         for _ in 0..=5 {
             cancelled(cancel)?;
-            let request_origin = origin(&url)?;
-            if self.https && !request_origin.starts_with("https://") {
-                return Err("Update redirect attempted an insecure connection".into());
-            }
-            let mut request = self
+            validate_url(&url, self.https)?;
+            let request = self
                 .agent
                 .get(&url)
                 .header(
@@ -399,13 +385,9 @@ impl Http {
                     },
                 )
                 .header("X-GitHub-Api-Version", "2022-11-28");
-            // Redirects are manual: credentials are sent only to the original API origin.
-            if request_origin == self.auth_origin
-                && let Some(token) = &self.token
-            {
-                request = request.header("Authorization", format!("Bearer {token}"));
-            }
-            let response=request.call().map_err(|_|"Network or TLS request failed while contacting the release service. Check your connection and retry.".to_owned())?;
+            let response = request.call().map_err(|_| {
+                "Network or TLS request failed while contacting the release service. Check your connection and retry.".to_owned()
+            })?;
             let status = response.status().as_u16();
             if (300..400).contains(&status) {
                 url = response
@@ -418,11 +400,8 @@ impl Http {
             }
             return match status {
                 200 => Ok(response),
-                401 | 403 | 404 => Err(format!(
-                    "GitHub returned HTTP {status}. No published release may exist, or this private repository needs a token with Contents: read access. Enter a session token or set GH_TOKEN/GITHUB_TOKEN. Draft releases are not update candidates."
-                )),
                 _ => Err(format!(
-                    "Release service returned HTTP {status}. Retry or open the Releases page."
+                    "Release service returned HTTP {status}. Retry later or open the Releases page."
                 )),
             };
         }
@@ -460,13 +439,8 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
         Ok(())
     }
 }
-fn check_release(
-    feed: &Feed,
-    current: &str,
-    token: Option<String>,
-    cancel: &AtomicBool,
-) -> Result<Option<Release>> {
-    let http = Http::new(feed, token);
+fn check_release(feed: &Feed, current: &str, cancel: &AtomicBool) -> Result<Option<Release>> {
+    let http = Http::new(feed);
     let value = http.json(&feed.latest, false, cancel)?;
     if value["draft"] == true || value["prerelease"] == true {
         return Err("Only published stable Rust releases can be installed".into());
@@ -642,12 +616,11 @@ pub fn mark_started() {
 fn stage_release(
     feed: &Feed,
     release: &Release,
-    token: Option<String>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Prepared> {
     let work = unique_work()?;
-    let http = Http::new(feed, token);
+    let http = Http::new(feed);
     let mut response = http.get(&release.url, true, cancel)?;
     let archive = work.path().join(&release.asset);
     let mut file = OpenOptions::new()
@@ -875,9 +848,7 @@ mod tests {
                     };
                     q.lock().unwrap().push((
                         path.clone(),
-                        request
-                            .to_ascii_lowercase()
-                            .contains("authorization: bearer fixture-session-token"),
+                        request.to_ascii_lowercase().contains("\r\nauthorization:"),
                     ));
                     let reply = r.lock().unwrap().get(&path).cloned().unwrap_or(Reply {
                         status: 404,
@@ -922,7 +893,6 @@ mod tests {
             Feed {
                 latest: format!("{}/latest", self.base),
                 assets: format!("{}/assets/", self.base),
-                auth_origin: self.base.clone(),
                 https: false,
             }
         }
@@ -1005,42 +975,33 @@ mod tests {
         let server = Server::new();
         publish_with_prefix(&server, &archive(), "1.1.0", "level-editor");
         let cancel = AtomicBool::new(false);
-        let release = check_release(&server.feed(), "0.1.0", None, &cancel)
+        let release = check_release(&server.feed(), "0.1.0", &cancel)
             .unwrap()
             .unwrap();
         assert_eq!(
             release.asset,
             format!("level-editor-v1.1.0-{}.zip", target().unwrap())
         );
-        let prepared = stage_release(&server.feed(), &release, None, &cancel, |_, _| {}).unwrap();
+        let prepared = stage_release(&server.feed(), &release, &cancel, |_, _| {}).unwrap();
         assert_eq!(
             fs::read(executable(&prepared.root, PRODUCT)).unwrap(),
             b"fixture-new-executable"
         );
     }
     #[test]
-    fn private_release_check_download_sha_and_executable_staging_use_native_http() {
+    fn legacy_package_check_and_download_use_anonymous_http() {
         let server = Server::new();
         let bytes = archive_with_root(BUNDLE_NAMES[1], LEGACY_PRODUCT);
         publish(&server, &bytes, "1.1.0");
         let cancel = AtomicBool::new(false);
-        let release = check_release(
-            &server.feed(),
-            "0.1.0",
-            Some("fixture-session-token".into()),
-            &cancel,
-        )
-        .unwrap()
-        .unwrap();
+        let release = check_release(&server.feed(), "0.1.0", &cancel)
+            .unwrap()
+            .unwrap();
         assert_eq!(release.version, "1.1.0");
         let mut progress = Vec::new();
-        let prepared = stage_release(
-            &server.feed(),
-            &release,
-            Some("fixture-session-token".into()),
-            &cancel,
-            |done, total| progress.push((done, total)),
-        )
+        let prepared = stage_release(&server.feed(), &release, &cancel, |done, total| {
+            progress.push((done, total))
+        })
         .unwrap();
         assert_eq!(
             fs::read(executable(&prepared.root, LEGACY_PRODUCT)).unwrap(),
@@ -1057,7 +1018,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|(_, authenticated)| *authenticated)
+                .all(|(_, authenticated)| !authenticated)
         );
         #[cfg(unix)]
         {
@@ -1073,25 +1034,39 @@ mod tests {
         }
     }
     #[test]
-    fn current_semver_skips_asset_download_and_404_explains_private_access() {
+    fn current_semver_skips_asset_download() {
         let server = Server::new();
         publish(&server, &archive(), "1.1.0");
         let cancel = AtomicBool::new(false);
         assert!(
-            check_release(&server.feed(), "1.1.0", None, &cancel)
+            check_release(&server.feed(), "1.1.0", &cancel)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(server.requests.lock().unwrap().len(), 1);
-        server.routes.lock().unwrap().remove("/latest");
-        let error = check_release(&server.feed(), "0.1.0", None, &cancel)
-            .err()
-            .unwrap();
-        assert!(
-            error.contains("HTTP 404")
-                && error.contains("Contents: read")
-                && error.contains("Draft releases")
-        );
+    }
+    #[test]
+    fn release_errors_offer_manual_download_without_requesting_credentials() {
+        let server = Server::new();
+        let cancel = AtomicBool::new(false);
+        for status in [401, 403, 404, 429] {
+            server.routes.lock().unwrap().insert(
+                "/latest".into(),
+                Reply {
+                    status,
+                    body: Vec::new(),
+                    location: None,
+                },
+            );
+            let error = check_release(&server.feed(), "0.1.0", &cancel)
+                .err()
+                .unwrap();
+            assert!(error.contains(&format!("HTTP {status}")), "{error}");
+            assert!(
+                error.contains("Releases page") && !error.contains("token"),
+                "{error}"
+            );
+        }
     }
     #[test]
     fn build_metadata_does_not_create_an_update_and_misflagged_prereleases_are_rejected() {
@@ -1099,14 +1074,14 @@ mod tests {
         let cancel = AtomicBool::new(false);
         publish(&server, &archive(), "0.1.0+build.7");
         assert!(
-            check_release(&server.feed(), "0.1.0", None, &cancel)
+            check_release(&server.feed(), "0.1.0", &cancel)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(server.requests.lock().unwrap().len(), 1);
         publish(&server, &archive(), "1.1.0-beta.1");
         assert!(
-            check_release(&server.feed(), "0.1.0", None, &cancel)
+            check_release(&server.feed(), "0.1.0", &cancel)
                 .err()
                 .unwrap()
                 .contains("Prerelease")
@@ -1153,11 +1128,10 @@ mod tests {
         let feed = Feed {
             latest: base.clone(),
             assets: base.clone(),
-            auth_origin: base.clone(),
             https: false,
         };
         let start = std::time::Instant::now();
-        let result = Http::new(&feed, None).json(&base, false, &cancel);
+        let result = Http::new(&feed).json(&base, false, &cancel);
         let elapsed = start.elapsed();
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
@@ -1177,7 +1151,7 @@ mod tests {
         fs::write(old.join("unused-stage"), b"old").unwrap();
         let mut updater = Updater::default();
         updater.set_ready(prepared);
-        updater.check_feed(server.feed(), None, || {});
+        updater.check_feed(server.feed(), || {});
         for _ in 0..200 {
             updater.poll();
             if !updater.busy() {
@@ -1257,19 +1231,15 @@ mod tests {
             "an install in progress must retain its helper workspace"
         );
     }
-    /// Explicit release acceptance only: requires network access, GH_TOKEN or
-    /// GITHUB_TOKEN and a published stable release with this host's Rust asset.
     #[test]
-    #[ignore = "requires authenticated access to the published private GitHub update channel"]
-    fn live_private_release_downloads_verifies_and_stages_without_installing() {
-        let token = environment_token()
-            .expect("GH_TOKEN or GITHUB_TOKEN is required for private release acceptance");
+    #[ignore = "downloads the current platform package from GitHub Releases"]
+    fn live_public_release_downloads_verifies_and_stages_without_installing() {
         let cancel = AtomicBool::new(false);
         let feed = Feed::github();
-        let release = check_release(&feed, "0.0.0", Some(token.clone()), &cancel)
+        let release = check_release(&feed, "0.0.0", &cancel)
             .expect("live release check failed")
             .expect("published release must be newer than acceptance version 0.0.0");
-        let prepared = stage_release(&feed, &release, Some(token), &cancel, |_, _| {})
+        let prepared = stage_release(&feed, &release, &cancel, |_, _| {})
             .expect("live Rust asset verification/staging failed");
         validate_root(&prepared.root).unwrap();
         let work = prepared.work.path().to_owned();
@@ -1277,7 +1247,7 @@ mod tests {
         assert!(!work.exists());
     }
     #[test]
-    fn cross_origin_asset_redirect_does_not_forward_the_session_token() {
+    fn cross_origin_asset_redirect_is_anonymous_on_both_requests() {
         let first = Server::new();
         let second = Server::new();
         second.reply("/signed-download", b"download".to_vec());
@@ -1289,7 +1259,7 @@ mod tests {
                 location: Some(format!("{}/signed-download", second.base)),
             },
         );
-        let http = Http::new(&first.feed(), Some("fixture-session-token".into()));
+        let http = Http::new(&first.feed());
         let mut response = http
             .get(
                 &format!("{}/assets/redirect", first.base),
@@ -1304,7 +1274,7 @@ mod tests {
             .read_to_string(&mut body)
             .unwrap();
         assert_eq!(body, "download");
-        assert!(first.requests.lock().unwrap()[0].1);
+        assert!(!first.requests.lock().unwrap()[0].1);
         assert!(!second.requests.lock().unwrap()[0].1);
     }
     #[test]
@@ -1312,19 +1282,19 @@ mod tests {
         let server = Server::new();
         publish(&server, &archive(), "1.1.0");
         let cancel = AtomicBool::new(false);
-        let mut release = check_release(&server.feed(), "0.1.0", None, &cancel)
+        let mut release = check_release(&server.feed(), "0.1.0", &cancel)
             .unwrap()
             .unwrap();
         release.sha256 = "0".repeat(64);
         assert!(
-            stage_release(&server.feed(), &release, None, &cancel, |_, _| {})
+            stage_release(&server.feed(), &release, &cancel, |_, _| {})
                 .err()
                 .unwrap()
                 .contains("SHA-256")
         );
         release.sha256 = format!("{:x}", Sha256::digest(archive()));
         assert!(
-            stage_release(&server.feed(), &release, None, &cancel, |done, _| {
+            stage_release(&server.feed(), &release, &cancel, |done, _| {
                 if done > 0 {
                     cancel.store(true, Ordering::Relaxed)
                 }
