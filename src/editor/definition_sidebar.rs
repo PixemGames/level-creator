@@ -316,7 +316,7 @@ impl EditorApp {
                         p.level_keys()
                             .into_iter()
                             .filter_map(|key| {
-                                p.level(key)
+                                p.level_summary(key)
                                     .map(|l| (key, text(l, "identifier", "Level").to_owned()))
                             })
                             .collect::<Vec<_>>()

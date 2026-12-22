@@ -61,13 +61,30 @@ pub(super) fn visible_chunks<'a>(
 /// Keep the index with the live editor document, outside saved files and undo snapshots.
 pub(crate) struct EditorProject {
     model: Project,
+    trimming: bool,
     pub(crate) tile_groups: TileGroups,
+}
+
+impl EditorProject {
+    pub(crate) fn release_unused_levels(&mut self, mark: bool) {
+        const BATCH: usize = 4;
+        if !mark && !self.trimming {
+            return;
+        }
+        let released = self.model.external_levels.release_unused_batch(mark, BATCH);
+        self.trimming = released == BATCH;
+        // Tile groups are keyed by the address of each decoded array.
+        if released > 0 {
+            self.tile_groups.0.get_mut().clear();
+        }
+    }
 }
 
 impl From<Project> for EditorProject {
     fn from(model: Project) -> Self {
         Self {
             model,
+            trimming: false,
             tile_groups: TileGroups::default(),
         }
     }

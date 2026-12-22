@@ -79,7 +79,7 @@ fn used_colors(project: &Project) -> UsedColors {
     };
     add("bg".into(), &project.json["bgColor"]);
     for key in project.level_keys() {
-        if let Some(level) = project.level(key) {
+        if let Some(level) = project.level_summary(key) {
             add("bg".into(), &level["bgColor"]);
             for (prefix, fields) in std::iter::once(("l_", &level["fieldInstances"])).chain(
                 level["layerInstances"]

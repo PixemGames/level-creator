@@ -46,10 +46,11 @@ fn artwork_fingerprint(level: &Value) -> String {
     format!("{:x}", art.finalize())
 }
 
-fn snapshot<'a>(levels: impl IntoIterator<Item = &'a Value>) -> Value {
+fn snapshot<T: std::borrow::Borrow<Value>>(levels: impl IntoIterator<Item = T>) -> Value {
     use sha2::{Digest, Sha256};
     let mut result = serde_json::Map::new();
     for level in levels {
+        let level = level.borrow();
         let Some(id) = level["iid"].as_str() else {
             continue;
         };
@@ -94,7 +95,7 @@ fn project_snapshot(project: &Project) -> Value {
     snapshot(
         project
             .iter_level_keys()
-            .filter_map(|key| project.level(key)),
+            .filter_map(|key| project.authored_level(key)),
     )
 }
 
@@ -705,6 +706,25 @@ mod tests {
             let error = job.run().err().expect("missing report must fail the check");
             assert_eq!(error.to_string(), "The checker did not write a report");
         }
+    }
+
+    #[test]
+    fn external_validation_snapshot_sees_authored_cells_without_warming_levels() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("map.ldtk");
+        let mut project = Project::new();
+        project.add_layer("Solid", "IntGrid", 16).unwrap();
+        let key = project.add_level(None, "Distant", 256, 256).unwrap();
+        project.paint_int_grid(key, 0, 1, 1, 1).unwrap();
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let mut project = Project::load(&path).unwrap();
+        let before = project_snapshot(&project);
+        assert_eq!(project.external_levels.release_unused(), 0);
+        assert_eq!(project.external_levels.release_unused(), 0);
+        assert_eq!(before, snapshot(project.external_levels.values()));
+        project.paint_int_grid(key, 0, 1, 1, 0).unwrap();
+        assert_ne!(before, project_snapshot(&project));
     }
 
     #[test]

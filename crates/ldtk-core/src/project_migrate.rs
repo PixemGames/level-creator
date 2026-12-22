@@ -507,7 +507,7 @@ impl Project {
         let auto_tile_defaults = json!({"a":1});
         for key in p.level_keys() {
             let l = p
-                .level_mut(key)
+                .level_summary_mut(key)
                 .ok_or_else(|| Error::Invalid("external level not loaded".into()))?;
             uuid(l);
             let id = l["uid"].clone();

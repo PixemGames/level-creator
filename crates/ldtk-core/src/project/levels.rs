@@ -59,6 +59,15 @@ impl Project {
         self.levels_in_world_from(world, 0)
     }
 
+    /// World layout and entity queries do not require the tile buffers.
+    pub fn level_summaries_in_world(
+        &self,
+        world: Option<usize>,
+    ) -> impl DoubleEndedIterator<Item = (LevelKey, &Value)> {
+        self.level_keys_in_world(world)
+            .filter_map(move |key| Some((key, self.level_summary(key)?)))
+    }
+
     /// Visit available level documents starting at this slot, then continue into later worlds.
     pub fn iter_levels_from(&self, start: LevelKey) -> impl Iterator<Item = (LevelKey, &Value)> {
         self.world_indices()
@@ -95,7 +104,7 @@ impl Project {
         let layout = container["worldLayout"].as_str().unwrap_or("Free");
         let mut cursor = 0_i64;
         self.level_keys_in_world(world).map(move |key| {
-            let level = self.level(key)?;
+            let level = self.level_summary(key)?;
             let position = if layout.starts_with("Linear") {
                 let horizontal = layout == "LinearHorizontal";
                 let origin = cursor;
@@ -115,8 +124,11 @@ impl Project {
     }
 
     pub fn level_by_iid(&self, iid: &str) -> Option<(LevelKey, &Value)> {
-        self.iter_levels_from(LevelKey::default())
-            .find(|(_, level)| level["iid"] == iid)
+        let key = self.iter_level_keys().find(|key| {
+            self.level_summary(*key)
+                .is_some_and(|level| level["iid"] == iid)
+        })?;
+        Some((key, self.level(key)?))
     }
 
     pub fn entity_by_iid(&self, iid: &str) -> Option<EntityMatch<'_>> {
@@ -138,7 +150,13 @@ impl Project {
         let (start, start_layer, start_entity) = previous
             .map(|(key, layer, entity)| (key, layer, entity.saturating_add(1)))
             .unwrap_or_default();
-        self.iter_levels_from(start)
+        self.world_indices()
+            .skip(start.world.map_or(0, |i| i.saturating_add(1)))
+            .flat_map(move |world| {
+                self.level_keys_in_world(world)
+                    .skip(if world == start.world { start.level } else { 0 })
+            })
+            .filter_map(move |key| Some((key, self.level_summary(key)?)))
             .flat_map(move |(level, document)| {
                 document["layerInstances"]
                     .as_array()
@@ -184,6 +202,26 @@ impl Project {
         container.get_mut("levels")?.get_mut(key.level)
     }
 
+    /// Placement and entity metadata. Tile buffers may be absent on a cold Level.
+    pub fn level_summary(&self, key: LevelKey) -> Option<&Value> {
+        let stub = self.level_stub(key)?;
+        match stub["externalRelPath"].as_str() {
+            Some(rel) => self.external_levels.summary(rel),
+            None => Some(stub),
+        }
+    }
+
+    // Metadata-only passes must preserve layer order, tile buffers and rule inputs.
+    pub(crate) fn level_summary_mut(&mut self, key: LevelKey) -> Option<&mut Value> {
+        let rel = self.level_stub(key)?["externalRelPath"]
+            .as_str()
+            .map(str::to_owned);
+        if let Some(rel) = rel {
+            return Some(self.external_levels.0.get_mut(&rel)?.summary_mut());
+        }
+        self.level_stub_mut(key)
+    }
+
     pub fn level(&self, key: LevelKey) -> Option<&Value> {
         self.resolve_level_stub(self.level_stub(key)?)
     }
@@ -208,8 +246,8 @@ impl Project {
     }
 
     pub(crate) fn set_level_name(&mut self, key: LevelKey, name: String) {
-        if self.level(key).expect("validated level")["identifier"] != name {
-            self.level_mut(key).expect("validated level")["identifier"] =
+        if self.level_summary(key).expect("validated level")["identifier"] != name {
+            self.level_summary_mut(key).expect("validated level")["identifier"] =
                 Value::String(name.clone());
         }
         let stub = self.level_stub_mut(key).expect("validated level");

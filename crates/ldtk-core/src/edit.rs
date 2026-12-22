@@ -931,7 +931,7 @@ impl Project {
                     continue;
                 }
                 let layers = self
-                    .level(candidate_key)
+                    .level_summary(candidate_key)
                     .and_then(|l| l.get("layerInstances"))
                     .and_then(Value::as_array)
                     .ok_or_else(|| invalid("level layers not loaded"))?;
@@ -1152,7 +1152,11 @@ impl Project {
             .as_array_mut()
             .expect("validated entity array")
             .push(entity);
-        self.refresh_derived_data()?;
+        if limit_reached {
+            self.refresh_derived_data()?;
+        } else {
+            self.refresh_level_entities(key)?;
+        }
         Ok(EntityPlacement::Placed)
     }
 }

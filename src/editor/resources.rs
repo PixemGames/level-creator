@@ -60,7 +60,7 @@ fn background_paths(project: &Project) -> impl Iterator<Item = PathBuf> + '_ {
     project
         .level_keys()
         .into_iter()
-        .filter_map(|key| project.level(key)?.get("bgRelPath")?.as_str())
+        .filter_map(|key| project.level_summary(key)?.get("bgRelPath")?.as_str())
         .map(|relative| clean(&canvas::asset_path(project, relative)))
 }
 
@@ -596,7 +596,7 @@ impl EditorApp {
                             .level_keys()
                             .into_iter()
                             .filter(|key| {
-                                p.level(*key)
+                                p.level_summary(*key)
                                     .and_then(|level| level["layerInstances"].as_array())
                                     .is_some_and(|layers| {
                                         layers.iter().any(|layer| {

@@ -136,7 +136,7 @@ pub(crate) fn iter_placements(
     let axis = linear_layout_axis(project, selected);
     let mut cursor = [0.0_f32; 2];
     project
-        .levels_in_world(selected.world)
+        .level_summaries_in_world(selected.world)
         .map(move |(key, level)| {
             let Some(axis) = axis else {
                 return (key, level, free_level_bounds(level));
@@ -149,14 +149,14 @@ pub(crate) fn iter_placements(
 }
 
 pub(crate) fn level_origin(project: &Project, key: LevelKey) -> Option<[f32; 2]> {
-    let level = project.level(key)?;
+    let level = project.level_summary(key)?;
     let Some(axis) = linear_layout_axis(project, key) else {
         return Some([number(level, "worldX", 0.), number(level, "worldY", 0.)]);
     };
     let extent = ["pxWid", "pxHei"][axis];
     let mut origin = [0.; 2];
     for (_, level) in project
-        .levels_in_world(key.world)
+        .level_summaries_in_world(key.world)
         .take_while(|(candidate, _)| candidate.level < key.level)
     {
         origin[axis] += number(level, extent, 256.) + LINEAR_LEVEL_GAP;
@@ -181,7 +181,7 @@ pub(crate) fn placement_at(
             .last();
     }
     project
-        .levels_in_world(selected.world)
+        .level_summaries_in_world(selected.world)
         .rev()
         .find_map(|(key, level)| {
             let horizontal = free_level_axis(level, "worldX", "pxWid");
@@ -220,7 +220,7 @@ fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 pub fn bounds(project: &Project, selected: LevelKey, world: bool) -> [f32; 4] {
     if !world {
         return project
-            .level(selected)
+            .level_summary(selected)
             .map(|l| {
                 [
                     0.0,
@@ -1641,7 +1641,11 @@ pub fn draw(
         scene.world_background(painter);
         scene.world_grid(painter);
     }
-    let selected_level = project.level(options.selected);
+    let selected_level = if options.world {
+        project.level_summary(options.selected)
+    } else {
+        project.level(options.selected)
+    };
     let selected_origin = selected_level
         .map(|l| [number(l, "worldX", 0.), number(l, "worldY", 0.)])
         .unwrap_or([0.; 2]);
@@ -1784,7 +1788,14 @@ pub fn draw(
                 if distance <= 300. {
                     let mut layers = canvas_painter.clone();
                     layers.multiply_opacity(if depth_delta > 0 { 0.15 } else { 1. });
-                    count += neighbor.world_layers(&layers, level, origin, edge_region);
+                    // The detailed edge and its coverage mask both use the
+                    // editable tiles. Distant previews only need the overview.
+                    let (level, overview) = if edge_region.is_some() {
+                        (project.level(key).expect("placed level"), None)
+                    } else {
+                        (level, project.world_layers(key))
+                    };
+                    count += neighbor.world_layers(&layers, level, origin, edge_region, overview);
                     if let Some(region) = edge_region {
                         for (index, layer) in
                             values(&level["layerInstances"]).iter().enumerate().rev()
@@ -1887,7 +1898,13 @@ pub fn draw(
             if render_alpha > 0. {
                 let mut layer_painter = canvas_painter.clone();
                 layer_painter.multiply_opacity(render_alpha);
-                count += scene.world_layers(&layer_painter, level, origin, None);
+                count += scene.world_layers(
+                    &layer_painter,
+                    level,
+                    origin,
+                    None,
+                    project.world_layers(key),
+                );
             }
         } else {
             for (index, layer) in layers.iter().enumerate().rev() {

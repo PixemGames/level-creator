@@ -264,7 +264,7 @@ impl Project {
         let mut occupied: HashMap<String, usize> = HashMap::new();
         for key in self.iter_level_keys() {
             let level = self
-                .level(key)
+                .level_summary(key)
                 .ok_or_else(|| invalid("all external levels must be loaded"))?;
             if let Some(name) = level["identifier"].as_str() {
                 *occupied.entry(name.to_owned()).or_default() += 1;
@@ -282,7 +282,7 @@ impl Project {
             let mut origin = [i64::MAX; 2];
             let mut automatic = Vec::new();
             for key in self.level_keys_in_world(world) {
-                let level = self.level(key).expect("validated level");
+                let level = self.level_summary(key).expect("validated level");
                 for (axis, field) in ["worldX", "worldY"].iter().enumerate() {
                     origin[axis] = origin[axis].min(level[field].as_i64().unwrap_or(0));
                 }
@@ -319,7 +319,7 @@ impl Project {
             let mut next_suffix = HashMap::new();
             for key in automatic {
                 let index = key.level;
-                let level = self.level(key).expect("validated level");
+                let level = self.level_summary(key).expect("validated level");
                 let (x, y, depth) = (
                     level["worldX"].as_i64().unwrap_or(0),
                     level["worldY"].as_i64().unwrap_or(0),

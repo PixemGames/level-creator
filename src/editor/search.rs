@@ -121,7 +121,7 @@ fn entity_names(project: &Project) -> EntityNames<'_> {
     let mut names = HashMap::new();
     for level in project
         .iter_level_keys()
-        .filter_map(|key| project.level(key))
+        .filter_map(|key| project.level_summary(key))
     {
         let level_name = text(level, "identifier", "Level");
         for entity in values(&level["layerInstances"])
@@ -292,7 +292,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
             &[name, world_iid],
             Destination::World(world),
         );
-        for (key, level) in project.levels_in_world(world) {
+        for (key, level) in project.level_summaries_in_world(world) {
             let level_name = text(level, "identifier", "Level");
             add(
                 Category::Level,

@@ -1580,6 +1580,172 @@ fn world_view_regenerates_missing_average_cache_from_original_pixels() {
     assert_eq!(project.json, before);
 }
 #[test]
+#[ignore = "manual external world overview benchmark, set LDTK_BENCH_PROJECT"]
+fn benchmark_external_world_overview() {
+    let path = std::env::var_os("LDTK_BENCH_PROJECT").expect("path to an external LDtk project");
+    let mut project = Project::load(path).unwrap();
+    project.migrate_to_current().unwrap();
+    project.reconcile_cached_auto_tiles();
+    let selected = project.level_keys()[0];
+    let world = placements(&project, selected);
+    let bounds = world.iter().fold(EMPTY_BOUNDS, |bounds, (_, rect)| {
+        union_bounds(bounds, *rect)
+    });
+    let mut view = Viewport::default();
+    view.fit(bounds, [1000., 700.], 1.);
+    let hidden = HashSet::new();
+    let mut options = options(&hidden, selected);
+    options.world = true;
+    options.details = false;
+    options.grid = false;
+    let ctx = egui::Context::default();
+    let mut assets = Assets::default();
+    project.external_levels.release_unused();
+    project.external_levels.release_unused();
+    for _ in 0..2 {
+        frame(&ctx, &project, &view, &options, &mut assets);
+    }
+    let mut times = [Duration::ZERO; 3];
+    let mut count = 0;
+    for time in &mut times {
+        let start = Instant::now();
+        count = frame(&ctx, &project, &view, &options, &mut assets).0;
+        *time = start.elapsed();
+    }
+    times.sort_unstable();
+    eprintln!(
+        "External overview: {} levels, zoom {}, {count} cells, median {:?}",
+        world.len(),
+        view.zoom,
+        times[1]
+    );
+    assert!(count > 0);
+    assert_eq!(project.external_levels.release_unused(), 0);
+    assert_eq!(project.external_levels.release_unused(), 0);
+}
+
+#[test]
+fn indexed_world_preserves_painted_tile_colors_and_stack_order() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("tiles.ldtk");
+    let mut p = Project::new();
+    let key = p.level_keys()[0];
+    p.add_layer("HandPainted", "Tiles", 16).unwrap();
+    p.json["defs"]["tilesets"] = json!([{"uid":100,"tileGridSize":16,"embedAtlas":"LdtkIcons","relPath":null,
+        "cachedPixelData":{"averageColors":"ff00f00f"}}]);
+    p.json["defs"]["layers"][0]["tilesetDefUid"] = json!(100);
+    p.json["defs"]["layers"][0]["renderInWorldView"] = json!(true);
+    p.layer_mut(key, 0).unwrap()["gridTiles"] = json!([
+        {"px":[0,0],"src":[0,0],"t":0,"d":[0],"f":0,"a":1},
+        {"px":[0,0],"src":[16,0],"t":1,"d":[0],"f":0,"a":1},
+        {"px":[16,0],"src":[0,0],"t":0,"d":[1],"f":0,"a":1}
+    ]);
+    p.refresh_derived_data().unwrap();
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+    let mut project = Project::load(&path).unwrap();
+    assert!(project.world_layers(key).is_some());
+    let ctx = egui::Context::default();
+    let mut assets = Assets::default();
+    let hidden = HashSet::new();
+    let mut options = options(&hidden, key);
+    options.world = true;
+    options.details = false;
+    options.grid = false;
+    let view = Viewport {
+        center: [16., 8.],
+        zoom: 2.,
+    };
+    let mut colors = |project: &Project| {
+        let (count, output) = frame(&ctx, project, &view, &options, &mut assets);
+        assert_eq!(count, 2);
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Rect(r) if r.fill == Color32::RED || r.fill == Color32::BLUE => {
+                    Some((r.rect, r.fill))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let indexed = colors(&project);
+    assert_eq!(
+        indexed.iter().map(|s| s.1).collect::<Vec<_>>(),
+        vec![Color32::RED, Color32::BLUE]
+    );
+    project.level_mut(key).unwrap();
+    assert!(project.world_layers(key).is_none());
+    assert_eq!(indexed, colors(&project));
+}
+
+#[test]
+fn panning_external_world_leaves_editable_tiles_cold_until_entering_a_level() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("map.ldtk");
+    let mut project = Project::new();
+    project.json["worldLayout"] = json!("Free");
+    project.add_layer("Solid", "IntGrid", 16).unwrap();
+    project.json["defs"]["layers"][0]["renderInWorldView"] = json!(true);
+    project.json["defs"]["layers"][0]["intGridValues"] = json!([{"value":1,"color":"#00ff00"}]);
+    project.add_level(None, "Next", 256, 256).unwrap();
+    project.add_level(None, "Distant", 256, 256).unwrap();
+    let keys = project.level_keys();
+    for (index, key) in keys.iter().copied().enumerate() {
+        let level = project.level_mut(key).unwrap();
+        level["worldX"] = json!(index * 2048);
+        level["worldY"] = json!(0);
+        project.paint_int_grid(key, 0, 0, 0, 1).unwrap();
+    }
+    project.set_external_levels(true).unwrap();
+    project.save(&path).unwrap();
+    let mut project = Project::load(&path).unwrap();
+    let ctx = egui::Context::default();
+    let mut assets = Assets::default();
+    let hidden = HashSet::new();
+    let mut options = options(&hidden, keys[0]);
+    options.world = true;
+    options.details = false;
+    options.grid = false;
+    for x in [0., 2048., 0.] {
+        let view = Viewport {
+            center: [x + 128., 128.],
+            zoom: 1.,
+        };
+        assert_eq!(frame(&ctx, &project, &view, &options, &mut assets).0, 1);
+        assert_eq!(project.external_levels.release_unused(), 0);
+        assert_eq!(project.external_levels.release_unused(), 0);
+    }
+    let overview = Viewport {
+        center: [2048., 128.],
+        zoom: 0.1,
+    };
+    let (count, output) = frame(&ctx, &project, &overview, &options, &mut assets);
+    assert_eq!(count, 3);
+    assert_eq!(
+        output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.fill==Color32::GREEN))
+            .count(),
+        3
+    );
+    assert_eq!(project.external_levels.release_unused(), 0);
+    assert_eq!(project.external_levels.release_unused(), 0);
+    options.world = false;
+    let edit_view = Viewport {
+        center: [128., 128.],
+        zoom: 1.,
+    };
+    frame(&ctx, &project, &edit_view, &options, &mut assets);
+    assert_eq!(project.external_levels.release_unused(), 0);
+    assert_eq!(project.external_levels.release_unused(), 1);
+}
+
+#[test]
 fn nearby_view_shows_separated_levels_until_300px_and_hides_upper_depth() {
     let mut project = Project::new();
     project.json["worldLayout"] = serde_json::json!("Free");

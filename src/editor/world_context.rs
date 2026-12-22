@@ -82,7 +82,7 @@ fn level_name(p: &Project, base: &str) -> String {
         &p.cleanup_identifier(base),
         p.level_keys()
             .into_iter()
-            .filter_map(|key| p.level(key)?["identifier"].as_str()),
+            .filter_map(|key| p.level_summary(key)?["identifier"].as_str()),
     )
 }
 impl EditorApp {

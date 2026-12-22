@@ -741,7 +741,7 @@ impl EditorApp {
                 .iter_level_keys()
                 .find(|key| {
                     project
-                        .level(*key)
+                        .level_summary(*key)
                         .is_some_and(|l| l["uid"].as_i64() == Some(uid))
                 })
                 .or(self.selected);
@@ -1566,6 +1566,9 @@ impl EditorApp {
     }
 
     fn update_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(project) = &mut self.project {
+            project.release_unused_levels(ctx.cumulative_frame_nr().is_multiple_of(30));
+        }
         locale::set(ctx, self.settings.language());
         #[cfg(target_os = "macos")]
         let native_maximized = settings::window_maximized(frame);

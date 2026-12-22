@@ -100,6 +100,18 @@ fn neighbours_for(
 }
 
 impl Project {
+    fn set_neighbours(&mut self, key: crate::LevelKey, neighbours: Value) -> Result<()> {
+        if self
+            .level_summary(key)
+            .ok_or_else(|| invalid("level missing"))?["__neighbours"]
+            != neighbours
+        {
+            self.level_summary_mut(key).expect("validated level")["__neighbours"] = neighbours;
+            self.refresh_external_summary(key);
+        }
+        Ok(())
+    }
+
     pub(crate) fn refresh_level_neighbours(&mut self) -> Result<()> {
         for world in self.world_indices() {
             let container = world.map_or(&self.json, |i| &self.json["worlds"][i]);
@@ -109,17 +121,14 @@ impl Project {
                 .is_some_and(|s| s.starts_with("Linear"))
             {
                 for key in keys {
-                    let level = self
-                        .level_mut(key)
-                        .ok_or_else(|| invalid("level missing"))?;
-                    level["__neighbours"] = Value::Array(Vec::new());
+                    self.set_neighbours(key, Value::Array(Vec::new()))?;
                 }
                 continue;
             }
             let levels = self
                 .level_keys_in_world(world)
                 .map(|key| {
-                    self.level(key)
+                    self.level_summary(key)
                         .map(Bounds::from_level)
                         .ok_or_else(|| invalid("level missing"))
                 })
@@ -132,8 +141,7 @@ impl Project {
                 .max()
                 .unwrap_or(0);
             for key in keys {
-                self.level_mut(key).expect("validated level")["__neighbours"] =
-                    neighbours_for(key.level, &levels, &by_left, max_width);
+                self.set_neighbours(key, neighbours_for(key.level, &levels, &by_left, max_width))?;
             }
         }
         Ok(())

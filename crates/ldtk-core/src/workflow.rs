@@ -405,15 +405,77 @@ impl Project {
     }
     pub fn move_level(&mut self, key: LevelKey, x: i32, y: i32, depth: i32) -> Result<()> {
         self.edit_document(|p| {
-            let level = p
-                .level_mut(key)
-                .ok_or_else(|| invalid("level not loaded"))?;
-            level["worldX"] = json!(x);
-            level["worldY"] = json!(y);
-            level["worldDepth"] = json!(depth);
-            p.refresh_derived_data()
+            p.preview_level_position(key, [x, y], Some(depth))?;
+            p.finish_level_placement(&[key])
         })
     }
+
+    /// Change only the placement during a drag. The caller owns the history
+    /// transaction and calls finish_level_placement on release.
+    pub fn preview_level_position(
+        &mut self,
+        key: LevelKey,
+        [x, y]: [i32; 2],
+        depth: Option<i32>,
+    ) -> Result<()> {
+        let level = self
+            .level_summary_mut(key)
+            .ok_or_else(|| invalid("level not loaded"))?;
+        level["worldX"] = json!(x);
+        level["worldY"] = json!(y);
+        if let Some(depth) = depth {
+            level["worldDepth"] = json!(depth);
+        }
+        Ok(())
+    }
+
+    /// A move keeps layer contents and all reference targets intact. Recompute
+    /// absolute positions only for the moved levels, but check all neighbours.
+    pub fn finish_level_placement(&mut self, moved: &[LevelKey]) -> Result<()> {
+        if self.external_levels.is_empty()
+            || self.json["jsonVersion"] != "1.5.4"
+            || moved.iter().any(|key| {
+                container(self, key.world).is_ok_and(|world| {
+                    world["worldLayout"]
+                        .as_str()
+                        .is_some_and(|layout| !matches!(layout, "Free" | "GridVania"))
+                })
+            })
+        {
+            return self.refresh_derived_data();
+        }
+        self.refresh_level_names()?;
+        let default_bg = self.json["defaultLevelBgColor"]
+            .as_str()
+            .or_else(|| self.json["bgColor"].as_str())
+            .map(str::to_owned);
+        for &key in moved {
+            let level = self
+                .level_summary_mut(key)
+                .ok_or_else(|| invalid("level not loaded"))?;
+            if let Some(bg) = level["bgColor"].as_str().or(default_bg.as_deref()) {
+                level["__bgColor"] = json!(bg);
+            }
+            let (x, y) = (
+                level["worldX"].as_i64().unwrap_or(0),
+                level["worldY"].as_i64().unwrap_or(0),
+            );
+            for layer in level["layerInstances"].as_array_mut().into_iter().flatten() {
+                for e in layer["entityInstances"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                {
+                    e["__worldX"] = json!(x + e["px"][0].as_i64().unwrap_or(0));
+                    e["__worldY"] = json!(y + e["px"][1].as_i64().unwrap_or(0));
+                }
+            }
+            self.refresh_external_summary(key);
+        }
+        self.refresh_level_neighbours()?;
+        self.refresh_table_of_contents()
+    }
+
     /// Resize and translate existing layer contents by pixel offsets. Cells outside the result are cropped.
     pub fn resize_level(
         &mut self,
@@ -549,6 +611,8 @@ impl Project {
             Ok(removed)
         })
     }
+    // Moving a marker changes neither its identity nor any incoming reference.
+    // Only its exported coordinates and (when enabled) the TOC depend on position.
     pub fn move_entity(
         &mut self,
         key: LevelKey,
@@ -563,7 +627,7 @@ impl Project {
                 .and_then(|l| l["entityInstances"].get_mut(index))
                 .ok_or_else(|| invalid("entity not found"))?;
             entity["px"] = json!([x, y]);
-            p.refresh_derived_data()
+            p.refresh_level_entities(key)
         })
     }
     pub fn resize_entity(
@@ -599,7 +663,7 @@ impl Project {
                 &mut p.layer_mut(key, layer).expect("validated layer")["entityInstances"][index];
             e["width"] = json!(width);
             e["height"] = json!(height);
-            p.refresh_derived_data()
+            p.refresh_level_entities(key)
         })
     }
     pub fn remove_entity_with_references(
@@ -930,7 +994,7 @@ impl Project {
         let mut refs = EntityReferences::default();
         for &key in keys {
             let level = self
-                .level(key)
+                .level_summary(key)
                 .ok_or_else(|| invalid("all external levels must be loaded"))?;
             let world_iid = match key.world {
                 Some(world) => &self.json["worlds"][world]["iid"],
@@ -968,10 +1032,26 @@ impl Project {
 
     /// Refresh exported values after structural edits, including references in other external documents.
     pub fn refresh_derived_data(&mut self) -> Result<()> {
-        self.refresh_level_names()?;
+        self.refresh_derived_levels(None)
+    }
+
+    /// For local additions, transforms and field edits. Deletions and transfers
+    /// still need the global pass to repair incoming entity references.
+    pub fn refresh_level_entities(&mut self, key: LevelKey) -> Result<()> {
+        if self.external_levels.is_empty() || self.json["jsonVersion"] != "1.5.4" {
+            return self.refresh_derived_data();
+        }
+        self.refresh_derived_levels(Some(key))
+    }
+
+    fn refresh_derived_levels(&mut self, focus: Option<LevelKey>) -> Result<()> {
+        if focus.is_none() {
+            self.refresh_level_names()?;
+        }
         let keys = self.level_keys();
         let refs = self.entity_reference_index(&keys)?;
-        crate::field_edit::refresh_field_values(self, &refs)?;
+        let keys = focus.map_or(keys, |key| vec![key]);
+        crate::field_edit::refresh_field_values(self, &refs, &keys)?;
         let defs = &self.json["defs"];
         let index_definitions = |kind| {
             let mut index = HashMap::new();
@@ -1014,7 +1094,9 @@ impl Project {
             let free = world["worldLayout"]
                 .as_str()
                 .is_none_or(|l| l == "Free" || l == "GridVania");
-            let level = self.level_mut(*key).expect("validated level");
+            let level = self
+                .level_summary_mut(*key)
+                .ok_or_else(|| invalid("level not found"))?;
             if let Some(bg) = level["bgColor"].as_str().or(default_bg.as_deref()) {
                 level["__bgColor"] = json!(bg);
             }
@@ -1088,11 +1170,15 @@ impl Project {
             }
         }
         for key in &keys {
-            let level = self.level_mut(*key).expect("validated level");
+            let level = self
+                .level_summary_mut(*key)
+                .ok_or_else(|| invalid("level not found"))?;
             visit_fields_mut(level, |f| refresh_refs(f, &refs));
         }
         self.refresh_table_of_contents()?;
-        self.refresh_level_neighbours()?;
+        if focus.is_none() {
+            self.refresh_level_neighbours()?;
+        }
         for key in keys {
             self.refresh_external_summary(key);
         }
@@ -1960,7 +2046,11 @@ impl Project {
                 p.layer_mut(key, layer_index).expect("validated layer")["entityInstances"][index] =
                     touched["entityInstances"][0].take();
             }
-            p.refresh_derived_data()?;
+            if remove {
+                p.refresh_derived_data()?;
+            } else {
+                p.refresh_level_entities(key)?;
+            }
             Ok(remove)
         })
     }

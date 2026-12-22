@@ -2,8 +2,9 @@ use crate::grid_presence::{GridPresence, GridPresences};
 use crate::{LevelKey, Project};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+mod buffers;
 const MAX_ACTIONS: usize = 30;
 const LEVEL_STATES: usize = 40;
 const LEVEL_TRIM: usize = 11;
@@ -21,6 +22,8 @@ fn stub_mut(json: &mut Value, key: LevelKey) -> &mut Value {
     }
 }
 struct Snapshot {
+    buffers: buffers::Buffers,
+    pending: Option<Box<Project>>,
     json: Value,
     grid_presence: GridPresences,
     storage: BTreeMap<String, String>,
@@ -30,15 +33,84 @@ struct Snapshot {
     bounds: Option<[f32; 4]>,
 }
 impl Snapshot {
+    // Keep shared external revisions until commit. Entity edits can touch
+    // references in other Levels, so compare actual revisions, not just focus.
+    fn begin_document(p: &Project, iid: Option<&str>) -> Self {
+        if p.external_levels.is_empty() {
+            let mut full = Self::capture(p);
+            full.level_iid = iid.map(str::to_owned);
+            return full;
+        }
+        Self {
+            buffers: Default::default(),
+            pending: Some(Box::new(p.clone())),
+            json: Value::Null,
+            grid_presence: Default::default(),
+            storage: Default::default(),
+            base: None,
+            level_iid: iid.map(str::to_owned),
+            layer_uids: None,
+            bounds: None,
+        }
+    }
+
     fn capture(p: &Project) -> Self {
+        Self::capture_changes(p, None)
+    }
+
+    // Keyed placeholders are safe only when both sides have the same level
+    // identities and storage. Structural edits must retain the full documents.
+    fn same_layout(a: &Project, b: &Project) -> bool {
+        a.path == b.path
+            && a.json["externalLevels"] == b.json["externalLevels"]
+            && a.world_indices().eq(b.world_indices())
+            && a.world_indices().all(|world| {
+                if let Some(index) = world
+                    && a.json["worlds"][index]["iid"] != b.json["worlds"][index]["iid"]
+                {
+                    return false;
+                }
+                a.level_keys_in_world(world).len() == b.level_keys_in_world(world).len()
+                    && a.level_keys_in_world(world).all(|key| {
+                        let (left, right) = (stub(a, key), stub(b, key));
+                        left["iid"].is_string()
+                            && left["iid"] == right["iid"]
+                            && left["externalRelPath"] == right["externalRelPath"]
+                    })
+            })
+    }
+
+    fn capture_changes(p: &Project, other: Option<&Project>) -> Self {
         // Storage paths are publication details, not level identities. Diff the same
         // logical document whether a level is inline or has its own file.
         let mut logical = p.json.clone();
         let mut storage = BTreeMap::new();
         for key in p.level_keys() {
-            if let Some(rel) = stub(p, key)["externalRelPath"].as_str()
-                && let Some(level) = p.level(key)
-            {
+            if let Some(rel) = stub(p, key)["externalRelPath"].as_str() {
+                let shared_buffers = other.is_some_and(|other| {
+                    p.external_levels
+                        .shares_buffers(&other.external_levels, rel)
+                });
+                let summary = p.level_summary(key);
+                if other.is_some_and(|other| {
+                    p.external_levels.same_revision(&other.external_levels, rel)
+                        || (shared_buffers && summary == other.level_summary(key))
+                }) && summary.is_some_and(|level| level["iid"] == stub(p, key)["iid"])
+                {
+                    // Identical external documents cannot contribute to the diff.
+                    // Retain the IID for keyed list matching and selective undo.
+                    *stub_mut(&mut logical, key) = json!({"iid":stub(p,key)["iid"]});
+                    continue;
+                }
+                // Moving a level changes coordinates, labels and neighbours,
+                // while the tile buffers still refer to the same revision.
+                let Some(level) = (if shared_buffers {
+                    summary
+                } else {
+                    p.level(key)
+                }) else {
+                    continue;
+                };
                 if let Some(id) = level["iid"].as_str() {
                     storage.insert(id.into(), rel.into());
                 }
@@ -47,6 +119,8 @@ impl Snapshot {
             stub_mut(&mut logical, key)["externalRelPath"] = Value::Null;
         }
         Self {
+            buffers: Default::default(),
+            pending: None,
             json: logical,
             grid_presence: p.grid_presence.clone(),
             storage,
@@ -60,7 +134,13 @@ impl Snapshot {
                 .map(PathBuf::from),
         }
     }
-    fn capture_layers(p: &Project, level_iid: &str, layer_uids: &BTreeSet<i64>) -> Self {
+    fn capture_layers(
+        p: &Project,
+        level_iid: &str,
+        layer_uids: &BTreeSet<i64>,
+        pack: bool,
+    ) -> Self {
+        let mut buffers = buffers::Buffers::default();
         let layers = p
             .level_by_iid(level_iid)
             .and_then(|(_, level)| level["layerInstances"].as_array())
@@ -71,7 +151,13 @@ impl Snapshot {
                     .as_i64()
                     .is_some_and(|uid| layer_uids.contains(&uid))
             })
-            .cloned()
+            .map(|layer| {
+                if pack {
+                    buffers.capture(layer)
+                } else {
+                    layer.clone()
+                }
+            })
             .collect::<Vec<_>>();
         let grid_presence = layers
             .iter()
@@ -81,6 +167,8 @@ impl Snapshot {
             })
             .collect();
         Self {
+            buffers,
+            pending: None,
             json: Value::Object(serde_json::Map::from_iter([(
                 "layerInstances".into(),
                 Value::Array(layers),
@@ -116,6 +204,7 @@ struct GridPresenceChange {
     after: Option<GridPresence>,
 }
 struct Action {
+    buffer_edits: Vec<buffers::Edit>,
     changes: Vec<Change>,
     grid_presence: Vec<GridPresenceChange>,
     bytes: usize,
@@ -321,10 +410,30 @@ fn put(root: &mut Value, path: &[Segment], value: &Option<Value>) {
     }
 }
 impl Action {
-    fn between(snapshot: Snapshot, p: &Project) -> Self {
-        let mut current = match (&snapshot.level_iid, &snapshot.layer_uids) {
-            (Some(iid), Some(uids)) => Snapshot::capture_layers(p, iid, uids),
-            _ => Snapshot::capture(p),
+    fn between(mut snapshot: Snapshot, p: &Project) -> Self {
+        let mut current = if let Some(before) = snapshot.pending.take() {
+            let shared = Snapshot::same_layout(&before, p);
+            let mut previous = Snapshot::capture_changes(&before, shared.then_some(p));
+            previous.level_iid = snapshot.level_iid;
+            previous.bounds = snapshot.bounds;
+            snapshot = previous;
+            Snapshot::capture_changes(p, shared.then_some(&before))
+        } else {
+            match (&snapshot.level_iid, &snapshot.layer_uids) {
+                (Some(iid), Some(uids)) => Snapshot::capture_layers(p, iid, uids, true),
+                _ => Snapshot::capture(p),
+            }
+        };
+        let buffer_edits = if snapshot.layer_uids.is_none() {
+            Vec::new()
+        } else if snapshot.base == current.base
+            && let Some(edits) = snapshot.buffers.changes(&current.buffers)
+        {
+            edits
+        } else {
+            snapshot.buffers.unpack(&mut snapshot.json);
+            current.buffers.unpack(&mut current.json);
+            Vec::new()
         };
         if let (Some(old), Some(new)) = (&current.base, &snapshot.base)
             && old != new
@@ -358,6 +467,7 @@ impl Action {
         let mut storage = snapshot.storage;
         storage.extend(current.storage);
         Self {
+            buffer_edits,
             changes,
             grid_presence,
             bytes: 0,
@@ -428,12 +538,151 @@ impl Action {
         }
         p.grid_presence = presence;
     }
+    // Only position-related fields may be applied to a packed document.
+    // Validate the entire action before writing anything: world reordering,
+    // duplication and definition edits need the general restore path.
+    fn restore_placement(&self, p: &mut Project, undo: bool) -> bool {
+        if self.level_iid.is_some()
+            || p.external_levels.is_empty()
+            || self.base.as_deref() != p.path.as_deref().and_then(|path| path.parent())
+        {
+            return false;
+        }
+        let by_iid: HashMap<_, _> = p
+            .iter_level_keys()
+            .filter_map(|key| Some((p.level_summary(key)?["iid"].as_str()?, key)))
+            .collect();
+        if by_iid.len() != p.iter_level_keys().count() {
+            return false;
+        }
+        let mut edits = vec![];
+        for change in &self.changes {
+            let path = match change.path.as_slice() {
+                [Segment::Key(field), ..] if field == "toc" => continue,
+                [Segment::Key(worlds), Segment::Item(_, _), rest @ ..] if worlds == "worlds" => {
+                    rest
+                }
+                path => path,
+            };
+            let [
+                Segment::Key(levels),
+                Segment::Item(id_key, id),
+                Segment::Key(field),
+                rest @ ..,
+            ] = path
+            else {
+                return false;
+            };
+            if levels != "levels" || id_key != "iid" {
+                return false;
+            }
+            let Some(key) = id.as_str().and_then(|id| by_iid.get(id)).copied() else {
+                return false;
+            };
+            let placement = match field.as_str() {
+                "worldX" | "worldY" | "worldDepth" | "__neighbours" | "__bgColor"
+                | "identifier" => true,
+                "layerInstances" => matches!(
+                    rest,
+                    [Segment::Item(_, _), Segment::Key(entities), Segment::Item(_, _), Segment::Key(coord)]
+                        if entities == "entityInstances" && matches!(coord.as_str(), "__worldX" | "__worldY")
+                ),
+                _ => false,
+            };
+            if !placement {
+                return false;
+            }
+            edits.push((key, &path[2..], change));
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        let mut affected = HashSet::new();
+        for (key, path, c) in edits {
+            let level = p.level_summary_mut(key).expect("resolved level");
+            put(level, path, if undo { &c.before } else { &c.after });
+            affected.insert(key);
+        }
+        for c in &self.changes {
+            if matches!(c.path.first(), Some(Segment::Key(k)) if k=="toc") {
+                put(
+                    &mut p.json,
+                    &c.path,
+                    if undo { &c.before } else { &c.after },
+                );
+            }
+        }
+        for key in affected {
+            p.refresh_external_summary(key);
+        }
+        true
+    }
+
+    // A translation cannot change incoming references. Recalculate world
+    // coordinates in the current layout, even if the level has since moved.
+    fn restore_level(&self, p: &mut Project, key: LevelKey, undo: bool) -> crate::Result<()> {
+        if self.layer_uids.is_some() {
+            self.restore(p, undo, true);
+            return Ok(());
+        }
+        let translation = self.changes.iter().all(|change| {
+            let path = match change.path.as_slice() {
+                [Segment::Key(worlds), Segment::Item(_, _), rest @ ..] if worlds == "worlds" => {
+                    rest
+                }
+                path => path,
+            };
+            let [
+                Segment::Key(levels),
+                Segment::Item(id, level),
+                Segment::Key(layers),
+                Segment::Item(_, _),
+                Segment::Key(entities),
+                Segment::Item(_, _),
+                Segment::Key(field),
+                tail @ ..,
+            ] = path
+            else {
+                return false;
+            };
+            levels == "levels"
+                && id == "iid"
+                && level.as_str() == self.level_iid.as_deref()
+                && layers == "layerInstances"
+                && entities == "entityInstances"
+                && match field.as_str() {
+                    "px" | "__grid" => matches!(tail, [] | [Segment::Index(0 | 1)]),
+                    "__worldX" | "__worldY" => tail.is_empty(),
+                    _ => false,
+                }
+        });
+        p.edit_document(|p| {
+            self.restore(p, undo, true);
+            if translation {
+                p.refresh_level_entities(key)
+            } else {
+                p.refresh_derived_data()
+            }
+        })
+    }
+
     fn restore(&self, p: &mut Project, undo: bool, selective: bool) {
         if let (Some(iid), Some(uids)) = (&self.level_iid, &self.layer_uids) {
             let Some((key, _)) = p.level_by_iid(iid) else {
                 return;
             };
-            let mut current = Snapshot::capture_layers(p, iid, uids);
+            if self.changes.is_empty() {
+                if !self.buffer_edits.is_empty() {
+                    buffers::restore(
+                        p.level_mut(key).expect("resolved level"),
+                        &self.buffer_edits,
+                        undo,
+                    );
+                }
+                self.restore_grid_presence(p, undo, selective);
+                return;
+            }
+            let mut current = Snapshot::capture_layers(p, iid, uids, false);
             if let (Some(old), Some(new)) = (&current.base, &self.base)
                 && old != new
             {
@@ -470,6 +719,65 @@ impl Action {
                     }
                 }
             }
+            if !self.buffer_edits.is_empty() {
+                buffers::restore(
+                    p.level_mut(key).expect("resolved level"),
+                    &self.buffer_edits,
+                    undo,
+                );
+            }
+            self.restore_grid_presence(p, undo, selective);
+            return;
+        }
+        // The common entity edit affects only the focused Level's layers.
+        // Reuse its live external document; structural edits, cross-Level effects,
+        // TOC updates and path rebasing retain the full restore below.
+        if let Some(iid) = &self.level_iid
+            && !p.external_levels.is_empty()
+            && self.base.as_deref() == p.path.as_deref().and_then(|path| path.parent())
+            && let Some((key, _)) = p.level_by_iid(iid)
+            && stub(p, key)["externalRelPath"].is_string()
+        {
+            let layers_path = |change: &Change| {
+                let path = match change.path.as_slice() {
+                    [Segment::Key(worlds), Segment::Item(_, _), tail @ ..]
+                        if worlds == "worlds" =>
+                    {
+                        tail
+                    }
+                    path => path,
+                };
+                match path {
+                    [
+                        Segment::Key(levels),
+                        Segment::Item(field, id),
+                        Segment::Key(layers),
+                        ..,
+                    ] if levels == "levels"
+                        && field == "iid"
+                        && id == iid
+                        && layers == "layerInstances" =>
+                    {
+                        Some(change.path.len() - path.len() + 2)
+                    }
+                    _ => None,
+                }
+            };
+            if self.changes.iter().all(|c| layers_path(c).is_some()) {
+                let level = p.level_mut(key).expect("resolved level");
+                for change in &self.changes {
+                    let path = &change.path[layers_path(change).unwrap()..];
+                    put(
+                        level,
+                        path,
+                        if undo { &change.before } else { &change.after },
+                    );
+                }
+                self.restore_grid_presence(p, undo, selective);
+                return;
+            }
+        }
+        if self.restore_placement(p, undo) {
             self.restore_grid_presence(p, undo, selective);
             return;
         }
@@ -698,9 +1006,7 @@ impl History {
         if self.pending.is_none()
             && let Some(iid) = p.level(key).and_then(|level| level["iid"].as_str())
         {
-            let mut snapshot = Snapshot::capture(p);
-            snapshot.level_iid = Some(iid.into());
-            self.pending = Some(snapshot);
+            self.pending = Some(Snapshot::begin_document(p, Some(iid)));
         }
     }
     /// Snapshot only manual paint data and the generated layers that painting can change.
@@ -731,7 +1037,7 @@ impl History {
                 uids.insert(uid);
             }
         }
-        self.pending = Some(Snapshot::capture_layers(p, iid, &uids));
+        self.pending = Some(Snapshot::capture_layers(p, iid, &uids, true));
     }
     /// Visibility changes only the addressed layer instance.
     pub fn begin_layer_visibility(&mut self, p: &Project, key: LevelKey, index: usize) {
@@ -741,13 +1047,18 @@ impl History {
                 .and_then(|layer| layer["layerDefUid"].as_i64())
             && let Some(iid) = p.level(key).and_then(|level| level["iid"].as_str())
         {
-            self.pending = Some(Snapshot::capture_layers(p, iid, &BTreeSet::from([uid])));
+            self.pending = Some(Snapshot::capture_layers(
+                p,
+                iid,
+                &BTreeSet::from([uid]),
+                true,
+            ));
         }
     }
 
     pub fn begin_project(&mut self, p: &Project) {
         if self.pending.is_none() {
-            self.pending = Some(Snapshot::capture(p));
+            self.pending = Some(Snapshot::begin_document(p, None));
         }
     }
     pub fn commit(&mut self, p: &Project) -> bool {
@@ -755,7 +1066,10 @@ impl History {
             return false;
         };
         let mut action = Action::between(snapshot, p);
-        if action.changes.is_empty() && action.grid_presence.is_empty() {
+        if action.changes.is_empty()
+            && action.buffer_edits.is_empty()
+            && action.grid_presence.is_empty()
+        {
             return false;
         }
         self.mark_action_levels_modified(&action);
@@ -844,15 +1158,7 @@ impl History {
         };
         self.pending = None;
         let action = self.undo.remove(index);
-        if action.layer_uids.is_some() {
-            action.restore(p, true, true);
-        } else if p
-            .edit_document(|p| {
-                action.restore(p, true, true);
-                p.refresh_derived_data()
-            })
-            .is_err()
-        {
+        if action.restore_level(p, key, true).is_err() {
             self.undo.insert(index, action);
             return false;
         }
@@ -872,15 +1178,7 @@ impl History {
         };
         self.pending = None;
         let action = self.redo.remove(index);
-        if action.layer_uids.is_some() {
-            action.restore(p, false, true);
-        } else if p
-            .edit_document(|p| {
-                action.restore(p, false, true);
-                p.refresh_derived_data()
-            })
-            .is_err()
-        {
+        if action.restore_level(p, key, false).is_err() {
             self.redo.insert(index, action);
             return false;
         }

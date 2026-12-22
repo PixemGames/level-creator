@@ -474,7 +474,11 @@ fn refresh_field(
     }
     Ok(())
 }
-pub(crate) fn refresh_field_values(p: &mut Project, refs: &EntityReferences) -> Result<()> {
+pub(crate) fn refresh_field_values(
+    p: &mut Project,
+    refs: &EntityReferences,
+    keys: &[LevelKey],
+) -> Result<()> {
     for definition in field_defs(p) {
         if base(&definition).contains("Enum.")
             && !definition["defaultOverride"].is_null()
@@ -503,9 +507,9 @@ pub(crate) fn refresh_field_values(p: &mut Project, refs: &EntityReferences) -> 
         groups: groups.each_ref(),
         identifier_style: &style,
     };
-    for key in p.level_keys() {
+    for &key in keys {
         let level = p
-            .level_mut(key)
+            .level_summary_mut(key)
             .ok_or_else(|| invalid("level not loaded"))?;
         let sort = |fields: &mut Vec<Value>| {
             fields.sort_by_key(|f| order.get(&f["defUid"]).copied().unwrap_or(usize::MAX));
@@ -538,6 +542,14 @@ pub(crate) fn refresh_field_values(p: &mut Project, refs: &EntityReferences) -> 
     }
     Ok(())
 }
+fn refresh_instance(p: &mut Project, key: LevelKey, entity: Option<&str>) -> Result<()> {
+    if entity.is_some() {
+        p.refresh_level_entities(key)
+    } else {
+        p.refresh_derived_data()
+    }
+}
+
 fn refresh_fields(p: &mut Project) -> Result<()> {
     p.refresh_derived_data()
 }
@@ -722,7 +734,7 @@ impl Project {
             {
                 symmetry(p, source, &d, &old, &f)?;
             }
-            refresh_fields(p)
+            refresh_instance(p, key, entity)
         })
     }
 
@@ -738,7 +750,7 @@ impl Project {
             let d = field_def(p, uid)?;
             let wrappers = p.field_wrappers(key, entity, &d, value, enforce_length)?;
             p.write_field_wrappers(key, entity, &d, wrappers)?;
-            refresh_fields(p)
+            refresh_instance(p, key, entity)
         })
     }
 
@@ -753,7 +765,7 @@ impl Project {
         self.edit_document(|p| {
             let changed = p.apply_field_values(key, entity, fields)?;
             if changed {
-                refresh_fields(p)?;
+                refresh_instance(p, key, entity)?;
             }
             Ok(changed)
         })
@@ -1099,7 +1111,7 @@ impl Project {
         self.edit_document(|p| {
             let d = field_def(p, uid)?;
             p.write_field_wrappers(key, entity, &d, Vec::new())?;
-            refresh_fields(p)
+            refresh_instance(p, key, entity)
         })
     }
     pub fn add_field_definition(

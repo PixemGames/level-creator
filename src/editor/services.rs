@@ -71,7 +71,7 @@ fn save_folder_conflicts(path: &Path) -> bool {
 fn unreadable_auto_tile_caches(project: &Project) -> Vec<(LevelKey, usize, i64)> {
     let mut repairs = Vec::new();
     for key in project.level_keys() {
-        let Some(level) = project.level(key) else {
+        let Some(level) = project.level_summary(key) else {
             continue;
         };
         for (index, layer) in level["layerInstances"]
@@ -299,7 +299,7 @@ impl EditorApp {
                         && let Some(project) = &self.project
                     {
                         for key in project.level_keys() {
-                            if let Some(level) = project.level(key) {
+                            if let Some(level) = project.level_summary(key) {
                                 self.history.mark_level_modified(level);
                             }
                         }

@@ -796,8 +796,35 @@ impl Project {
         )
     }
 
+    pub(crate) fn cached_rule_order(
+        &self,
+        level: &Value,
+        layer: &Value,
+        definition: &Value,
+    ) -> Option<BTreeMap<i64, usize>> {
+        if definition["type"] == "AutoLayer"
+            && linked_rule_source_uid(definition)
+                .and_then(|uid| self.layer_def(uid))
+                .is_none()
+        {
+            return None;
+        }
+        Some(
+            active_rules(level, layer, definition)
+                .rev()
+                .enumerate()
+                .filter_map(|(rank, rule)| Some((rule["uid"].as_i64()?, rank)))
+                .collect(),
+        )
+    }
+
     fn order_cached_tiles(&mut self, preserve_disjoint: bool) {
+        let validated = self.buffer_definitions_unchanged();
         for key in self.level_keys() {
+            if validated && self.deferred_level(key) {
+                continue;
+            }
+
             let Some(level) = self.level(key) else {
                 continue;
             };
@@ -810,18 +837,9 @@ impl Project {
                         return None;
                     }
                     let definition = self.layer_def(layer["layerDefUid"].as_i64()?)?;
-                    if definition["type"] == "AutoLayer"
-                        && linked_rule_source_uid(definition)
-                            .and_then(|uid| self.layer_def(uid))
-                            .is_none()
-                    {
+                    let Some(order) = self.cached_rule_order(level, layer, definition) else {
                         return Some((index, Vec::new()));
-                    }
-                    let order: BTreeMap<_, _> = active_rules(level, layer, definition)
-                        .rev()
-                        .enumerate()
-                        .filter_map(|(rank, rule)| Some((rule["uid"].as_i64()?, rank)))
-                        .collect();
+                    };
                     let sort_key = |tile: &Value| {
                         let rule = tile["d"][0].as_i64()?;
                         Some((*order.get(&rule)?, tile["d"][1].as_i64()?))

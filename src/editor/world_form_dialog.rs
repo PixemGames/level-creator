@@ -251,7 +251,7 @@ impl EditorApp {
                 &p.cleanup_identifier("Level1"),
                 p.level_keys()
                     .into_iter()
-                    .filter_map(|k| p.level(k)?["identifier"].as_str()),
+                    .filter_map(|k| p.level_summary(k)?["identifier"].as_str()),
             );
             let level = p.add_level(Some(world), &name, 256, 256)?;
             p.level_mut(level).unwrap()["useAutoIdentifier"] = serde_json::json!(true);

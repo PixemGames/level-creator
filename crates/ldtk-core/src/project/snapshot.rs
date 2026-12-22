@@ -219,7 +219,12 @@ impl Project {
         // Many layers and fields refer to the same asset.
         let mut references = BTreeSet::new();
         collect_resource_paths(&self.json, &mut references);
-        for level in self.external_levels.values() {
+        for level in self
+            .external_levels
+            .0
+            .values()
+            .map(super::Document::summary)
+        {
             collect_resource_paths(level, &mut references);
         }
         for reference in references {

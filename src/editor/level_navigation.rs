@@ -154,7 +154,7 @@ impl EditorApp {
                 self.camera_motion.translate_center(offset);
             }
             if world {
-                let one_level = project.levels_in_world(key.world).nth(1).is_none();
+                let one_level = project.level_summaries_in_world(key.world).nth(1).is_none();
                 self.camera_motion
                     .enter_world(canvas::bounds(project, key, true), one_level);
             } else {

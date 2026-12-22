@@ -214,7 +214,7 @@ impl EditorApp {
         };
         let Some(key) = project.iter_level_keys().find(|&key| {
             project
-                .level(key)
+                .level_summary(key)
                 .is_some_and(|level| snapshot.matches(level))
         }) else {
             return;
@@ -266,7 +266,7 @@ impl EditorApp {
         };
         let offset = if self.world {
             let Some((key, _)) = project
-                .levels_in_world(selected.world)
+                .level_summaries_in_world(selected.world)
                 .find(|(_, l)| snapshot.matches(l))
             else {
                 return;

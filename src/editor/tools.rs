@@ -572,7 +572,7 @@ impl EditorApp {
                         let index = insertion - usize::from(insertion > key.level);
                         project.move_level_to_world(key, key.world, index)
                     } else {
-                        project.refresh_derived_data().map(|()| key)
+                        project.finish_level_placement(&[key]).map(|()| key)
                     };
                     match next {
                         Ok(next) => {
@@ -656,7 +656,7 @@ impl EditorApp {
                     let project = self.project.as_mut().unwrap();
                     let entity = &project.layer(key, layer).unwrap()["entityInstances"][index];
                     self.history.mark_entity_change(project, key, layer, entity);
-                    if let Err(error) = project.refresh_derived_data() {
+                    if let Err(error) = project.refresh_level_entities(key) {
                         self.history.cancel(project);
                         self.async_paint = None;
                         self.status = error.to_string();
@@ -1253,10 +1253,12 @@ impl EditorApp {
             modifiers.alt,
             self.viewport.zoom * density,
         );
-        if let Some(level) = self.project.as_mut().and_then(|p| p.level_mut(key)) {
-            level["worldX"] = json!(x);
-            level["worldY"] = json!(y);
-            level["worldDepth"] = json!(depth);
+        if let Some(project) = &mut self.project
+            && let Err(error) = project.preview_level_position(key, [x, y], Some(depth))
+        {
+            self.cancel_gesture();
+            self.status = error.to_string();
+            self.status_error = true;
         }
         true
     }

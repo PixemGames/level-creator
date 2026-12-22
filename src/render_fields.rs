@@ -348,7 +348,7 @@ impl Scene<'_> {
                                 "@({} in {})",
                                 text(entity, "__identifier", "Entity"),
                                 self.project
-                                    .level(key)
+                                    .level_summary(key)
                                     .map(|l| text(l, "identifier", "Level"))
                                     .unwrap_or("Level")
                             ),
@@ -825,8 +825,8 @@ impl Scene<'_> {
                 } else {
                     pair(&entity["px"], [0.; 2])
                 };
-                let source_level = self.project.level(source_key).unwrap();
-                let target_level = self.project.level(key).unwrap();
+                let source_level = self.project.level_summary(source_key).unwrap();
+                let target_level = self.project.level_summary(key).unwrap();
                 let world_origin = [
                     number(source_level, "worldX", 0.) - number(target_level, "worldX", 0.),
                     number(source_level, "worldY", 0.) - number(target_level, "worldY", 0.),
@@ -1053,9 +1053,12 @@ impl Scene<'_> {
                 } else {
                     pair(&target["px"], [0.; 2])
                 };
-                let from = self.project.level(key).unwrap();
-                let to = self.project.level(target_key).unwrap();
-                let selected = self.project.level(self.options.selected).unwrap_or(from);
+                let from = self.project.level_summary(key).unwrap();
+                let to = self.project.level_summary(target_key).unwrap();
+                let selected = self
+                    .project
+                    .level_summary(self.options.selected)
+                    .unwrap_or(from);
                 let target_origin = if self.options.world {
                     [number(to, "worldX", 0.), number(to, "worldY", 0.)]
                 } else {
@@ -1237,7 +1240,7 @@ impl<'a> EntityIndex<'a> {
         let link_definitions = self.link_definitions();
         let mut records = EntityRecords::default();
         for key in self.project.level_keys() {
-            let Some(level) = self.project.level(key) else {
+            let Some(level) = self.project.level_summary(key) else {
                 continue;
             };
             for layer in values(&level["layerInstances"]) {

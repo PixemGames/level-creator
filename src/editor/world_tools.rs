@@ -105,8 +105,8 @@ fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
 
 fn require_level(project: &Project, iid: &str) -> ldtk_core::Result<LevelKey> {
     project
-        .level_by_iid(iid)
-        .map(|(key, _)| key)
+        .iter_level_keys()
+        .find(|key| project.level_summary(*key).is_some_and(|l| l["iid"] == iid))
         .ok_or_else(|| ldtk_core::Error::Invalid("selected level no longer exists".into()))
 }
 
@@ -122,7 +122,7 @@ pub(super) fn duplicate_world_level(
         project
             .level_keys()
             .into_iter()
-            .filter_map(|key| project.level(key)?["identifier"].as_str()),
+            .filter_map(|key| project.level_summary(key)?["identifier"].as_str()),
     );
     let auto = source["useAutoIdentifier"].clone();
     let copy = project.duplicate_level(key, &name)?;
@@ -169,13 +169,13 @@ fn place_world_group(
     origins: &[(String, [i32; 2])],
     delta: [i32; 2],
 ) -> ldtk_core::Result<()> {
+    let mut moved = Vec::with_capacity(origins.len());
     for (iid, origin) in origins {
         let key = require_level(project, iid)?;
-        let level = project.level_mut(key).unwrap();
-        level["worldX"] = json!(origin[0] + delta[0]);
-        level["worldY"] = json!(origin[1] + delta[1]);
+        project.preview_level_position(key, [origin[0] + delta[0], origin[1] + delta[1]], None)?;
+        moved.push(key);
     }
-    project.refresh_derived_data()
+    project.finish_level_placement(&moved)
 }
 
 pub(super) fn linear_world_axis(project: &Project, key: LevelKey) -> Option<usize> {
@@ -313,7 +313,7 @@ impl EditorApp {
         let Some(iid) = self
             .project
             .as_ref()
-            .and_then(|p| p.level(key))
+            .and_then(|p| p.level_summary(key))
             .and_then(|l| l["iid"].as_str())
             .map(str::to_owned)
         else {
@@ -333,7 +333,7 @@ impl EditorApp {
         let levels = project
             .level_keys_in_world(selected.world)
             .filter_map(|key| {
-                let level = project.level(key)?;
+                let level = project.level_summary(key)?;
                 Some((level["iid"].as_str()?, level))
             })
             .collect::<std::collections::HashMap<_, _>>();
@@ -361,7 +361,7 @@ impl EditorApp {
         let Some(project) = &self.project else {
             return [0, 0];
         };
-        let Some(level) = project.level(anchor) else {
+        let Some(level) = project.level_summary(anchor) else {
             return [0, 0];
         };
         let container = anchor
@@ -443,7 +443,7 @@ impl EditorApp {
         let levels = canvas::placements(project, anchor)
             .into_iter()
             .filter_map(|(key, bounds)| {
-                let level = project.level(key)?;
+                let level = project.level_summary(key)?;
                 let iid = level["iid"].as_str()?;
                 let size = [
                     number(level, "pxWid", 0.) as i32,

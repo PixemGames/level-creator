@@ -250,7 +250,7 @@ impl EditorApp {
                 .into_iter()
                 .filter_map(|key| {
                     project
-                        .level(key)?
+                        .level_summary(key)?
                         .get("identifier")?
                         .as_str()
                         .map(str::to_owned)

@@ -816,7 +816,7 @@ impl EditorApp {
                     );
                     let project = self.project.as_ref().unwrap();
                     let depths = project
-                        .levels_in_world(key.world)
+                        .level_summaries_in_world(key.world)
                         .filter(|(other, _)| *other != key)
                         .map(|(_, level)| level["worldDepth"].as_i64().unwrap_or(0));
                     let depth = level["worldDepth"].as_i64().unwrap_or(0);
@@ -960,7 +960,7 @@ impl EditorApp {
                         p.level_keys()
                             .into_iter()
                             .filter(|other| *other != key)
-                            .filter_map(|other| p.level(other)?["identifier"].as_str())
+                            .filter_map(|other| p.level_summary(other)?["identifier"].as_str())
                     ));
                 }
                 if let Some(path) = patch["bgRelPath"].as_str() {

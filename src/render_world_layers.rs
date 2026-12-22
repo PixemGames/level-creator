@@ -100,6 +100,34 @@ impl WorldCells {
     }
 }
 
+// Both paths use the same coverage, clipping and colour rules. Only the
+// source of tile data differs when rendering an indexed external level.
+enum TileRef<'a> {
+    Json(&'a Value),
+    Indexed(&'a ldtk_core::WorldTile),
+}
+
+impl TileRef<'_> {
+    fn anchor(&self) -> [f32; 2] {
+        match self {
+            Self::Json(tile) => pair(tile_anchor(tile), [0.; 2]),
+            Self::Indexed(tile) => tile.px.map(|v| v as f32),
+        }
+    }
+    fn source(&self) -> [i32; 2] {
+        match self {
+            Self::Json(tile) => pair(&tile["src"], [0.; 2]).map(|v| v as i32),
+            Self::Indexed(tile) => tile.src,
+        }
+    }
+    fn id(&self) -> usize {
+        match self {
+            Self::Json(tile) => tile["t"].as_u64().unwrap_or(u64::MAX) as usize,
+            Self::Indexed(tile) => usize::try_from(tile.id).unwrap_or(usize::MAX),
+        }
+    }
+}
+
 impl Scene<'_> {
     pub(super) fn world_layers(
         &mut self,
@@ -107,6 +135,7 @@ impl Scene<'_> {
         level: &Value,
         origin: [f32; 2],
         edge_region: Option<Rect>,
+        overview: Option<&[ldtk_core::WorldLayer]>,
     ) -> usize {
         let clip = painter.clip_rect();
         let mut done = WorldCells::default();
@@ -157,7 +186,8 @@ impl Scene<'_> {
             }
         }
         let mut count = 0;
-        for layer in values(&level["layerInstances"]) {
+        for (index, layer) in values(&level["layerInstances"]).iter().enumerate() {
+            let indexed = overview.and_then(|layers| layers.get(index));
             let uid = layer["layerDefUid"].as_i64().unwrap_or(-1);
             let def = self.project.layer_def(uid).unwrap_or(&Value::Null);
             if layer["__type"] == "Entities" || def["renderInWorldView"] == false {
@@ -178,15 +208,16 @@ impl Scene<'_> {
                     continue;
                 }
                 let cells = values(&layer["intGridCsv"]);
+                let len = indexed.map_or(cells.len(), |l| l.cells.len());
                 let columns = visible_cell_range(
-                    0..width.min(cells.len()) as i64,
+                    0..width.min(len) as i64,
                     grid,
                     |x| project_axis(0, x),
                     clip.left(),
                     clip.right(),
                 );
                 let rows = visible_cell_range(
-                    0..cells.len().div_ceil(width) as i64,
+                    0..len.div_ceil(width) as i64,
                     grid,
                     |y| project_axis(1, y),
                     clip.top(),
@@ -195,12 +226,22 @@ impl Scene<'_> {
                 done.track_visible(grid as i32, columns.clone(), rows.clone());
                 let visible_cells = rows.flat_map(|y| {
                     let start = y as usize * width;
-                    let row = &cells[start..(start + width).min(cells.len())];
+                    let row_len = width.min(len - start);
                     let py = y as f32 * grid;
                     let top = project_axis(1, py);
                     let bottom = project_axis(1, py + grid);
-                    (columns.start..columns.end.min(row.len() as i64))
-                        .map(move |x| (x, y, top, bottom, row[x as usize].as_i64().unwrap_or(0)))
+                    (columns.start..columns.end.min(row_len as i64)).map(move |x| {
+                        (
+                            x,
+                            y,
+                            top,
+                            bottom,
+                            indexed.map_or_else(
+                                || cells[start + x as usize].as_i64().unwrap_or(0),
+                                |l| i64::from(l.cells[start + x as usize]),
+                            ),
+                        )
+                    })
                 });
                 let mut color = super::intgrid_cell_colors(def, 1.);
                 let shapes = visible_cells.filter_map(|(x, y, top, bottom, value)| {
@@ -245,8 +286,15 @@ impl Scene<'_> {
             } else {
                 values(&layer["autoLayerTiles"])
             };
+            let compact = indexed.map(|layer| {
+                if manual_tiles {
+                    &layer.manual
+                } else {
+                    &layer.generated
+                }
+            });
             // Four bounds over the signed cell domain take up to 128 projections.
-            let visible = (tiles.len() >= 128).then(|| {
+            let visible = (compact.map_or(tiles.len(), Vec::len) >= 128).then(|| {
                 // Tile anchors can be negative or outside the nominal layer dimensions.
                 let cell_domain = i64::from(i32::MIN)..i64::from(i32::MAX) + 1;
                 let columns = visible_cell_range(
@@ -282,16 +330,16 @@ impl Scene<'_> {
                 }
             }
             let mut averages = [None; 256];
-            let mut emit = |tile: &Value| {
-                let px = values(tile_anchor(tile));
-                let x = cell(px.first().and_then(Value::as_f64).unwrap_or(0.) as f32);
+            let mut emit = |tile: TileRef<'_>| {
+                let px = tile.anchor();
+                let x = cell(px[0]);
                 if visible
                     .as_ref()
                     .is_some_and(|(columns, _)| !columns.contains(&i64::from(x)))
                 {
                     return;
                 }
-                let y = cell(px.get(1).and_then(Value::as_f64).unwrap_or(0.) as f32);
+                let y = cell(px[1]);
                 if visible
                     .as_ref()
                     .is_some_and(|(_, rows)| !rows.contains(&i64::from(y)))
@@ -315,14 +363,10 @@ impl Scene<'_> {
                     return;
                 }
                 let color = if colors.is_empty() {
-                    let src = pair(&tile["src"], [0.; 2]);
-                    self.assets.average_tile_color(
-                        &atlas_path,
-                        [src[0] as i32, src[1] as i32],
-                        [atlas_grid; 2],
-                    )
+                    self.assets
+                        .average_tile_color(&atlas_path, tile.source(), [atlas_grid; 2])
                 } else {
-                    let id = tile["t"].as_u64().unwrap_or(u64::MAX) as usize;
+                    let id = tile.id();
                     let decode = || super::decode_tile_average(colors, id);
                     if let Some(slot) = averages.get_mut(id) {
                         *slot.get_or_insert_with(decode)
@@ -340,10 +384,20 @@ impl Scene<'_> {
                 painter.rect_filled(dst, 0., Color32::from_rgb(color[0], color[1], color[2]));
                 count += 1;
             };
-            if manual_tiles {
-                groups.flatten().rev().for_each(&mut emit);
+            if let Some(tiles) = compact {
+                let tiles = tiles.iter().map(TileRef::Indexed);
+                if manual_tiles {
+                    tiles.rev().for_each(&mut emit);
+                } else {
+                    tiles.for_each(&mut emit);
+                }
             } else {
-                groups.flatten().for_each(&mut emit);
+                let tiles = groups.flatten().map(TileRef::Json);
+                if manual_tiles {
+                    tiles.rev().for_each(&mut emit);
+                } else {
+                    tiles.for_each(&mut emit);
+                }
             }
         }
         for fd in values(&self.project.json["defs"]["levelFields"]) {

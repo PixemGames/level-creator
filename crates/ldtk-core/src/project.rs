@@ -13,15 +13,18 @@ use std::{
 
 mod levels;
 mod neighbours;
+mod residency;
+use residency::{Document, Revision};
 mod snapshot;
 mod toc;
 pub use levels::{EntityMatch, LevelKey};
+pub use residency::{WorldLayer, WorldTile};
 pub use snapshot::FilesystemSnapshot;
 use snapshot::bytes_fingerprint;
 
 /// External documents share data between project snapshots until edited.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExternalLevels(BTreeMap<String, Arc<Value>>);
+pub struct ExternalLevels(BTreeMap<String, Document>);
 
 impl ExternalLevels {
     pub fn len(&self) -> usize {
@@ -32,34 +35,75 @@ impl ExternalLevels {
         self.0.is_empty()
     }
 
+    pub(crate) fn same_revision(&self, other: &Self, path: &str) -> bool {
+        self.0
+            .get(path)
+            .zip(other.0.get(path))
+            .is_some_and(|(a, b)| Arc::ptr_eq(&a.revision, &b.revision))
+    }
+
+    pub(crate) fn shares_buffers(&self, other: &Self, path: &str) -> bool {
+        self.0
+            .get(path)
+            .zip(other.0.get(path))
+            .is_some_and(|(a, b)| a.shares_buffers(b))
+    }
+
+    fn summary(&self, path: &str) -> Option<&Value> {
+        self.0.get(path).map(Document::summary)
+    }
+
+    /// Discard decoded buffers which have not been read since the last call.
+    pub fn release_unused(&mut self) -> usize {
+        self.release_unused_batch(true, usize::MAX)
+    }
+
+    /// Mark inactive views once per interval, then spread destruction over
+    /// subsequent frames. A view touched again before its turn stays resident.
+    pub fn release_unused_batch(&mut self, mark: bool, limit: usize) -> usize {
+        if mark {
+            for document in self.0.values_mut() {
+                document.mark_idle();
+            }
+        }
+        let mut released = 0;
+        for document in self.0.values_mut() {
+            if released == limit {
+                break;
+            }
+            released += usize::from(document.release_unused());
+        }
+        released
+    }
+
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &String> {
         self.0.keys()
     }
 
     pub fn values(&self) -> impl ExactSizeIterator<Item = &Value> {
-        self.0.values().map(Arc::as_ref)
+        self.0.values().map(Document::value)
     }
 
     pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut Value> {
-        self.0.values_mut().map(Arc::make_mut)
+        self.0.values_mut().map(Document::edit)
     }
 
     pub fn get(&self, path: &str) -> Option<&Value> {
-        self.0.get(path).map(Arc::as_ref)
+        self.0.get(path).map(Document::value)
     }
 
     pub fn get_mut(&mut self, path: &str) -> Option<&mut Value> {
-        self.0.get_mut(path).map(Arc::make_mut)
+        self.0.get_mut(path).map(Document::edit)
     }
 
     pub fn insert(&mut self, path: String, level: Value) -> Option<Value> {
         self.0
-            .insert(path, Arc::new(level))
-            .map(Arc::unwrap_or_clone)
+            .insert(path, Revision::plain(level).into())
+            .map(Document::into_value)
     }
 
     pub fn remove(&mut self, path: &str) -> Option<Value> {
-        self.0.remove(path).map(Arc::unwrap_or_clone)
+        self.0.remove(path).map(Document::into_value)
     }
 
     pub fn clear(&mut self) {
@@ -70,10 +114,10 @@ impl ExternalLevels {
     pub(crate) fn reuse_equal_documents(&mut self, previous: &Self) {
         for (path, level) in &mut self.0 {
             if let Some(old) = previous.0.get(path)
-                && !Arc::ptr_eq(level, old)
-                && level.as_ref() == old.as_ref()
+                && !Arc::ptr_eq(&level.revision, &old.revision)
+                && level == old
             {
-                *level = Arc::clone(old);
+                *level = old.clone();
             }
         }
     }
@@ -83,7 +127,7 @@ impl Index<&str> for ExternalLevels {
     type Output = Value;
 
     fn index(&self, path: &str) -> &Value {
-        &self.0[path]
+        self.0[path].value()
     }
 }
 
@@ -99,6 +143,7 @@ pub struct Project {
 
 struct ExternalLevelCache {
     settings: [Value; 4],
+    layer_defs: Option<Value>,
     fingerprints: BTreeMap<PathBuf, ExternalLevelFingerprint>,
 }
 
@@ -108,14 +153,14 @@ struct ExternalLevelFingerprint {
     // Only share a parsed revision on reload. An editable value can differ from its saved JSON.
     parsed: bool,
     // A write via Arc::make_mut detaches this reference. The cache never owns a level.
-    level: Weak<Value>,
+    level: Weak<Revision>,
 }
 
 #[derive(Default)]
 struct PublishedDocuments {
     root: Vec<u8>,
     // These levels were parsed from the same bytes that the save left on disk.
-    reusable_levels: BTreeMap<PathBuf, (Arc<Value>, usize, u64)>,
+    reusable_levels: BTreeMap<PathBuf, (Arc<Revision>, usize, u64)>,
 }
 
 enum LoadSource<'a> {
@@ -136,10 +181,12 @@ impl ExternalLevelCache {
     fn capture(
         root: &Value,
         fingerprints: BTreeMap<PathBuf, ExternalLevelFingerprint>,
+        validated: bool,
     ) -> Option<Arc<Self>> {
         (!fingerprints.is_empty()).then(|| {
             Arc::new(Self {
                 settings: external_level_save_settings(root).map(Value::clone),
+                layer_defs: validated.then(|| root["defs"]["layers"].clone()),
                 fingerprints,
             })
         })
@@ -149,13 +196,12 @@ impl ExternalLevelCache {
         &self,
         path: &Path,
         level: &Value,
-        revision: Option<&Arc<Value>>,
+        revision: &Arc<Revision>,
         same_path: bool,
-        checked_before_reload: Option<u64>,
+        checked_fingerprint: Option<u64>,
     ) -> Option<(Option<Vec<u8>>, &ExternalLevelFingerprint)> {
         let cached = self.fingerprints.get(path)?;
-        let unchanged =
-            revision.is_some_and(|revision| Arc::as_ptr(revision) == cached.level.as_ptr());
+        let unchanged = Arc::as_ptr(revision) == cached.level.as_ptr();
         if same_path && !unchanged {
             return None;
         }
@@ -163,8 +209,8 @@ impl ExternalLevelCache {
         if !metadata.is_file() || metadata.len() != cached.length as u64 {
             return None;
         }
-        if same_path && cached.parsed && checked_before_reload == Some(cached.bytes) {
-            // Reload checks the disk against these bytes after publication.
+        if same_path && checked_fingerprint == Some(cached.bytes) {
+            // The guarded save verifies all destinations immediately before publication.
             return Some((None, cached));
         }
         let mut bytes = Vec::new();
@@ -346,6 +392,10 @@ impl Project {
         if total > 0 {
             progress(0, total);
         }
+        let cache = cache
+            .filter(|cache| cache.layer_defs.as_ref() == Some(&project.json["defs"]["layers"]));
+        let indexing = (project.json["jsonVersion"] == "1.5.4")
+            .then(|| OutputCompatibility::new(&project.json));
         let mut done = 0;
         for key in keys {
             let stub = project.level_stub(key).expect("enumerated level");
@@ -358,7 +408,13 @@ impl Project {
                 {
                     (value, length, Some(fingerprint))
                 } else {
-                    match read_external_level(&external, fingerprint_levels, cache) {
+                    match read_external_level(
+                        &external,
+                        fingerprint_levels,
+                        cache,
+                        &project,
+                        indexing.as_ref(),
+                    ) {
                         Ok(result) => result,
                         Err(error) if project.json["externalLevels"] == true => {
                             let (repaired, value, bytes) =
@@ -372,7 +428,7 @@ impl Project {
                             rel = repaired;
                             external = base.join(&rel);
                             (
-                                Arc::new(value),
+                                Revision::plain(value),
                                 bytes.len(),
                                 fingerprint_levels.then(|| bytes_fingerprint(&bytes)),
                             )
@@ -385,7 +441,7 @@ impl Project {
                         "duplicate external level path: {rel}"
                     )));
                 }
-                if !value.is_object() {
+                if !value.summary.is_object() {
                     return Err(Error::Invalid(format!(
                         "external level {rel} must be an object"
                     )));
@@ -404,16 +460,30 @@ impl Project {
                         },
                     );
                 }
-                project.external_levels.0.insert(rel, value);
+                project.external_levels.0.insert(rel, value.into());
                 done += 1;
                 progress(done, total);
             }
         }
         if !project.repaired_external_paths {
-            project.external_level_cache = ExternalLevelCache::capture(&project.json, fingerprints);
+            project.external_level_cache =
+                ExternalLevelCache::capture(&project.json, fingerprints, true);
         }
         project.path = Some(path);
         Ok(project)
+    }
+
+    pub(crate) fn buffer_definitions_unchanged(&self) -> bool {
+        self.external_level_cache
+            .as_ref()
+            .is_some_and(|cache| cache.layer_defs.as_ref() == Some(&self.json["defs"]["layers"]))
+    }
+
+    pub(crate) fn deferred_level(&self, key: LevelKey) -> bool {
+        self.level_stub(key)
+            .and_then(|stub| stub["externalRelPath"].as_str())
+            .and_then(|rel| self.external_levels.0.get(rel))
+            .is_some_and(|doc| doc.revision.deferred())
     }
 
     /// Project-relative path used when publishing a level under its generated filename.
@@ -508,7 +578,7 @@ impl Project {
                     let level = candidate.external_levels.0.remove(&old).ok_or_else(|| {
                         Error::Invalid(format!("external level {old} has not been loaded"))
                     })?;
-                    let rel = candidate.external_level_rel_path(&path, idx, &level)?;
+                    let rel = candidate.external_level_rel_path(&path, idx, level.summary())?;
                     if levels.contains_key(&rel) {
                         return Err(Error::Invalid(format!(
                             "duplicate external level path: {rel}"
@@ -533,7 +603,7 @@ impl Project {
                         Error::Invalid("external level has not been loaded".into())
                     })?
                 } else {
-                    Arc::new(
+                    Revision::plain(
                         candidate
                             .level(key)
                             .ok_or_else(|| {
@@ -541,8 +611,9 @@ impl Project {
                             })?
                             .clone(),
                     )
+                    .into()
                 };
-                let generated = candidate.external_level_rel_path(&path, idx, &level)?;
+                let generated = candidate.external_level_rel_path(&path, idx, level.summary())?;
                 let rel = if self.path.is_none() {
                     old_rel.unwrap_or(generated)
                 } else {
@@ -556,8 +627,10 @@ impl Project {
                 let stub = candidate.level_stub_mut(key).expect("enumerated level");
                 stub["externalRelPath"] = Value::String(rel.clone());
                 stub["layerInstances"] = Value::Null;
-                if self.path.is_some() && level.get("externalRelPath") != Some(&Value::Null) {
-                    Arc::make_mut(&mut level)["externalRelPath"] = Value::Null;
+                if self.path.is_some()
+                    && level.summary().get("externalRelPath") != Some(&Value::Null)
+                {
+                    level.summary_mut()["externalRelPath"] = Value::Null;
                 }
                 external.insert(rel, level);
             }
@@ -609,7 +682,7 @@ impl Project {
         let preserve_identical_levels = current_version && self.path.as_ref() == Some(&path);
         let mut external = Vec::new();
         for key in candidate.level_keys() {
-            if current_version && let Some(level) = candidate.level(key) {
+            if current_version && let Some(level) = candidate.level_summary(key) {
                 let color = candidate.exported_level_smart_color(level);
                 if level["__smartColor"] != color {
                     candidate.level_mut(key).expect("enumerated level")["__smartColor"] =
@@ -634,15 +707,17 @@ impl Project {
                 let level = candidate.external_levels.0.get_mut(&rel).ok_or_else(|| {
                     Error::Invalid(format!("external level {rel} has not been loaded"))
                 })?;
-                if !level.is_object() {
+                if !level.summary().is_object() {
                     return Err(Error::Invalid(format!(
                         "external level {rel} must be an object"
                     )));
                 }
-                if current_version && let Some(header) = updated_external_level_header(level) {
-                    apply_external_level_header(Arc::make_mut(level), header);
+                if current_version
+                    && let Some(header) = updated_external_level_header(level.summary())
+                {
+                    apply_external_level_header(level.summary_mut(), header);
                 }
-                sync_summary(&mut candidate.json, key, level);
+                sync_summary(&mut candidate.json, key, level.summary());
                 external.push((key, rel, target));
             }
         }
@@ -717,9 +792,17 @@ impl Project {
         } else {
             encode_with_style(&candidate.json, minify, style)?
         };
-        let root = StagedFile::final_replacement(path.clone(), &root_bytes)?;
+        let root_fingerprint = bytes_fingerprint(&root_bytes);
+        let root_unchanged = preserve_identical_levels
+            && verified_snapshot.and_then(|s| s.document_fingerprint(&path))
+                == Some(root_fingerprint)
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() == root_bytes.len() as u64);
+        let root = (!root_unchanged)
+            .then(|| StagedFile::final_replacement(path.clone(), &root_bytes))
+            .transpose()?;
         if let Some(snapshot) = saved_snapshot.as_deref_mut() {
-            snapshot.record_document(path.clone(), Some(bytes_fingerprint(&root_bytes)));
+            snapshot.record_document(path.clone(), Some(root_fingerprint));
             snapshot.loaded_external_paths = Some((
                 path.clone(),
                 external
@@ -733,6 +816,12 @@ impl Project {
         } else {
             drop(root_bytes);
         }
+        let can_reuse_buffers = candidate.buffer_definitions_unchanged()
+            || !candidate
+                .external_levels
+                .0
+                .values()
+                .any(|doc| doc.revision.deferred());
         let total = external.len();
         for (done, (key, rel, target)) in external.into_iter().enumerate() {
             let document = &candidate.external_levels.0[&rel];
@@ -740,32 +829,46 @@ impl Project {
                 SaveStage::PrepareLevels,
                 done,
                 total,
-                document["identifier"].as_str(),
+                document.summary()["identifier"].as_str(),
             );
-            let projected = compatibility.as_ref().map(|compatibility| {
-                compatibility.level_output(document, &candidate.grid_presence)
-            });
-            let level = projected.as_deref().unwrap_or(document);
-            let revision = std::ptr::eq(level, document.as_ref()).then_some(document);
-            let checked_before_reload = if published.is_some() {
-                verified_snapshot.and_then(|snapshot| snapshot.document_fingerprint(&target))
-            } else {
-                None
-            };
-            let cached = source_cache.and_then(|(source, cache)| {
+            // A verified save checks every destination again immediately before
+            // publication. Avoid reading and decoding the same clean file twice.
+            let checked =
+                verified_snapshot.and_then(|snapshot| snapshot.document_fingerprint(&target));
+            let cached = source_cache.and_then(|(base, cache)| {
                 let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
-                let source = source.join(rel);
+                let source = base.join(rel);
+                let level = if document.revision.deferred() && can_reuse_buffers && source == target
+                {
+                    document.summary()
+                } else {
+                    document.value()
+                };
+                let output = compatibility.as_ref()?;
+                if output.needs_level_projection(level) {
+                    return None;
+                }
                 cache.verified_file(
                     &source,
                     level,
-                    revision,
+                    &document.revision,
                     source == target,
-                    checked_before_reload,
+                    checked,
                 )
             });
+            let mut revision = Some(&document.revision);
             let (bytes, cached) = match cached {
                 Some((bytes, fingerprint)) => (bytes, Some(fingerprint)),
-                None => (Some(encode_with_style(level, minify, style)?), None),
+                None => {
+                    let mut output = document.for_output();
+                    if let Some(compatibility) = &compatibility
+                        && compatibility.needs_level_projection(&output)
+                    {
+                        compatibility.apply_level(output.to_mut(), &candidate.grid_presence);
+                        revision = None;
+                    }
+                    (Some(encode_with_style(&output, minify, style)?), None)
+                }
             };
             if current_version || saved_snapshot.is_some() {
                 let (length, fingerprint) = if let Some(cached) = cached {
@@ -789,9 +892,10 @@ impl Project {
                         },
                     );
                     if parsed && let Some(saved) = published.as_deref_mut() {
-                        saved
-                            .reusable_levels
-                            .insert(target.clone(), (Arc::clone(document), length, fingerprint));
+                        saved.reusable_levels.insert(
+                            target.clone(),
+                            (Arc::clone(&document.revision), length, fingerprint),
+                        );
                     }
                 }
             }
@@ -800,9 +904,23 @@ impl Project {
                     ensure_parent_directory(&target)?;
                 }
                 if new_level_paths.contains(&target) {
-                    staged.add_new_document(target, &bytes)?;
+                    staged.add_new_document(target.clone(), &bytes)?;
                 } else {
-                    staged.add(target, &bytes, preserve_identical_levels)?;
+                    staged.add(target.clone(), &bytes, preserve_identical_levels)?;
+                }
+                // After a normal save the edited buffers are evictable again.
+                // Only repack the candidate: a failed publish keeps all edits.
+                if verified_snapshot.is_some()
+                    && cached.is_none()
+                    && revision.is_some()
+                    && !document.revision.deferred()
+                    && let Some(output) = &compatibility
+                    && let Some(doc) = residency::index(&candidate, &bytes, output)
+                {
+                    let file = fingerprints.get_mut(&target).expect("current version");
+                    file.level = Arc::downgrade(&doc);
+                    file.parsed = true;
+                    candidate.external_levels.0.insert(rel, doc.into());
                 }
             }
         }
@@ -811,7 +929,7 @@ impl Project {
             progress(SaveStage::PrepareLevels, 0, 0, None);
         }
         // The main document is prepared first but published after all referenced files.
-        staged.files.push(root);
+        staged.files.extend(root);
         let retired: Vec<_> = retired
             .iter()
             .filter(|(target, has_parent_components)| {
@@ -832,7 +950,8 @@ impl Project {
         staged.publish()?;
         self.external_levels = candidate.external_levels;
         self.json = candidate.json;
-        self.external_level_cache = ExternalLevelCache::capture(&self.json, fingerprints);
+        self.external_level_cache =
+            ExternalLevelCache::capture(&self.json, fingerprints, can_reuse_buffers);
         self.repaired_external_paths = false;
         self.path = Some(path);
         if !retired.is_empty()
@@ -1055,9 +1174,12 @@ fn read_external_level(
     path: &Path,
     fingerprint_levels: bool,
     cache: Option<&ExternalLevelCache>,
-) -> Result<(Arc<Value>, usize, Option<u64>)> {
+    project: &Project,
+    indexing: Option<&OutputCompatibility>,
+) -> Result<(Arc<Revision>, usize, Option<u64>)> {
     let bytes = read_bytes(path)?;
     let fingerprint = fingerprint_levels.then(|| bytes_fingerprint(&bytes));
+    let length = bytes.len();
     let cached = cache
         .and_then(|cache| cache.fingerprints.get(path))
         .filter(|entry| {
@@ -1066,9 +1188,12 @@ fn read_external_level(
         .and_then(|entry| entry.level.upgrade());
     let value = match cached {
         Some(value) => value,
-        None => Arc::new(parse_json_at(path, &bytes)?),
+        None => Revision::read(project, &bytes, indexing).map_err(|source| Error::Json {
+            path: path.to_path_buf(),
+            source,
+        })?,
     };
-    Ok((value, bytes.len(), fingerprint))
+    Ok((value, length, fingerprint))
 }
 
 fn read_bytes(path: &Path) -> Result<Vec<u8>> {
@@ -1267,24 +1392,14 @@ impl OutputCompatibility {
         }
     }
 
-    fn level_output<'a>(
-        &self,
-        level: &'a Value,
-        presence: &GridPresences,
-    ) -> std::borrow::Cow<'a, Value> {
-        if !self.level_has_stale_text_types(level)
-            && !self.legacy_int_grid
-            && !level["layerInstances"].as_array().is_some_and(|layers| {
+    fn needs_level_projection(&self, level: &Value) -> bool {
+        self.level_has_stale_text_types(level)
+            || self.legacy_int_grid
+            || level["layerInstances"].as_array().is_some_and(|layers| {
                 layers.iter().any(|layer| {
                     layer.get("intGrid").is_some() || self.layer_has_stale_auto_alpha(layer)
                 })
             })
-        {
-            return std::borrow::Cow::Borrowed(level);
-        }
-        let mut output = level.clone();
-        self.apply_level(&mut output, presence);
-        std::borrow::Cow::Owned(output)
     }
 
     fn projected_text_type(&self, field: &Value, multiline: bool) -> Option<&'static str> {
@@ -1333,8 +1448,8 @@ impl OutputCompatibility {
         visit_level_documents(&mut project.json, |level| {
             self.apply_field_types(level, multiline)
         });
-        for level in project.external_levels.values_mut() {
-            self.apply_field_types(level, multiline);
+        for level in project.external_levels.0.values_mut() {
+            self.apply_field_types(level.summary_mut(), multiline);
         }
     }
 
@@ -2204,8 +2319,8 @@ mod save_transaction_tests {
         assert_eq!(published.reusable_levels.len(), 1);
         let (target, (level, _, _)) = published.reusable_levels.iter().next().unwrap();
         assert!(std::ptr::eq(
-            level.as_ref(),
-            previous.level(untouched).unwrap()
+            &level.summary,
+            previous.level_summary(untouched).unwrap()
         ));
         let mut bytes = fs::read(target).unwrap();
         bytes.push(b'\n');
@@ -2445,7 +2560,7 @@ impl Project {
         };
         let external = self
             .external_levels
-            .get(rel)
+            .summary(rel)
             .expect("validated external level");
         if let Some(doc) = external.as_object() {
             // Newly added summary keys follow the external document's order during editing.
