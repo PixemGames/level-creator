@@ -398,7 +398,7 @@ impl Project {
                 .iter()
                 .find(|l| l["layerDefUid"].as_i64() == source_uid);
             let Some(source) = source.filter(|_| tileset_uid.is_some()) else {
-                updates.push((index, Vec::new()));
+                updates.push((index, TileUpdate::Replace(Vec::new())));
                 continue;
             };
             let source_def = find_uid(&self.json["defs"]["layers"], source_uid.unwrap())
@@ -411,33 +411,111 @@ impl Project {
                 && atlas["pxWid"] == 0
                 && atlas["pxHei"] == 0
             {
-                updates.push((index, Vec::new()));
+                updates.push((index, TileUpdate::Replace(Vec::new())));
                 continue;
             }
             let mut engine = Engine::new(level, layers, li, ld, source, source_def, atlas)?;
-            updates.push((index, engine.render(rect)?));
+            updates.push((index, engine.render(rect, self.auto_order(key, index))?));
         }
-        let level = self.level_mut(key).expect("validated level");
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut orders = Vec::new();
+        let (level, mut journal) = self.paint_buffers_mut(key).expect("validated level");
         // All evaluations succeeded. Move existing tiles only at commit time.
-        for (index, rules) in updates {
-            let cache = &mut level["layerInstances"][index]["autoLayerTiles"];
-            let previous = cache
-                .as_array_mut()
-                .map(Vec::as_mut_slice)
-                .unwrap_or_default();
-            *cache = Value::Array(
-                rules
-                    .into_iter()
-                    .rev()
-                    .flat_map(|cells| cells.into_values().flatten())
-                    .map(|tile| match tile {
-                        AutoTile::Retained(index) => std::mem::take(&mut previous[index]),
-                        AutoTile::Generated(tile) => tile,
-                    })
-                    .collect(),
-            );
+        for (index, update) in updates {
+            let layer = &mut level["layerInstances"][index];
+            let uid = layer["layerDefUid"].as_i64().expect("validated uid");
+            let cache = &mut layer["autoLayerTiles"];
+            if let Some(log) = journal.as_deref_mut() {
+                if let TileUpdate::Patch(changes, _) = &update {
+                    for (range, values) in changes.iter().rev() {
+                        log.record(
+                            uid,
+                            "autoLayerTiles",
+                            range.start,
+                            &arr(cache)[range.clone()],
+                            values,
+                        );
+                    }
+                } else {
+                    // An unindexed rebuild can replace the entire array.
+                    // Let history compare dense buffers without cloning tiles.
+                    log.invalidate();
+                }
+            }
+            if let Some(order) = update.apply(cache) {
+                orders.push((index, order));
+            }
         }
+        self.set_auto_orders(key, orders);
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RuleOrder {
+    ids: Vec<i32>,
+    ranges: Vec<Range<usize>>,
+}
+
+enum TileUpdate {
+    Replace(Vec<AutoTilesByCell>),
+    Patch(Vec<(Range<usize>, Vec<Value>)>, RuleOrder),
+}
+
+impl TileUpdate {
+    fn apply(self, cache: &mut Value) -> Option<RuleOrder> {
+        match self {
+            Self::Patch(changes, order) => {
+                let tiles = cache.as_array_mut().expect("validated auto layer");
+                // A large fill can shift the same tail once per row. Merge
+                // in one pass when many spans change the length of the array.
+                if changes
+                    .iter()
+                    .filter(|(r, v)| r.len() != v.len())
+                    .nth(16)
+                    .is_some()
+                {
+                    let capacity = order.ranges.last().map_or(0, |r| r.end);
+                    let mut old = std::mem::take(tiles).into_iter();
+                    tiles.reserve(capacity);
+                    let mut cursor = 0;
+                    for (range, values) in changes {
+                        tiles.extend(old.by_ref().take(range.start - cursor));
+                        old.by_ref().take(range.len()).for_each(drop);
+                        tiles.extend(values);
+                        cursor = range.end;
+                    }
+                    tiles.extend(old);
+                } else {
+                    // Original offsets stay valid in reverse order, even
+                    // for adjacent insertions at the same offset.
+                    for (range, values) in changes.into_iter().rev() {
+                        tiles.splice(range, values);
+                    }
+                }
+                Some(order)
+            }
+            Self::Replace(rules) => {
+                let previous = cache
+                    .as_array_mut()
+                    .map(Vec::as_mut_slice)
+                    .unwrap_or_default();
+                *cache = Value::Array(
+                    rules
+                        .into_iter()
+                        .rev()
+                        .flat_map(|cells| cells.into_values().flatten())
+                        .map(|tile| match tile {
+                            AutoTile::Retained(index) => std::mem::take(&mut previous[index]),
+                            AutoTile::Generated(tile) => tile,
+                        })
+                        .collect(),
+                );
+                None
+            }
+        }
     }
 }
 
@@ -1092,7 +1170,111 @@ impl<'a> Engine<'a> {
         }
         true
     }
-    fn render(&mut self, area: Option<&[[i32; 4]]>) -> Result<Vec<AutoTilesByCell>> {
+    // A small stroke affects a few row spans per rule. Validate the cache
+    // before using binary searches: imported layers may contain stale rules
+    // or unsorted stacks and must still go through the general reconstruction.
+    fn ordered_ranges(
+        &self,
+        region: &CellRegion,
+        previous: Option<&RuleOrder>,
+    ) -> Option<Vec<Range<usize>>> {
+        let tiles = self.li["autoLayerTiles"].as_array()?;
+        if tiles.len() < 128 || region.spans().count().saturating_mul(self.rules.len()) > 4096 {
+            return None;
+        }
+        if let Some(order) = previous
+            && self
+                .rules
+                .iter()
+                .rev()
+                .map(|r| r.uid)
+                .eq(order.ids.iter().copied())
+        {
+            return Some(order.ranges.clone());
+        }
+        let mut ranges = Vec::with_capacity(self.rules.len());
+        let mut cursor = 0;
+        let mut seen = BTreeSet::new();
+        for rule in self.rules.iter().rev() {
+            if !seen.insert(rule.uid) {
+                return None;
+            }
+            let start = cursor;
+            let mut last = -1;
+            while let Some(tile) = tiles.get(cursor) {
+                let data = &tile["d"];
+                if data[0].as_i64()? != i64::from(rule.uid) {
+                    break;
+                }
+                let cell = i32::try_from(data[1].as_i64()?).ok()?;
+                if cell < 0 || cell < last {
+                    return None;
+                }
+                last = cell;
+                cursor += 1;
+            }
+            ranges.push(start..cursor);
+        }
+        (cursor == tiles.len()).then_some(ranges)
+    }
+
+    fn patch_rows(
+        &self,
+        region: &CellRegion,
+        ranges: Vec<Range<usize>>,
+        rules: Vec<AutoTilesByCell>,
+    ) -> TileUpdate {
+        let tiles = arr(&self.li["autoLayerTiles"]);
+        let mut changes = Vec::new();
+        let mut next = Vec::with_capacity(ranges.len());
+        let mut cursor = 0;
+        for (range, cells) in ranges.into_iter().zip(rules.into_iter().rev()) {
+            if range.is_empty() && cells.is_empty() {
+                next.push(cursor..cursor);
+                continue;
+            }
+            let mut len = range.len();
+            let old = &tiles[range.clone()];
+            let boundary = |id: i32| {
+                range.start + old.partition_point(|t| t["d"][1].as_i64().unwrap() < i64::from(id))
+            };
+            let mut generated = cells.into_iter().peekable();
+            for (y, span) in region.spans() {
+                let row = y * self.width;
+                let end = row + span.end;
+                let affected = boundary(row + span.start)..boundary(end);
+                let mut values = Vec::new();
+                while let Some((_, stack)) = generated.next_if(|(id, _)| *id < end) {
+                    for tile in stack {
+                        let AutoTile::Generated(value) = tile else {
+                            unreachable!("patch contains only new tiles")
+                        };
+                        values.push(value);
+                    }
+                }
+                if tiles[affected.clone()] != values {
+                    len = len - affected.len() + values.len();
+                    changes.push((affected, values));
+                }
+            }
+            debug_assert!(generated.next().is_none());
+            next.push(cursor..cursor + len);
+            cursor += len;
+        }
+        TileUpdate::Patch(
+            changes,
+            RuleOrder {
+                ids: self.rules.iter().rev().map(|r| r.uid).collect(),
+                ranges: next,
+            },
+        )
+    }
+
+    fn render(
+        &mut self,
+        area: Option<&[[i32; 4]]>,
+        previous: Option<&RuleOrder>,
+    ) -> Result<TileUpdate> {
         let area = area.filter(|_| self.li["autoLayerTiles"].is_array());
         // LDtk expands incremental updates by its maximum supported pattern radius.
         let padding = if area.is_some() {
@@ -1142,8 +1324,9 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        let ordered = area.and_then(|_| self.ordered_ranges(&region, previous));
         let mut preserved: BTreeMap<i32, AutoTilesByCell> = BTreeMap::new();
-        if area.is_some() {
+        if area.is_some() && ordered.is_none() {
             let width = self.width.max(1);
             for (index, tile) in arr(&self.li["autoLayerTiles"]).iter().enumerate() {
                 let data = &tile["d"];
@@ -1259,7 +1442,10 @@ impl<'a> Engine<'a> {
             }
             output.push(cells);
         }
-        Ok(output)
+        Ok(match ordered {
+            Some(ranges) => self.patch_rows(&region, ranges, output),
+            None => TileUpdate::Replace(output),
+        })
     }
     fn add_tiles(&self, r: &Rule, x: i32, y: i32, flips: i32, out: &mut Vec<Value>) -> Result<()> {
         let j = r.json;

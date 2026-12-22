@@ -11,6 +11,25 @@ use std::{
     sync::{Arc, LazyLock, Weak},
 };
 
+/// A weak identity for a level's current contents. Holding a preview does
+/// not retain the document or make a subsequent edit copy its tile arrays.
+pub struct LevelRevision(Weak<Revision>);
+
+impl PartialEq for LevelRevision {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Project {
+    pub fn level_revision(&self, key: LevelKey) -> Option<LevelRevision> {
+        let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
+        Some(LevelRevision(Arc::downgrade(
+            &self.external_levels.0.get(rel)?.revision,
+        )))
+    }
+}
+
 mod levels;
 mod neighbours;
 mod residency;
@@ -26,7 +45,39 @@ use snapshot::bytes_fingerprint;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExternalLevels(BTreeMap<String, Document>);
 
+// Keep a removed level's exact storage header and packed source for
+// short-term undo, without pinning the decoded editor view.
+pub(crate) struct RemovedLevel {
+    pub stub: Value,
+    revision: Arc<Revision>,
+}
+
+impl RemovedLevel {
+    pub fn path(&self) -> &str {
+        self.stub["externalRelPath"]
+            .as_str()
+            .expect("external level")
+    }
+    pub fn restore(&self, project: &mut Project) {
+        project
+            .external_levels
+            .0
+            .insert(self.path().into(), self.revision.clone().into());
+    }
+}
+
 impl ExternalLevels {
+    pub(crate) fn removed_level(&self, stub: &Value) -> Option<RemovedLevel> {
+        let rel = stub["externalRelPath"].as_str()?;
+        Some(RemovedLevel {
+            stub: stub.clone(),
+            revision: self.0.get(rel)?.revision.clone(),
+        })
+    }
+    pub(crate) fn discard(&mut self, path: &str) {
+        self.0.remove(path);
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -49,7 +100,7 @@ impl ExternalLevels {
             .is_some_and(|(a, b)| a.shares_buffers(b))
     }
 
-    fn summary(&self, path: &str) -> Option<&Value> {
+    pub(crate) fn summary(&self, path: &str) -> Option<&Value> {
         self.0.get(path).map(Document::summary)
     }
 

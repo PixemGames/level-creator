@@ -25,8 +25,8 @@ pub use edit::{EntityPlacement, TilePaint};
 pub use field_edit::FieldArrayEdit;
 pub use history::History;
 pub use project::{
-    BackupInfo, EntityMatch, ExternalLevels, FilesystemSnapshot, LevelKey, Project, SaveReport,
-    SaveStage, WorldLayer, WorldTile,
+    BackupInfo, EntityMatch, ExternalLevels, FilesystemSnapshot, LevelKey, LevelRevision, Project,
+    SaveReport, SaveStage, WorldLayer, WorldTile,
 };
 pub use selection_group::{SelectionDragReport, selection_group_is_entity_only};
 pub use tile_animation::{

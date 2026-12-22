@@ -1213,7 +1213,7 @@ impl EditorApp {
             let now = ctx.input(|i| i.time);
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((deadline - now).max(0.)));
         }
-        let linear_drag = self.linear_drag_preview();
+        let level_drag = self.level_drag_preview();
         let tile_animation =
             (!self.world && self.settings.bool("previewTileAnimations")).then(|| {
                 let now = ctx.input(|i| i.time);
@@ -1251,10 +1251,10 @@ impl EditorApp {
                 guides: self.grid,
                 async_paint: self.async_paint.as_ref(),
                 tile_animation,
-                tile_groups: (!self.stroke && self.async_paint.is_none())
+                tile_groups: (self.world || (!self.stroke && self.async_paint.is_none()))
                     .then_some(&project.tile_groups),
             },
-            linear_drag,
+            level_drag,
             &mut self.assets,
         );
     }

@@ -13,7 +13,10 @@ const GROUP_SIZE: usize = 128;
 
 /// A borrowed tile slice identifies its bounds only while the document is unchanged.
 #[derive(Default)]
-pub(crate) struct TileGroups(RefCell<HashMap<usize, Vec<Rect>>>);
+pub(crate) struct TileGroups {
+    bounds: RefCell<HashMap<usize, Vec<Rect>>>,
+    pub(super) overview: RefCell<super::overview::Cache>,
+}
 
 /// Each bound encloses the anchors, not the tile images. The caller tests it in its
 /// own coordinate space; the yielded slices keep the original stacking order.
@@ -26,7 +29,7 @@ pub(super) fn visible_chunks<'a>(
     let bounds = cache
         .filter(|_| tiles.len() >= MIN_INDEXED_TILES)
         .map(|cache| {
-            RefMut::map(cache.0.borrow_mut(), |groups| {
+            RefMut::map(cache.bounds.borrow_mut(), |groups| {
                 groups.entry(tiles.as_ptr() as usize).or_insert_with(|| {
                     tiles
                         .chunks(GROUP_SIZE)
@@ -75,7 +78,7 @@ impl EditorProject {
         self.trimming = released == BATCH;
         // Tile groups are keyed by the address of each decoded array.
         if released > 0 {
-            self.tile_groups.0.get_mut().clear();
+            self.tile_groups.bounds.get_mut().clear();
         }
     }
 }
@@ -99,7 +102,7 @@ impl Deref for EditorProject {
 
 impl DerefMut for EditorProject {
     fn deref_mut(&mut self) -> &mut Project {
-        self.tile_groups.0.get_mut().clear();
+        self.tile_groups.bounds.get_mut().clear();
         &mut self.model
     }
 }

@@ -3,7 +3,7 @@ use eframe::egui::{self, Color32, Painter, Pos2, Rect, vec2};
 use serde_json::Value;
 use std::{collections::HashSet, ops::Range};
 
-fn visible_cell_range(
+pub(super) fn visible_cell_range(
     cells: Range<i64>,
     grid: f32,
     project: impl Fn(f32) -> f32,
@@ -132,17 +132,54 @@ impl Scene<'_> {
     pub(super) fn world_layers(
         &mut self,
         painter: &Painter,
+        key: ldtk_core::LevelKey,
+        level: &Value,
+        origin: [f32; 2],
+        edge_region: Option<Rect>,
+    ) -> usize {
+        let overview = if edge_region.is_some() {
+            None
+        } else {
+            self.project.world_layers(key)
+        };
+        let cached = if self.options.world
+            && self.view.zoom <= 0.25
+            && let Some(groups) = self.options.tile_groups
+        {
+            groups
+                .overview
+                .borrow_mut()
+                .draw(self, painter, key, level, origin, overview)
+        } else {
+            None
+        };
+        let count = cached.unwrap_or_else(|| {
+            self.world_cells(painter, level, origin, edge_region, overview, None)
+        });
+        self.world_level_icon(painter, level, origin);
+        count
+    }
+
+    pub(super) fn world_cells(
+        &mut self,
+        painter: &Painter,
         level: &Value,
         origin: [f32; 2],
         edge_region: Option<Rect>,
         overview: Option<&[ldtk_core::WorldLayer]>,
+        mut raster: Option<&mut super::overview::Raster>,
     ) -> usize {
-        let clip = painter.clip_rect();
         let mut done = WorldCells::default();
-        let screen_center: [f32; 2] =
-            (Pos2::from(self.projection_origin) + self.canvas.size() * 0.5).into();
-        let center = self.view.center;
-        let zoom = self.view.zoom;
+        let (clip, screen_center, center, zoom) = if raster.is_some() {
+            (Rect::EVERYTHING, [0.; 2], [0.; 2], 1.)
+        } else {
+            (
+                painter.clip_rect(),
+                (Pos2::from(self.projection_origin) + self.canvas.size() * 0.5).into(),
+                self.view.center,
+                self.view.zoom,
+            )
+        };
         if let Some(region) = edge_region {
             for layer in values(&level["layerInstances"]) {
                 let Some(atlas) = layer["__tilesetDefUid"]
@@ -246,6 +283,11 @@ impl Scene<'_> {
                 let mut color = super::intgrid_cell_colors(def, 1.);
                 let shapes = visible_cells.filter_map(|(x, y, top, bottom, value)| {
                     if value == 0 || !done.insert((grid as i32, x as i32, y as i32)) {
+                        return None;
+                    }
+                    if let Some(image) = raster.as_deref_mut() {
+                        image.paint(x as i32, y as i32, color(value));
+                        count += 1;
                         return None;
                     }
                     let px = x as f32 * grid;
@@ -381,7 +423,12 @@ impl Scene<'_> {
                     return;
                 }
                 done.insert(key);
-                painter.rect_filled(dst, 0., Color32::from_rgb(color[0], color[1], color[2]));
+                let color = Color32::from_rgb(color[0], color[1], color[2]);
+                if let Some(image) = raster.as_deref_mut() {
+                    image.paint(key.1, key.2, color);
+                } else {
+                    painter.rect_filled(dst, 0., color);
+                }
                 count += 1;
             };
             if let Some(tiles) = compact {
@@ -400,6 +447,10 @@ impl Scene<'_> {
                 }
             }
         }
+        count
+    }
+
+    fn world_level_icon(&mut self, painter: &Painter, level: &Value, origin: [f32; 2]) {
         for fd in values(&self.project.json["defs"]["levelFields"]) {
             if fd["editorDisplayMode"] == "LevelTile" {
                 let value = super::fields::field_value(level, fd);
@@ -434,7 +485,6 @@ impl Scene<'_> {
                 }
             }
         }
-        count
     }
 }
 

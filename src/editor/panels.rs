@@ -812,33 +812,7 @@ impl EditorApp {
                 snap_level_form_patch(p, key, &mut patch)?;
                 relative_path_patch(p, &mut patch, "bgRelPath")?;
                 normalize_background_patch(&level, &mut patch);
-                let removed = if resizing {
-                    p.resize_level_counting_removed_entities(
-                        key,
-                        patch["pxWid"]
-                            .as_i64()
-                            .unwrap_or(number(&level, "pxWid", 256.0) as i64)
-                            as i32,
-                        patch["pxHei"]
-                            .as_i64()
-                            .unwrap_or(number(&level, "pxHei", 256.0) as i64)
-                            as i32,
-                        0,
-                        0,
-                    )?
-                } else {
-                    0
-                };
-                let l = p
-                    .level_mut(key)
-                    .ok_or_else(|| ldtk_core::Error::Invalid("level missing".into()))?;
-                apply_patch(l, &patch);
-                if patch.get("__bgColor").is_some() {
-                    l["bgColor"] = patch["__bgColor"].clone();
-                }
-                p.refresh_derived_data()?;
-                p.rebuild_auto_layers(key)?;
-                Ok(removed)
+                apply_level_form_patch(p, key, &level, &patch)
             };
             if resizing {
                 if let Some(removed) = self.edit_level_recoverable("Level resized", key, operation)
@@ -3044,6 +3018,47 @@ fn field_type_select(ui: &mut egui::Ui, project: &Project, kind: &str) -> Option
     .map(|i| key(i).into_owned())
 }
 
+fn apply_level_form_patch(
+    p: &mut Project,
+    key: LevelKey,
+    level: &Value,
+    patch: &Value,
+) -> ldtk_core::Result<usize> {
+    let mut removed = 0;
+    if patch.get("pxWid").is_some() || patch.get("pxHei").is_some() {
+        let dimension = |name| {
+            patch[name]
+                .as_i64()
+                .unwrap_or(number(level, name, 256.) as i64) as i32
+        };
+        removed = p.resize_level_counting_removed_entities(
+            key,
+            dimension("pxWid"),
+            dimension("pxHei"),
+            0,
+            0,
+        )?;
+        // Resizing already updated the level, its neighbours and its auto layers.
+        if patch.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "pxWid" | "pxHei"))
+        }) {
+            return Ok(removed);
+        }
+    }
+    let target = p
+        .level_mut(key)
+        .ok_or_else(|| ldtk_core::Error::Invalid("level missing".into()))?;
+    apply_patch(target, patch);
+    if patch.get("__bgColor").is_some() {
+        target["bgColor"] = patch["__bgColor"].clone();
+    }
+    p.refresh_derived_data()?;
+    p.rebuild_auto_layers(key)?;
+    Ok(removed)
+}
+
 fn snap_level_form_patch(p: &Project, key: LevelKey, patch: &mut Value) -> ldtk_core::Result<()> {
     let world = if let Some(index) = key.world {
         p.json["worlds"]
@@ -3295,6 +3310,30 @@ fn normalize_background_patch(level: &Value, patch: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_forms_resize_without_rebaking_or_losing_other_properties() {
+        let mut p = Project::new();
+        p.add_layer("Solid", "IntGrid", 16).unwrap();
+        let k = p.level_keys()[0];
+        let level = p.level(k).unwrap().clone();
+        let mut expected = p.clone();
+        expected
+            .resize_level(k, 512, level["pxHei"].as_i64().unwrap() as i32, 0, 0)
+            .unwrap();
+        assert_eq!(
+            apply_level_form_patch(&mut p, k, &level, &json!({"pxWid":512})).unwrap(),
+            0
+        );
+        assert_eq!(p.level(k), expected.level(k));
+        let level = p.level(k).unwrap().clone();
+        apply_level_form_patch(&mut p, k, &level, &json!({"pxHei":320,"bgColor":"#AABBCC"}))
+            .unwrap();
+        let result = p.level(k).unwrap();
+        assert_eq!(result["pxWid"], 512);
+        assert_eq!(result["pxHei"], 320);
+        assert_eq!(result["bgColor"], "#AABBCC");
+    }
 
     #[test]
     fn form_menus_return_field_keys_and_tileset_ids_in_both_languages() {

@@ -256,11 +256,22 @@ impl Project {
         if touched.is_empty() {
             return Ok(0);
         }
-        let values = self.layer_mut(key, layer_index).expect("validated layer")["intGridCsv"]
+        let (level, mut journal) = self.paint_buffers_mut(key).expect("validated level");
+        let values = level["layerInstances"][layer_index]["intGridCsv"]
             .as_array_mut()
             .expect("validated cells");
         for &(index, _, value) in &touched {
-            values[index] = value.into();
+            let next = Value::from(value);
+            if let (Some(uid), Some(log)) = (uid, journal.as_deref_mut()) {
+                log.record(
+                    uid,
+                    "intGridCsv",
+                    index,
+                    std::slice::from_ref(&values[index]),
+                    std::slice::from_ref(&next),
+                );
+            }
+            values[index] = next;
         }
         let has_auto = self.json["defs"]["layers"].as_array().is_some_and(|defs| {
             defs.iter().any(|d| {

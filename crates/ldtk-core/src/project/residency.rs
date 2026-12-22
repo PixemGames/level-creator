@@ -2,15 +2,16 @@
 //! original bytes in memory so a subsequent disk edit cannot leak into an open
 //! project. The index contains all fields, entities and layer metadata.
 use super::{LevelKey, OutputCompatibility, Project};
+use crate::autotile::RuleOrder;
+use crate::history::buffers::{FIELDS as BUFFERS, Journal};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-
-const BUFFERS: [&str; 3] = ["intGridCsv", "gridTiles", "autoLayerTiles"];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,7 +51,7 @@ pub struct WorldLayer {
     pub cells: Vec<i32>,
     pub manual: Vec<WorldTile>,
     pub generated: Vec<WorldTile>,
-    raw: [Box<RawValue>; 3],
+    raw: [Arc<RawValue>; 3],
 }
 
 #[derive(Debug)]
@@ -121,6 +122,87 @@ impl Revision {
 }
 
 impl Project {
+    pub(crate) fn auto_order(&self, key: LevelKey, index: usize) -> Option<&RuleOrder> {
+        let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
+        self.external_levels
+            .0
+            .get(rel)?
+            .auto_orders
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, order)| order)
+    }
+
+    pub(crate) fn set_auto_orders(&mut self, key: LevelKey, orders: Vec<(usize, RuleOrder)>) {
+        if let Some(rel) = self
+            .level_stub(key)
+            .and_then(|l| l["externalRelPath"].as_str())
+            .map(str::to_owned)
+            && let Some(doc) = self.external_levels.0.get_mut(&rel)
+        {
+            doc.auto_orders = orders;
+        }
+    }
+
+    pub(crate) fn paint_journal(&self, key: LevelKey, uids: &BTreeSet<i64>) -> Option<Journal> {
+        let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
+        let doc = self.external_levels.0.get(rel)?;
+        if let Some(journal) = doc.journal.get() {
+            return journal.covers(uids).then(|| journal.clone());
+        }
+        let layers = doc.value()["layerInstances"].as_array()?;
+        let selected = layers.iter().enumerate().filter(|(_, layer)| {
+            layer["layerDefUid"]
+                .as_i64()
+                .is_some_and(|uid| uids.contains(&uid))
+        });
+        if !selected.clone().any(|(_, layer)| {
+            layer["intGridCsv"]
+                .as_array()
+                .is_some_and(|cells| cells.len() >= 1024)
+        }) {
+            return None;
+        }
+        let mut base = BTreeMap::new();
+        for (index, layer) in selected {
+            let uid = layer["layerDefUid"].as_i64()?;
+            for (field_index, field) in BUFFERS.into_iter().enumerate() {
+                layer[field].as_array()?;
+                let raw = if let Some(source) = &doc.revision.source {
+                    source.get(index)?.raw[field_index].clone()
+                } else {
+                    serde_json::value::to_raw_value(&layer[field]).ok()?.into()
+                };
+                if base.insert((uid, field), raw).is_some() {
+                    return None;
+                }
+            }
+        }
+        let journal = Journal::new(base);
+        let journal = doc.journal.get_or_init(|| journal);
+        journal.covers(uids).then(|| journal.clone())
+    }
+
+    // Only source writes and evaluated auto-layer splices may use this path.
+    // All other mutable accesses discard the cached version before editing.
+    pub(crate) fn paint_buffers_mut(
+        &mut self,
+        key: LevelKey,
+    ) -> Option<(&mut Value, Option<&mut Journal>)> {
+        if let Some(rel) = self.level_stub(key)?["externalRelPath"]
+            .as_str()
+            .map(str::to_owned)
+        {
+            let doc = self.external_levels.0.get_mut(&rel)?;
+            if doc.journal.get().is_some_and(Journal::full) {
+                doc.journal.take();
+            }
+            Some(doc.edit_grid())
+        } else {
+            Some((self.level_stub_mut(key)?, None))
+        }
+    }
+
     /// In the same order as level_summary's layers. Inline and changed buffers
     /// are already editable and should be rendered from their normal JSON.
     pub fn world_layers(&self, key: LevelKey) -> Option<&[WorldLayer]> {
@@ -223,9 +305,9 @@ pub(super) fn index(
             manual: manual.into_iter().map(WorldTile::from).collect(),
             generated: tiles.into_iter().map(WorldTile::from).collect(),
             raw: [
-                data.int_grid_csv.to_owned(),
-                data.grid_tiles.to_owned(),
-                data.auto_layer_tiles.to_owned(),
+                data.int_grid_csv.to_owned().into(),
+                data.grid_tiles.to_owned().into(),
+                data.auto_layer_tiles.to_owned().into(),
             ],
         });
     }
@@ -243,6 +325,8 @@ pub(super) struct Document {
     decoded: OnceLock<Arc<Value>>,
     accessed: AtomicBool,
     idle: bool,
+    auto_orders: Vec<(usize, RuleOrder)>,
+    journal: OnceLock<Journal>,
 }
 
 impl From<Arc<Revision>> for Document {
@@ -252,6 +336,8 @@ impl From<Arc<Revision>> for Document {
             decoded: OnceLock::new(),
             accessed: AtomicBool::new(false),
             idle: false,
+            auto_orders: Vec::new(),
+            journal: OnceLock::new(),
         }
     }
 }
@@ -263,6 +349,8 @@ impl Clone for Document {
             decoded: self.decoded.clone(),
             accessed: AtomicBool::new(false),
             idle: false,
+            auto_orders: Vec::new(),
+            journal: OnceLock::new(),
         }
     }
 }
@@ -319,6 +407,12 @@ impl Document {
     }
 
     pub fn edit(&mut self) -> &mut Value {
+        self.journal.take();
+        self.auto_orders.clear();
+        self.edit_grid().0
+    }
+
+    fn edit_grid(&mut self) -> (&mut Value, Option<&mut Journal>) {
         if self.revision.deferred() {
             let full = self
                 .decoded
@@ -327,7 +421,10 @@ impl Document {
                 .unwrap_or_else(|| self.revision.expand(true));
             self.revision = Revision::plain(full);
         }
-        &mut Arc::make_mut(&mut self.revision).summary
+        (
+            &mut Arc::make_mut(&mut self.revision).summary,
+            self.journal.get_mut(),
+        )
     }
 
     pub fn into_value(mut self) -> Value {
@@ -421,6 +518,227 @@ mod tests {
         p.external_levels.release_unused();
         assert_eq!(p.layer(LAST, 1).unwrap()["intGridCsv"][1], 9);
         assert_eq!(original.layer(LAST, 1).unwrap()["intGridCsv"][1], 1);
+    }
+
+    #[test]
+    fn deleting_an_external_level_preserves_its_stub_and_packed_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        p.level_stub_mut(FIRST).unwrap()["futureExtension"] = json!({"keep":true});
+        let mut history = History::default();
+        let before = p.clone();
+        history.begin_project(&p);
+        p.remove_level(FIRST).unwrap();
+        assert!(history.commit(&p));
+        let after = p.clone();
+        for (undo, expected) in [(true, &before), (false, &after), (true, &before)] {
+            assert!(if undo {
+                history.undo(&mut p)
+            } else {
+                history.redo(&mut p)
+            });
+            for key in p.level_keys() {
+                assert!(p.world_layers(key).is_some());
+                assert!(document(&p, key).decoded.get().is_none());
+            }
+            assert_eq!(p.json, expected.json);
+            assert_eq!(p.external_levels, expected.external_levels);
+        }
+    }
+
+    #[test]
+    fn removing_targets_by_deletion_or_cropping_restores_external_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        let actor = p.json["defs"]["entities"][0]["uid"].as_i64().unwrap();
+        let id = |p: &Project, k| {
+            p.layer(k, 0).unwrap()["entityInstances"][0]["iid"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let owner = id(&p, FIRST);
+        let target = id(&p, LAST);
+        let array = p
+            .add_field_definition(Some(actor), "Targets", "EntityRef", true)
+            .unwrap();
+        let single = p
+            .add_field_definition(None, "Link", "EntityRef", false)
+            .unwrap();
+        for uid in [array, single] {
+            p.update_field_definition(uid, &json!({"canBeNull":true,"allowedRefs":"Any"}))
+                .unwrap();
+        }
+        p.set_field_editor_value(FIRST, Some(&owner), array, json!([owner, target]))
+            .unwrap();
+        p.set_field_editor_value(FIRST, None, single, json!(target))
+            .unwrap();
+        p.save(&path).unwrap();
+
+        for crop in [false, true] {
+            let mut p = Project::load(&path).unwrap();
+            let mut history = History::default();
+            let before = p.clone();
+            if crop {
+                history.begin(&p, LAST);
+                assert_eq!(
+                    p.resize_level_counting_removed_entities(LAST, 64, 256, -128, 0)
+                        .unwrap(),
+                    1
+                );
+            } else {
+                history.begin_project(&p);
+                p.remove_level(LAST).unwrap();
+            }
+            assert!(history.commit(&p));
+            let after = p.clone();
+            let first = p.level_summary(FIRST).unwrap();
+            assert_eq!(first["fieldInstances"][0]["__value"], json!(null));
+            let field = &first["layerInstances"][0]["entityInstances"][0]["fieldInstances"][0];
+            assert_eq!(field["__value"].as_array().unwrap().len(), 1);
+            assert_eq!(field["__value"][0]["entityIid"], owner);
+            assert_eq!(field["realEditorValues"].as_array().unwrap().len(), 1);
+            let middle = LevelKey {
+                world: None,
+                level: 1,
+            };
+            assert!(document(&p, middle).decoded.get().is_none());
+            assert!(if crop {
+                history.undo_level(&mut p, LAST)
+            } else {
+                history.undo(&mut p)
+            });
+            assert!(p.world_layers(FIRST).is_some());
+            assert_eq!(p.json, before.json);
+            assert_eq!(p.external_levels, before.external_levels);
+            p.level_mut(middle).unwrap()["extra"] = json!(42);
+            assert!(if crop {
+                history.redo_level(&mut p, LAST)
+            } else {
+                history.redo(&mut p)
+            });
+            assert!(p.world_layers(FIRST).is_some());
+            assert_eq!(p.level(middle).unwrap()["extra"], 42);
+            assert_eq!(p.level(FIRST), after.level(FIRST));
+            assert_eq!(p.level(LAST), after.level(LAST));
+        }
+    }
+
+    #[test]
+    fn resizing_only_decodes_the_changed_level_through_undo_and_redo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        let mut history = History::default();
+        let before = p.level(FIRST).unwrap().clone();
+        let width = before["pxWid"].as_i64().unwrap() as i32;
+        history.begin(&p, FIRST);
+        p.resize_level(FIRST, width + 16, 256, 0, 0).unwrap();
+        assert!(history.commit(&p));
+        let after = p.level(FIRST).unwrap().clone();
+        assert!(history.undo_level(&mut p, FIRST));
+        assert_eq!(p.level(FIRST), Some(&before));
+        assert!(history.redo_level(&mut p, FIRST));
+        assert_eq!(p.level(FIRST), Some(&after));
+        assert!(p.world_layers(LAST).is_some());
+        assert!(document(&p, LAST).decoded.get().is_none());
+    }
+
+    #[test]
+    fn grid_history_handles_retracing_cancel_and_exhausting_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brush.ldtk");
+        let mut p = Project::new();
+        p.add_layer("Solid", "IntGrid", 16).unwrap();
+        p.json["defs"]["layers"][0]["intGridValues"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"value":2,"color":"#FF0000","groupUid":0}));
+        p.resize_level(FIRST, 65 * 16, 65 * 16, 0, 0).unwrap();
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        let mut h = History::default();
+        h.begin_layer(&p, FIRST, 0);
+        assert!(document(&p, FIRST).journal.get().is_some());
+        p.paint_int_grid(FIRST, 0, 0, 0, 1).unwrap();
+        assert!(h.commit(&p));
+        let first = p.level(FIRST).unwrap().clone();
+        h.begin_layer(&p, FIRST, 0);
+        p.paint_int_grid(FIRST, 0, 0, 0, 2).unwrap();
+        p.paint_int_grid(FIRST, 0, 0, 0, 1).unwrap();
+        assert!(!h.commit(&p));
+        // Erasing changes the presence of a zero cell even after repainting.
+        h.begin_layer(&p, FIRST, 0);
+        let presence = p.grid_presence.clone();
+        p.paint_int_grid(FIRST, 0, 0, 0, 0).unwrap();
+        p.paint_int_grid(FIRST, 0, 0, 0, 1).unwrap();
+        assert!(h.commit(&p));
+        assert_ne!(p.grid_presence, presence);
+        assert!(h.undo(&mut p));
+        assert_eq!(p.grid_presence, presence);
+        h.begin_layer(&p, FIRST, 0);
+        p.paint_int_grid(FIRST, 0, 1, 0, 1).unwrap();
+        p.layer_mut(FIRST, 0).unwrap()["intGridCsv"][2] = json!(1);
+        assert!(h.cancel(&mut p));
+        assert_eq!(p.level(FIRST), Some(&first));
+        // A large fill can exceed the per-document log in a single gesture.
+        let cells = (0..65 * 65)
+            .map(|i| ([i % 65, i / 65], 1))
+            .collect::<Vec<_>>();
+        h.begin_layer(&p, FIRST, 0);
+        p.paint_int_grid_cells(FIRST, 0, &cells).unwrap();
+        assert!(h.commit(&p));
+        let filled = p.level(FIRST).unwrap().clone();
+        assert!(h.undo_level(&mut p, FIRST));
+        assert_eq!(p.level(FIRST), Some(&first));
+        assert!(h.redo_level(&mut p, FIRST));
+        assert_eq!(p.level(FIRST), Some(&filled));
+    }
+
+    #[test]
+    fn inserting_levels_keeps_unrelated_buffers_packed_through_undo_and_redo() {
+        for duplicate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fixture(dir.path());
+            let mut p = Project::load(&path).unwrap();
+            let mut history = History::default();
+            let before = p.clone();
+            let last = rel(&p, LAST).to_owned();
+            history.begin_project(&p);
+            let inserted = if duplicate {
+                p.duplicate_level(FIRST, "Inserted").unwrap()
+            } else {
+                p.add_level(None, "Inserted", 256, 256).unwrap()
+            };
+            p.move_level(inserted, 1024, 128, 0).unwrap();
+            assert!(history.commit(&p));
+            let after = p.clone();
+            assert!(p.external_levels.0[&last].decoded.get().is_none());
+            assert!(history.undo(&mut p));
+            assert_eq!(p.json, before.json);
+            assert_eq!(p.external_levels, before.external_levels);
+            assert!(history.redo(&mut p));
+            assert_eq!(p.json, after.json);
+            assert_eq!(p.external_levels, after.external_levels);
+            assert!(p.external_levels.0[&last].decoded.get().is_none());
+
+            // Saving moves the new inline level into its own file.
+            p.save(&path).unwrap();
+            let saved = Project::load(&path).unwrap();
+            assert_eq!(saved.level_keys().len(), 4);
+            assert!(history.undo(&mut p));
+            assert_eq!(p.level_keys().len(), 3);
+            assert!(history.redo(&mut p));
+            let copy = dir.path().join("copy.ldtk");
+            p.save(&copy).unwrap();
+            let reopened = Project::load(&copy).unwrap();
+            for key in saved.level_keys() {
+                assert_eq!(reopened.level(key), saved.level(key));
+            }
+        }
     }
 
     #[test]

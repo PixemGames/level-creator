@@ -92,6 +92,7 @@ pub(super) enum Gesture {
         end: [f32; 2],
         origin: [i32; 2],
         depth: i32,
+        preview: Option<[i32; 2]>,
         moved: bool,
         clicked_same: bool,
         copy: Option<WorldCopySnapshot>,
@@ -553,6 +554,8 @@ impl EditorApp {
                 end,
                 origin,
                 moved,
+                preview,
+                depth,
                 copy,
                 ..
             } => {
@@ -572,7 +575,14 @@ impl EditorApp {
                         let index = insertion - usize::from(insertion > key.level);
                         project.move_level_to_world(key, key.world, index)
                     } else {
-                        project.finish_level_placement(&[key]).map(|()| key)
+                        let placed = if let Some(position) = preview {
+                            project.preview_level_position(key, position, Some(depth))
+                        } else {
+                            Ok(())
+                        };
+                        placed
+                            .and_then(|()| project.finish_level_placement(&[key]))
+                            .map(|()| key)
                     };
                     match next {
                         Ok(next) => {
@@ -1253,7 +1263,18 @@ impl EditorApp {
             modifiers.alt,
             self.viewport.zoom * density,
         );
-        if let Some(project) = &mut self.project
+        // A packed level would discard and decode its tile buffers on every
+        // sample. Keep its snapped position in the gesture until release.
+        // Inline levels and live Alt-copies retain their editable coordinates.
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|p| p.world_layers(key).is_some())
+        {
+            if let Some(Gesture::LevelMove { preview, .. }) = &mut self.gesture {
+                *preview = Some([x, y]);
+            }
+        } else if let Some(project) = &mut self.project
             && let Err(error) = project.preview_level_position(key, [x, y], Some(depth))
         {
             self.cancel_gesture();
@@ -1503,7 +1524,7 @@ impl EditorApp {
                     self.navigate_level(candidate, false);
                     let project = self.project.as_ref().unwrap();
                     let depth = project
-                        .level(candidate)
+                        .level_summary(candidate)
                         .map(|l| number(l, "worldDepth", 0.0) as i32)
                         .unwrap_or(0);
                     self.gesture = Some(Gesture::LevelMove {
@@ -1513,6 +1534,7 @@ impl EditorApp {
                         end: start,
                         origin: [b[0] as i32, b[1] as i32],
                         depth,
+                        preview: None,
                         moved: false,
                         clicked_same,
                         copy: None,

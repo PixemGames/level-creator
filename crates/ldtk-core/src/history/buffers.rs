@@ -1,14 +1,142 @@
-//! Layer history keeps dense buffers out of the recursive JSON diff. An
-//! in-progress stroke owns two flat vectors per buffer. Only the changed
-//! runs survive commit, including insertion/deletion in a tile stack.
-use serde_json::{Map, Value};
-use std::{collections::BTreeMap, ops::Range};
+//! Dense, arbitrary edits use packed arrays. Indexed external IntGrid
+//! strokes share a baseline and record just the cell and auto tile splices.
+use crate::{LevelKey, Project};
+use serde_json::{Map, Value, value::RawValue};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
 
 type Key = (i64, &'static str);
-const FIELDS: [&str; 3] = ["intGridCsv", "gridTiles", "autoLayerTiles"];
+pub(crate) const FIELDS: [&str; 3] = ["intGridCsv", "gridTiles", "autoLayerTiles"];
 
 #[derive(Default)]
-pub(super) struct Buffers(BTreeMap<Key, Packed>);
+pub(super) struct Buffers {
+    packed: BTreeMap<Key, Packed>,
+    journal: Option<Journal>,
+}
+
+// An immutable baseline also makes a pending stroke safe across a clone,
+// arbitrary layer_mut writes, a failed operation, or a document replacement.
+// Only the current external view retains this bounded cache between strokes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Journal {
+    base: Arc<BTreeMap<Key, Arc<RawValue>>>,
+    edits: Vec<Arc<Edit>>,
+    bytes: usize,
+}
+
+const MAX_EDITS: usize = 4096;
+const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
+
+impl Journal {
+    pub(crate) fn new(base: BTreeMap<Key, Arc<RawValue>>) -> Self {
+        Self {
+            base: Arc::new(base),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn covers(&self, uids: &BTreeSet<i64>) -> bool {
+        !self.full()
+            && self.base.len() == uids.len() * FIELDS.len()
+            && self.base.keys().all(|(uid, _)| uids.contains(uid))
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        uid: i64,
+        field: &'static str,
+        start: usize,
+        old: &[Value],
+        new: &[Value],
+    ) {
+        if self.full() {
+            return;
+        }
+        if !self.base.contains_key(&(uid, field)) {
+            if field == "intGridCsv" {
+                // A different source layer becomes eligible on the next stroke.
+                self.invalidate();
+            }
+            return;
+        }
+        if old.len() + new.len() > MAX_EDITS {
+            self.invalidate();
+            return;
+        }
+        let run = |items: &[Value]| Run {
+            start,
+            len: items.len(),
+            bytes: serde_json::to_vec(items).expect("layer data"),
+        };
+        let before = run(old);
+        let after = run(new);
+        self.bytes += before.bytes.len() + after.bytes.len();
+        if self.full() {
+            return;
+        }
+        self.edits.push(Arc::new(Edit {
+            key: (uid, field),
+            before,
+            after,
+        }));
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.bytes = MAX_JOURNAL_BYTES;
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.edits.len() >= MAX_EDITS || self.bytes >= MAX_JOURNAL_BYTES
+    }
+
+    fn changes(&self, next: &Self) -> Option<Vec<Edit>> {
+        if !Arc::ptr_eq(&self.base, &next.base)
+            || self.edits.len() > next.edits.len()
+            || !self
+                .edits
+                .iter()
+                .zip(&next.edits)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return None;
+        }
+        let delta = &next.edits[self.edits.len()..];
+        // A stroke that retraced every cell can be a no-op. Let the normal
+        // comparison check generated tiles and grid presence in that case.
+        if !delta.is_empty() {
+            let mut cells = BTreeMap::new();
+            for e in delta.iter().filter(|e| e.key.1 == "intGridCsv") {
+                let v = cells
+                    .entry((e.key.0, e.before.start))
+                    .or_insert((&e.before.bytes, &e.before.bytes));
+                v.1 = &e.after.bytes;
+            }
+            if cells.values().all(|(a, b)| a == b) {
+                return None;
+            }
+        }
+        Some(delta.iter().map(|e| (**e).clone()).collect())
+    }
+
+    fn unpack(&self, json: &mut Value) {
+        for layer in json["layerInstances"].as_array_mut().into_iter().flatten() {
+            let Some(uid) = layer["layerDefUid"].as_i64() else {
+                continue;
+            };
+            for field in FIELDS {
+                if let Some(raw) = self.base.get(&(uid, field)) {
+                    layer[field] = serde_json::from_str(raw.get()).expect("validated layer buffer");
+                }
+            }
+        }
+        for edit in &self.edits {
+            apply(json, edit, false);
+        }
+    }
+}
 
 struct Packed {
     bytes: Vec<u8>,
@@ -104,6 +232,10 @@ impl Packed {
 }
 
 impl Buffers {
+    pub fn track(&mut self, p: &Project, key: LevelKey, uids: &BTreeSet<i64>) {
+        self.journal = p.paint_journal(key, uids);
+    }
+
     pub fn capture(&mut self, layer: &Value) -> Value {
         let (Some(uid), Some(fields)) = (layer["layerDefUid"].as_i64(), layer.as_object()) else {
             return layer.clone();
@@ -113,7 +245,9 @@ impl Buffers {
             let data = if let Some(field) = FIELDS.into_iter().find(|f| *f == name)
                 && let Some(items) = value.as_array()
             {
-                self.0.insert((uid, field), Packed::new(items));
+                if self.journal.is_none() {
+                    self.packed.insert((uid, field), Packed::new(items));
+                }
                 Value::Array(Vec::new())
             } else {
                 value.clone()
@@ -123,13 +257,42 @@ impl Buffers {
         Value::Object(result)
     }
 
-    pub fn changes(&self, next: &Self) -> Option<Vec<Edit>> {
-        if !self.0.keys().eq(next.0.keys()) {
+    // A large fill, an unindexed rebuild or an arbitrary write can interrupt
+    // the journal. Keep dense edits packed even in this case.
+    fn repack(&mut self, json: &mut Value) {
+        if let Some(journal) = self.journal.take() {
+            journal.unpack(json);
+            for layer in json["layerInstances"].as_array_mut().into_iter().flatten() {
+                *layer = self.capture(layer);
+            }
+        }
+    }
+
+    pub fn changes(
+        &mut self,
+        next: &mut Self,
+        before: &mut Value,
+        after: &mut Value,
+    ) -> Option<Vec<Edit>> {
+        if let (Some(a), Some(b)) = (&self.journal, &next.journal)
+            && let Some(edits) = a.changes(b)
+        {
+            return Some(edits);
+        }
+        self.repack(before);
+        next.repack(after);
+        if !self.packed.keys().eq(next.packed.keys()) {
             return None;
         }
         let mut edits = vec![];
-        for (&key, packed) in &self.0 {
-            packed.changes(&next.0[&key], key, &mut edits);
+        for (&key, packed) in &self.packed {
+            packed.changes(&next.packed[&key], key, &mut edits);
+        }
+        // Convert the disjoint ranges to a sequence of splice operations
+        // against the original offsets, starting at the rightmost change.
+        edits.reverse();
+        for e in &mut edits {
+            e.after.start = e.before.start;
         }
         Some(edits)
     }
@@ -137,12 +300,15 @@ impl Buffers {
     // When an edit changed the layer structure or a resource was rebased,
     // hand the complete snapshot to the general history implementation.
     pub fn unpack(&self, json: &mut Value) {
+        if let Some(journal) = &self.journal {
+            return journal.unpack(json);
+        }
         for layer in json["layerInstances"].as_array_mut().into_iter().flatten() {
             let Some(uid) = layer["layerDefUid"].as_i64() else {
                 continue;
             };
             for field in FIELDS {
-                if let Some(packed) = self.0.get(&(uid, field)) {
+                if let Some(packed) = self.packed.get(&(uid, field)) {
                     layer[field] = Value::Array(packed.run(0..packed.len()).values());
                 }
             }
@@ -150,6 +316,7 @@ impl Buffers {
     }
 }
 
+#[derive(Debug, Clone)]
 struct Run {
     start: usize,
     len: usize,
@@ -160,6 +327,7 @@ impl Run {
         serde_json::from_slice(&self.bytes).expect("serialized layer values")
     }
 }
+#[derive(Debug, Clone)]
 pub(super) struct Edit {
     key: Key,
     before: Run,
@@ -167,23 +335,32 @@ pub(super) struct Edit {
 }
 
 pub(super) fn restore(level: &mut Value, edits: &[Edit], undo: bool) {
+    if undo {
+        for edit in edits.iter().rev() {
+            apply(level, edit, true);
+        }
+    } else {
+        for edit in edits {
+            apply(level, edit, false);
+        }
+    }
+}
+
+fn apply(level: &mut Value, edit: &Edit, undo: bool) {
     let Some(layers) = level["layerInstances"].as_array_mut() else {
         return;
     };
-    // Later runs use the original indices until the earlier ones are spliced.
-    for edit in edits.iter().rev() {
-        let (uid, field) = edit.key;
-        let (from, to) = if undo {
-            (&edit.after, &edit.before)
-        } else {
-            (&edit.before, &edit.after)
-        };
-        if let Some(layer) = layers.iter_mut().find(|l| l["layerDefUid"] == uid)
-            && let Some(items) = layer.get_mut(field).and_then(Value::as_array_mut)
-            && from.start + from.len <= items.len()
-        {
-            items.splice(from.start..from.start + from.len, to.values());
-        }
+    let (uid, field) = edit.key;
+    let (from, to) = if undo {
+        (&edit.after, &edit.before)
+    } else {
+        (&edit.before, &edit.after)
+    };
+    if let Some(layer) = layers.iter_mut().find(|l| l["layerDefUid"] == uid)
+        && let Some(items) = layer.get_mut(field).and_then(Value::as_array_mut)
+        && from.start + from.len <= items.len()
+    {
+        items.splice(from.start..from.start + from.len, to.values());
     }
 }
 

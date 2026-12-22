@@ -368,6 +368,113 @@ fn late_auto_layer_failure_keeps_earlier_cache_and_source_cells() {
 }
 
 #[test]
+fn external_grid_history_replays_consecutive_strokes_and_deferred_stacks() {
+    let (mut p, k) = fixture();
+    let rules = &mut p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"];
+    rules[0]["breakOnMatch"] = json!(false);
+    let mut second = rules[0].clone();
+    second["uid"] = json!(5);
+    second["tileRectsIds"] = json!([[3]]);
+    rules.as_array_mut().unwrap().push(second);
+    let layer = p.layer_mut(k, 0).unwrap();
+    layer["__type"] = json!("IntGrid");
+    layer["iid"] = json!("source");
+    layer["gridTiles"] = json!([]);
+    layer["__cWid"] = json!(48);
+    layer["__cHei"] = json!(24);
+    layer["intGridCsv"] = json!(vec![1; 48 * 24]);
+    p.rebuild_auto_layers(k).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    p.set_external_levels(true).unwrap();
+    p.save(dir.path().join("stack.ldtk")).unwrap();
+    let mut history = ldtk_core::History::default();
+    let mut states = vec![p.layer(k, 0).unwrap().clone()];
+    for (i, value) in [0, 1, 0, 1].into_iter().enumerate() {
+        p.json["defs"]["layers"][0]["useAsyncRender"] = json!(i >= 2);
+        history.begin_layer(&p, k, 0);
+        let mut pending = DeferredAutoLayers::default();
+        for x in [1, 5, 43] {
+            let cells = (0..24).map(|y| ([x, y], value)).collect::<Vec<_>>();
+            p.paint_int_grid_cells_with_deferred(k, 0, &cells, Some(&mut pending))
+                .unwrap();
+        }
+        p.settle_auto_layers(k, &mut pending).unwrap();
+        let mut expected = p.clone();
+        expected.rebuild_auto_layers(k).unwrap();
+        assert!(tiles(&p, k) == tiles(&expected, k));
+        assert!(history.commit(&p));
+        states.push(p.layer(k, 0).unwrap().clone());
+    }
+    history.begin_layer(&p, k, 0);
+    p.paint_int_grid(k, 0, 0, 0, 0).unwrap();
+    assert!(history.cancel(&mut p));
+    assert!(p.layer(k, 0) == states.last());
+    for state in states.iter().rev().skip(1) {
+        assert!(history.undo_level(&mut p, k));
+        assert!(p.layer(k, 0) == Some(state));
+    }
+    for state in &states[1..] {
+        assert!(history.redo_level(&mut p, k));
+        assert!(p.layer(k, 0) == Some(state));
+    }
+}
+
+#[test]
+fn indexed_paint_preserves_rule_order_after_splices_and_revalidates_imports() {
+    let (mut p, k) = fixture();
+    let rules = &mut p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"];
+    rules[0]["breakOnMatch"] = json!(false);
+    let mut second = rules[0].clone();
+    second["uid"] = json!(5);
+    second["tileRectsIds"] = json!([[3]]);
+    rules.as_array_mut().unwrap().push(second);
+    let layer = p.layer_mut(k, 0).unwrap();
+    layer["__type"] = json!("IntGrid");
+    layer["__cWid"] = json!(48);
+    layer["__cHei"] = json!(12);
+    layer["intGridCsv"] = json!(vec![1; 48 * 12]);
+    p.rebuild_auto_layers(k).unwrap();
+    assert_eq!(tiles(&p, k).as_array().unwrap().len(), 2 * 48 * 12);
+    let dir = tempfile::tempdir().unwrap();
+    p.set_external_levels(true).unwrap();
+    p.save(dir.path().join("indexed.ldtk")).unwrap();
+    assert!(p.level_revision(k).is_some());
+    for (step, value) in [0, 1, 0, 1, 0].into_iter().enumerate() {
+        if step == 2 {
+            // An unrestricted edit invalidates the validated ranges.
+            p.layer_mut(k, 0).unwrap()["autoLayerTiles"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        }
+        if step == 4 {
+            p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        }
+        let cells = [
+            ([0, 0], value),
+            ([14, 4], value),
+            ([40, 4], value),
+            ([47, 11], value),
+        ];
+        assert_eq!(p.paint_int_grid_cells(k, 0, &cells).unwrap(), cells.len());
+        let mut expected = p.clone();
+        expected.rebuild_auto_layers(k).unwrap();
+        assert_eq!(tiles(&p, k), tiles(&expected, k), "step {step}");
+    }
+    // A tall fill changes both rule ranges on every row.
+    for value in [0, 1] {
+        let column = (0..12).map(|y| ([22, y], value)).collect::<Vec<_>>();
+        assert_eq!(p.paint_int_grid_cells(k, 0, &column).unwrap(), column.len());
+        let mut expected = p.clone();
+        expected.rebuild_auto_layers(k).unwrap();
+        assert_eq!(tiles(&p, k), tiles(&expected, k));
+    }
+}
+
+#[test]
 fn incremental_rebuild_matches_full_after_source_edits() {
     let (mut p, k) = fixture();
     p.rebuild_auto_layers(k).unwrap();

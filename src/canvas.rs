@@ -2,6 +2,8 @@
 pub(crate) mod animation;
 #[path = "render_blur.rs"]
 mod blur;
+#[path = "render_overview.rs"]
+mod overview;
 #[path = "render_tile_groups.rs"]
 pub(crate) mod tile_groups;
 #[path = "render_world_layers.rs"]
@@ -1613,7 +1615,7 @@ pub fn draw(
     project: &Project,
     view: &Viewport,
     options: &RenderOptions<'_>,
-    linear_drag: Option<(LevelKey, [i32; 2])>,
+    level_drag: Option<(LevelKey, [i32; 2])>,
     assets: &mut Assets,
 ) -> usize {
     let ctx = painter.ctx();
@@ -1661,7 +1663,7 @@ pub fn draw(
                 if options.details {
                     world_bounds = union_bounds(world_bounds, bounds);
                 }
-                if let Some((dragged, position)) = linear_drag
+                if let Some((dragged, position)) = level_drag
                     && dragged == key
                 {
                     let [x, y] = position.map(|value| value as f32);
@@ -1788,14 +1790,12 @@ pub fn draw(
                 if distance <= 300. {
                     let mut layers = canvas_painter.clone();
                     layers.multiply_opacity(if depth_delta > 0 { 0.15 } else { 1. });
-                    // The detailed edge and its coverage mask both use the
-                    // editable tiles. Distant previews only need the overview.
-                    let (level, overview) = if edge_region.is_some() {
-                        (project.level(key).expect("placed level"), None)
+                    let level = if edge_region.is_some() {
+                        project.level(key).expect("placed level")
                     } else {
-                        (level, project.world_layers(key))
+                        level
                     };
-                    count += neighbor.world_layers(&layers, level, origin, edge_region, overview);
+                    count += neighbor.world_layers(&layers, key, level, origin, edge_region);
                     if let Some(region) = edge_region {
                         for (index, layer) in
                             values(&level["layerInstances"]).iter().enumerate().rev()
@@ -1898,13 +1898,7 @@ pub fn draw(
             if render_alpha > 0. {
                 let mut layer_painter = canvas_painter.clone();
                 layer_painter.multiply_opacity(render_alpha);
-                count += scene.world_layers(
-                    &layer_painter,
-                    level,
-                    origin,
-                    None,
-                    project.world_layers(key),
-                );
+                count += scene.world_layers(&layer_painter, key, level, origin, None);
             }
         } else {
             for (index, layer) in layers.iter().enumerate().rev() {

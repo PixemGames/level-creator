@@ -1595,6 +1595,8 @@ fn benchmark_external_world_overview() {
     view.fit(bounds, [1000., 700.], 1.);
     let hidden = HashSet::new();
     let mut options = options(&hidden, selected);
+    let groups = tile_groups::TileGroups::default();
+    options.tile_groups = Some(&groups);
     options.world = true;
     options.details = false;
     options.grid = false;
@@ -1676,6 +1678,40 @@ fn indexed_world_preserves_painted_tile_colors_and_stack_order() {
         indexed.iter().map(|s| s.1).collect::<Vec<_>>(),
         vec![Color32::RED, Color32::BLUE]
     );
+    let groups = tile_groups::TileGroups::default();
+    let mut far = options.clone();
+    far.tile_groups = Some(&groups);
+    let mut far_view = Viewport {
+        center: [16., 8.],
+        zoom: 0.25,
+    };
+    let mut far_assets = Assets::default();
+    let (count, first) = frame(&ctx, &project, &far_view, &far, &mut far_assets);
+    assert_eq!(count, 2);
+    let preview = first
+        .textures_delta
+        .set
+        .iter()
+        .find(|(_, delta)| {
+            let egui::ImageData::Color(image) = &delta.image;
+            image.pixels.starts_with(&[Color32::BLUE, Color32::RED])
+        })
+        .expect("cached preview shows the upper tile and its neighbour")
+        .0;
+    far_view.center[0] += 10.;
+    let (_, pan) = frame(&ctx, &project, &far_view, &far, &mut far_assets);
+    assert!(pan.shapes.iter().any(|s| s.shape.texture_id() == preview));
+    assert!(pan.textures_delta.set.is_empty());
+    let mut edited = project.clone();
+    edited.layer_mut(key, 0).unwrap()["gridTiles"] = json!([]);
+    let (count, changed) = frame(&ctx, &edited, &far_view, &far, &mut far_assets);
+    assert_eq!(count, 0);
+    assert!(
+        !changed
+            .shapes
+            .iter()
+            .any(|s| s.shape.texture_id() == preview)
+    );
     project.level_mut(key).unwrap();
     assert!(project.world_layers(key).is_none());
     assert_eq!(indexed, colors(&project));
@@ -1732,6 +1768,38 @@ fn panning_external_world_leaves_editable_tiles_cold_until_entering_a_level() {
             .filter(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.fill==Color32::GREEN))
             .count(),
         3
+    );
+    assert_eq!(project.external_levels.release_unused(), 0);
+    assert_eq!(project.external_levels.release_unused(), 0);
+    let groups = tile_groups::TileGroups::default();
+    options.tile_groups = Some(&groups);
+    for color in [Color32::GREEN, Color32::RED] {
+        let (count, output) = frame(&ctx, &project, &overview, &options, &mut assets);
+        assert_eq!(count, 3);
+        assert_eq!(
+            output
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(_, delta)| {
+                    let egui::ImageData::Color(image) = &delta.image;
+                    image.pixels[0] == color
+                })
+                .count(),
+            3
+        );
+        project.json["defs"]["layers"][0]["intGridValues"][0]["color"] = json!("#ff0000");
+    }
+    let edge = Viewport {
+        center: [5016., 0.],
+        zoom: 0.1,
+    };
+    // A tile that just touches the left clip boundary is counted in both paths.
+    let mut direct = options.clone();
+    direct.tile_groups = None;
+    assert_eq!(
+        frame(&ctx, &project, &edge, &options, &mut assets).0,
+        frame(&ctx, &project, &edge, &direct, &mut assets).0
     );
     assert_eq!(project.external_levels.release_unused(), 0);
     assert_eq!(project.external_levels.release_unused(), 0);

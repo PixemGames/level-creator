@@ -15,7 +15,43 @@ pub(crate) struct EntityReferences {
     by_iid: HashMap<String, (usize, OnceCell<Value>)>,
 }
 
+enum RefreshScope {
+    All,
+    Local(LevelKey),
+    Removal(Option<LevelKey>),
+}
+
 impl EntityReferences {
+    // Levels that did not lose a target keep their derived field values.
+    // Both the editor wrappers and the exported values can hold references.
+    fn has_missing_target(&self, level: &Value) -> bool {
+        fn fields(owner: &Value) -> impl Iterator<Item = &Value> {
+            owner["fieldInstances"].as_array().into_iter().flatten()
+        }
+        let entities = level["layerInstances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|l| l["entityInstances"].as_array().into_iter().flatten());
+        let missing = |v: &Value| ref_iid(v).is_some_and(|id| !self.contains_key(id));
+        fields(level).chain(entities.flat_map(fields)).any(|field| {
+            field["__type"]
+                .as_str()
+                .is_some_and(|kind| kind.contains("EntityRef"))
+                && (missing(&field["__value"])
+                    || field["__value"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(missing)
+                    || field["realEditorValues"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|v| missing(&v["params"][0])))
+        })
+    }
+
     pub(crate) fn get(&self, iid: &str) -> Option<&Value> {
         let (location, reference) = self.by_iid.get(iid)?;
         Some(reference.get_or_init(|| {
@@ -140,7 +176,7 @@ fn unique_level(p: &Project, name: &str) -> Result<()> {
     }
     if p.level_keys()
         .iter()
-        .any(|k| p.level(*k).is_some_and(|l| l["identifier"] == name))
+        .any(|k| p.level_summary(*k).is_some_and(|l| l["identifier"] == name))
     {
         return Err(invalid("level identifier already exists"));
     }
@@ -338,8 +374,20 @@ impl Project {
  level["layerInstances"]=json!(layers);let fields=p.json["defs"]["levelFields"].as_array().cloned().unwrap_or_default();level["fieldInstances"]=json!(fields.iter().map(|d|p.make_field_instance(d)).collect::<Result<Vec<_>>>()?);
  let levels=levels_mut(p,world)?;let key=LevelKey{world,level:levels.len()};levels.push(level);
  tidy_gridvania_defaults(world_mut(p, world)?);
- p.refresh_auto_and_derived()?;Ok(key)
+ p.refresh_placed_level(key)?;
+ p.rebuild_auto_layers(key)?;
+ Ok(key)
  })
+    }
+    // All incoming references still target the same IIDs. Only the placed
+    // document needs field resolution. Names, neighbours and TOC are global.
+    pub(crate) fn refresh_placed_level(&mut self, key: LevelKey) -> Result<()> {
+        if self.external_levels.is_empty() || self.json["jsonVersion"] != "1.5.4" {
+            return self.refresh_derived_data();
+        }
+        self.refresh_level_names()?;
+        self.refresh_level_entities(key)?;
+        self.refresh_level_neighbours()
     }
     pub fn duplicate_level(&mut self, key: LevelKey, name: &str) -> Result<LevelKey> {
         self.edit_document(|p| {
@@ -380,13 +428,15 @@ impl Project {
             };
             levels_mut(p, key.world)?.insert(new.level, copy);
             tidy_gridvania_defaults(world_mut(p, key.world)?);
-            p.refresh_derived_data()?;
+            p.refresh_placed_level(new)?;
             Ok(new)
         })
     }
     pub fn remove_level(&mut self, key: LevelKey) -> Result<()> {
         self.edit_document(|p| {
-            let level = p.level(key).ok_or_else(|| invalid("level not loaded"))?;
+            let level = p
+                .level_summary(key)
+                .ok_or_else(|| invalid("level not loaded"))?;
             let layer_iids: Vec<_> = level["layerInstances"]
                 .as_array()
                 .into_iter()
@@ -398,9 +448,9 @@ impl Project {
             }
             let level = levels_mut(p, key.world)?.remove(key.level);
             if let Some(path) = level["externalRelPath"].as_str() {
-                p.external_levels.remove(path);
+                p.external_levels.discard(path);
             }
-            p.refresh_derived_data()
+            p.refresh_after_removal(None)
         })
     }
     pub fn move_level(&mut self, key: LevelKey, x: i32, y: i32, depth: i32) -> Result<()> {
@@ -607,7 +657,14 @@ impl Project {
                 }
             }
             p.grid_presence = grid_presence;
-            p.refresh_auto_and_derived()?;
+            // Only cropping an entity can invalidate incoming references.
+            // Automatic layers read sources within their own level.
+            if removed == 0 {
+                p.refresh_placed_level(key)?;
+            } else {
+                p.refresh_after_removal(Some(key))?;
+            }
+            p.rebuild_auto_layers(key)?;
             Ok(removed)
         })
     }
@@ -1032,7 +1089,7 @@ impl Project {
 
     /// Refresh exported values after structural edits, including references in other external documents.
     pub fn refresh_derived_data(&mut self) -> Result<()> {
-        self.refresh_derived_levels(None)
+        self.refresh_derived_levels(RefreshScope::All)
     }
 
     /// For local additions, transforms and field edits. Deletions and transfers
@@ -1041,16 +1098,33 @@ impl Project {
         if self.external_levels.is_empty() || self.json["jsonVersion"] != "1.5.4" {
             return self.refresh_derived_data();
         }
-        self.refresh_derived_levels(Some(key))
+        self.refresh_derived_levels(RefreshScope::Local(key))
     }
 
-    fn refresh_derived_levels(&mut self, focus: Option<LevelKey>) -> Result<()> {
-        if focus.is_none() {
+    fn refresh_after_removal(&mut self, resized: Option<LevelKey>) -> Result<()> {
+        if self.external_levels.is_empty() || self.json["jsonVersion"] != "1.5.4" {
+            return self.refresh_derived_data();
+        }
+        self.refresh_derived_levels(RefreshScope::Removal(resized))
+    }
+
+    fn refresh_derived_levels(&mut self, scope: RefreshScope) -> Result<()> {
+        let layout_changed = !matches!(scope, RefreshScope::Local(_));
+        if layout_changed {
             self.refresh_level_names()?;
         }
-        let keys = self.level_keys();
+        let mut keys = self.level_keys();
         let refs = self.entity_reference_index(&keys)?;
-        let keys = focus.map_or(keys, |key| vec![key]);
+        match scope {
+            RefreshScope::All => {}
+            RefreshScope::Local(key) => keys = vec![key],
+            RefreshScope::Removal(resized) => keys.retain(|&key| {
+                Some(key) == resized
+                    || self
+                        .level_summary(key)
+                        .is_some_and(|level| refs.has_missing_target(level))
+            }),
+        }
         crate::field_edit::refresh_field_values(self, &refs, &keys)?;
         let defs = &self.json["defs"];
         let index_definitions = |kind| {
@@ -1176,7 +1250,7 @@ impl Project {
             visit_fields_mut(level, |f| refresh_refs(f, &refs));
         }
         self.refresh_table_of_contents()?;
-        if focus.is_none() {
+        if layout_changed {
             self.refresh_level_neighbours()?;
         }
         for key in keys {

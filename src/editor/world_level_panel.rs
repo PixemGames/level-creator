@@ -744,7 +744,7 @@ impl EditorApp {
         let Some(mut level) = self
             .project
             .as_ref()
-            .and_then(|p| p.level(key))
+            .and_then(|p| p.level_summary(key))
             .map(level_form_values)
         else {
             return;
@@ -754,7 +754,7 @@ impl EditorApp {
             .world
             .and_then(|index| project.json["worlds"].get(index))
             .unwrap_or(&project.json);
-        if let Some((dragged, [x, y])) = self.linear_drag_preview()
+        if let Some((dragged, [x, y])) = self.level_drag_preview()
             && dragged == key
         {
             level["worldX"] = json!(x);
@@ -966,30 +966,7 @@ impl EditorApp {
                 if let Some(path) = patch["bgRelPath"].as_str() {
                     ldtk_core::exports::load_image_rgba(&canvas::asset_path(p, path))?;
                 }
-                let removed = if resizing {
-                    p.resize_level_counting_removed_entities(
-                        key,
-                        patch["pxWid"]
-                            .as_i64()
-                            .unwrap_or(number(&level, "pxWid", 256.) as i64)
-                            as i32,
-                        patch["pxHei"]
-                            .as_i64()
-                            .unwrap_or(number(&level, "pxHei", 256.) as i64)
-                            as i32,
-                        0,
-                        0,
-                    )?
-                } else {
-                    0
-                };
-                let target = p
-                    .level_mut(key)
-                    .ok_or_else(|| ldtk_core::Error::Invalid("level missing".into()))?;
-                apply_patch(target, &patch);
-                p.refresh_derived_data()?;
-                p.rebuild_auto_layers(key)?;
-                Ok(removed)
+                apply_level_form_patch(p, key, &level, &patch)
             };
             let applied = if resizing {
                 self.edit_level_recoverable("Level resized", key, operation)

@@ -218,18 +218,22 @@ pub(super) fn linear_level_insert_point(
 }
 
 impl EditorApp {
-    pub(super) fn linear_drag_preview(&self) -> Option<(LevelKey, [i32; 2])> {
+    pub(super) fn level_drag_preview(&self) -> Option<(LevelKey, [i32; 2])> {
         let Some(tools::Gesture::LevelMove {
             key,
             start,
             end,
             origin,
             moved: true,
+            preview,
             ..
         }) = &self.gesture
         else {
             return None;
         };
+        if let Some(position) = preview {
+            return Some((*key, *position));
+        }
         linear_world_axis(self.project.as_ref()?, *key)?;
         Some((
             *key,
@@ -594,7 +598,7 @@ impl EditorApp {
             let extent = project
                 .level_keys_in_world(key.world)
                 .filter(|other| other != key)
-                .filter_map(|other| project.level(other))
+                .filter_map(|other| project.level_summary(other))
                 .map(|level| number(level, if axis == 0 { "pxHei" } else { "pxWid" }, 0.))
                 .fold(0., f32::max);
             let mut from = [-100.; 2];
@@ -818,7 +822,7 @@ impl EditorApp {
         let Some(project) = &self.project else {
             return origin;
         };
-        let Some(level) = project.level(key) else {
+        let Some(level) = project.level_summary(key) else {
             return origin;
         };
         let container = key
@@ -2552,6 +2556,65 @@ mod tests {
             assert!(app.dirty);
             assert!(app.history.undo(project));
             assert_eq!(project.json, original);
+        }
+    }
+
+    #[test]
+    fn packed_level_drag_preserves_revision_until_drop_and_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.ldtk");
+        let mut p = Project::new();
+        p.json["worldLayout"] = json!("Free");
+        p.add_layer("Solid", "IntGrid", 16).unwrap();
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        for cancel in [true, false] {
+            let mut app = editor();
+            app.set_project(Project::load(&path).unwrap());
+            app.fit = false;
+            app.grid = false;
+            app.world = true;
+            app.viewport.zoom = 1.;
+            app.viewport.center = [48., 48.];
+            let key = app.selected.unwrap();
+            let project = app.project.as_ref().unwrap();
+            assert!(project.world_layers(key).is_some());
+            let revision = project.level_revision(key);
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.));
+            let start = rect.center();
+            let end = start + egui::vec2(79., 33.);
+            let alt = egui::Modifiers::ALT;
+            for event in [
+                egui::Event::PointerMoved(start),
+                marquee_button(start, true, alt),
+                egui::Event::PointerMoved(start + egui::vec2(37., 16.)),
+                egui::Event::PointerMoved(end),
+            ] {
+                marquee_frame(&mut app, &ctx, rect, alt, vec![event]);
+            }
+            assert_eq!(app.level_drag_preview(), Some((key, [79, 33])));
+            assert!(app.project.as_ref().unwrap().level_revision(key) == revision);
+            if cancel {
+                app.cancel_gesture();
+            } else {
+                marquee_frame(
+                    &mut app,
+                    &ctx,
+                    rect,
+                    alt,
+                    vec![marquee_button(end, false, alt)],
+                );
+            }
+            assert_eq!(app.level_drag_preview(), None);
+            let project = app.project.as_mut().unwrap();
+            if cancel {
+                assert!(!app.history.undo(project));
+            } else {
+                assert_eq!(project.level_summary(key).unwrap()["worldX"], 79);
+                assert!(app.history.undo(project));
+            }
+            assert_eq!(project.level_summary(key).unwrap()["worldX"], 0);
         }
     }
 

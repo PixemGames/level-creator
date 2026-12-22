@@ -717,7 +717,7 @@ impl EditorApp {
                 )?;
             }
             p.level_mut(key).unwrap()["useAutoIdentifier"] = json!(true);
-            p.refresh_derived_data()?;
+            p.finish_level_placement(&[key])?;
             Ok(key)
         });
         if let Some(key) = key {
@@ -785,7 +785,7 @@ impl EditorApp {
                 normalize_linear(p, key.world);
             }
             p.level_mut(copy).unwrap()["useAutoIdentifier"] = auto;
-            p.refresh_derived_data()?;
+            p.finish_level_placement(&[copy])?;
             Ok(copy)
         }) {
             self.navigate_level(copy, false);
