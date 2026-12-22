@@ -47,7 +47,7 @@ class PublishTests(unittest.TestCase):
 
             def capture(*command):
                 if command[:3] == ("git", "remote", "get-url"):
-                    return "https://github.com/bugs1111/LevelEditor.git"
+                    return "https://github.com/PixemGames/level-editor.git"
                 if command[:2] == ("gh", "api"):
                     return "v0.1.0\tfalse\tfalse\nv0.4.0\ttrue\tfalse\nv1.0.0-rc.1\tfalse\ttrue"
                 if command == ("git", "rev-parse", "HEAD"):

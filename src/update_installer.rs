@@ -5,6 +5,10 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "update_macos.rs"]
+mod macos;
+
 struct Plan {
     staged: PathBuf,
     target: PathBuf,
@@ -158,6 +162,8 @@ pub(super) fn launch(prepared: &Prepared, reopen: Option<PathBuf>) -> Result<()>
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let target = installed_root(&exe)?;
     validate_root(&prepared.root)?;
+    #[cfg(target_os = "macos")]
+    let target = macos::update_target(target, &prepared.root)?;
     let parent = target
         .parent()
         .ok_or("Installation has no parent directory")?;
@@ -414,6 +420,8 @@ fn replace(plan: &Plan, restart: impl Fn(&Path, Option<&Path>) -> Result<()>) ->
 pub fn apply_update_cli() -> Option<Result<()>> {
     let args = std::env::args_os().collect::<Vec<_>>();
     if args.get(1).is_none_or(|arg| arg != "--apply-update") {
+        #[cfg(target_os = "macos")]
+        macos::forward_launch(&args[1..]);
         return None;
     }
     let Some(path) = args.get(2).map(PathBuf::from) else {
@@ -589,6 +597,77 @@ mod tests {
             #[cfg(windows)]
             editor_pid: std::process::id(),
         }
+    }
+
+    #[test]
+    fn translocated_updates_survive_remounts_and_failed_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("Home");
+        fs::create_dir(&home).unwrap();
+        let original = dir
+            .path()
+            .join("AppTranslocation/mount-one/d/Level Editor.app");
+        let next = dir
+            .path()
+            .join("AppTranslocation/mount-two/d/Level Editor.app");
+        assert!(macos::translocated(&original) && macos::translocated(&next));
+        assert!(!macos::translocated(Path::new(
+            "/Applications/Level Editor.app"
+        )));
+        assert!(!macos::translocated(Path::new(
+            "/Volumes/NotAppTranslocation/id/d/Level Editor.app"
+        )));
+        package(&original, b"base");
+        assert!(macos::private_bundle(&home, "0.3.0", false).is_err());
+        let target = macos::private_bundle(&home, "0.3.0", true).unwrap();
+        let parent = target.parent().unwrap();
+        macos::seed(&original, &target).unwrap();
+        let plan = Plan {
+            target: target.clone(),
+            backup: parent.join(".level-editor-backup-test"),
+            reopen: Some(home.join("project with spaces.ldtk")),
+            ..test_plan(parent)
+        };
+        package(&plan.staged, b"new");
+        replace(&plan, |exe, project| {
+            assert_eq!(fs::read(exe).unwrap(), b"new");
+            assert_eq!(project, plan.reopen.as_deref());
+            assert!(macos::confirmed(&target).is_none());
+            Ok(())
+        })
+        .unwrap();
+        let active = macos::private_bundle(&home, "0.3.0", false).unwrap();
+        assert_eq!(active, target);
+        assert!(!macos::translocated(&active));
+        assert!(macos::private_bundle(&home, "0.4.0", false).is_err());
+        macos::seed(&original, &active).unwrap();
+        package(&plan.staged, b"bad");
+        assert!(replace(&plan, |_, _| Err("failed to start".into())).is_err());
+        assert_eq!(
+            fs::read(macos::confirmed(&active).unwrap()).unwrap(),
+            b"new"
+        );
+        assert_eq!(fs::read(executable(&original, PRODUCT)).unwrap(), b"base");
+        assert_eq!(fs::read_dir(original.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_file(executable(&active, PRODUCT)).unwrap();
+        assert!(macos::confirmed(&active).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_updates_do_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = macos::private_bundle(dir.path(), "0.3.0", true).unwrap();
+        package(&target, b"base");
+        let exe = executable(&target, PRODUCT);
+        fs::remove_file(&exe).unwrap();
+        symlink("/bin/sh", &exe).unwrap();
+        assert!(macos::confirmed(&target).is_none());
+        let linked = dir.path().join("Other");
+        fs::create_dir(&linked).unwrap();
+        symlink(dir.path().join("Library"), linked.join("Library")).unwrap();
+        assert!(macos::private_bundle(&linked, "0.3.0", true).is_err());
     }
 
     #[test]
@@ -824,7 +903,17 @@ mod tests {
     #[ignore = "requires an extracted, notarized release ZIP"]
     fn notarized_release_helper_confirms_restart_handshake() {
         let bundle = std::env::var_os("LEVEL_EDITOR_TEST_NOTARIZED_BUNDLE").unwrap();
-        exercise_update_helper(Some(Path::new(&bundle)));
+        let bundle = Path::new(&bundle);
+        let home = tempfile::tempdir().unwrap();
+        let target = macos::private_bundle(home.path(), "0.0.0", true).unwrap();
+        macos::seed(bundle, &target).unwrap();
+        assert_eq!(
+            macos::confirmed(&target),
+            Some(executable(&target, PRODUCT))
+        );
+        macos::verify_update(bundle, &target, "0.0.0").unwrap();
+        assert!(macos::verify_update(bundle, &target, env!("CARGO_PKG_VERSION")).is_err());
+        exercise_update_helper(Some(bundle));
     }
     fn exercise_update_helper(release_bundle: Option<&Path>) {
         let dir = tempfile::tempdir().unwrap();

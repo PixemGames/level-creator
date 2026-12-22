@@ -25,9 +25,9 @@ pub fn apply_update_cli() -> Option<Result<()>> {
     installer::apply_update_cli()
 }
 
-pub const RELEASES_URL: &str = "https://github.com/bugs1111/LevelEditor/releases";
-const API: &str = "https://api.github.com/repos/bugs1111/LevelEditor/releases/latest";
-const ASSETS: &str = "https://api.github.com/repos/bugs1111/LevelEditor/releases/assets/";
+pub const RELEASES_URL: &str = "https://github.com/PixemGames/level-editor/releases";
+const API: &str = "https://api.github.com/repos/PixemGames/level-editor/releases/latest";
+const ASSETS: &str = "https://api.github.com/repos/PixemGames/level-editor/releases/assets/";
 const MANIFEST: &str = "level-editor-updates.json";
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 4 * 1024 * 1024 * 1024;
@@ -812,6 +812,18 @@ fn extract(archive: &Path, work: &Path, cancel: &AtomicBool) -> Result<PathBuf> 
 mod tests {
     use super::*;
     use std::{collections::HashMap, io::Cursor, net::TcpListener, sync::Mutex};
+
+    #[test]
+    fn release_urls_match_the_transferred_repository() {
+        let feed = Feed::github();
+        let base = "https://api.github.com/repos/PixemGames/level-editor/releases";
+        assert_eq!(feed.latest, format!("{base}/latest"));
+        assert_eq!(feed.assets, format!("{base}/assets/"));
+        assert_eq!(
+            RELEASES_URL,
+            "https://github.com/PixemGames/level-editor/releases"
+        );
+    }
     #[derive(Clone)]
     struct Reply {
         status: u16,

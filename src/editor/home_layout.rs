@@ -1044,7 +1044,7 @@ impl EditorApp {
                 &[
                     (
                         "GitHub repository",
-                        "https://github.com/bugs1111/leveleditor",
+                        "https://github.com/PixemGames/level-editor",
                     ),
                     ("Pixem website", "https://pixem.games"),
                 ],
@@ -2017,7 +2017,7 @@ mod tests {
             for (label, url, hover) in [
                 (
                     github,
-                    "https://github.com/bugs1111/leveleditor",
+                    "https://github.com/PixemGames/level-editor",
                     Color32::from_rgb(255, 93, 74),
                 ),
                 (

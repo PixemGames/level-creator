@@ -335,9 +335,13 @@ scripts/cargo run --release --example native_smoke -- examples/topdown/Typical_T
 
 ## 发布与更新
 
-源码和 Rust 发布源为 [bugs1111/LevelEditor](https://github.com/bugs1111/LevelEditor)。更新从该仓库的 Releases 获取匹配系统/架构的 Rust 包，下载后验证大小及 SHA-256。安装前处理未保存修改，复制的 Rust 更新助手负责替换、重启和失败回滚；开发目录中的 `cargo run` 不允许原地替换。
+源码和 Rust 发布源为 [PixemGames/level-editor](https://github.com/PixemGames/level-editor)。更新从该仓库的 Releases 获取匹配系统和架构的 Rust 包，下载后验证大小及 SHA-256。安装前处理未保存修改，更新助手负责替换、重启和失败回滚。开发目录中的 `cargo run` 不允许原地替换。
 
-Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，最多等待 120 秒。若旧版关闭后没有自动重启，再次打开时显示 `Editor did not exit`，请先保存工作并退出编辑器，再从 [Releases](https://github.com/bugs1111/LevelEditor/releases) 下载含此修复的 Windows 包，完整解压到新目录。旧版会使用自身附带的更新助手，可能需要手动升级这一次。
+**仓库迁移后首次更新**　v0.3.0 及之前仍校验旧仓库地址的客户端无法识别迁移后的附件。请从 [Releases](https://github.com/PixemGames/level-editor/releases) 手动下载一次含此修复的版本，之后可继续使用应用内更新。
+
+**macOS 隔离启动**　通过 Apple 公证后，Finder 仍可能从只读的 `AppTranslocation` 路径启动应用。在此情况下，安装更新时会把可替换的副本放在 `~/Library/Application Support/level-editor/updates/mac-<架构>-<初始版本>/Level Editor.app`。原应用保持不变。更新助手等待新版首帧确认，失败时恢复之前的副本。以后从相同架构和初始版本的隔离入口打开时，会先检查副本的 Developer ID 团队、应用标识、签名和版本，再转发启动并保留工程参数。检查失败时仍可使用原应用。正常安装路径继续原地更新，与隔离启动的副本互相独立。
+
+Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，最多等待 120 秒。若旧版关闭后没有自动重启，再次打开时显示 `Editor did not exit`，请先保存工作并退出编辑器，再从 [Releases](https://github.com/PixemGames/level-editor/releases) 下载含此修复的 Windows 包，完整解压到新目录。旧版会使用自身附带的更新助手，可能需要手动升级这一次。
 
 公开 Releases 可直接检查更新。如果发布源需要身份验证，可在 `Check for updates` 窗口输入会话令牌，或由启动环境提供 `GH_TOKEN` / `GITHUB_TOKEN`。令牌需要仓库 Contents 读取权限，仅用于当前会话。
 
@@ -347,7 +351,7 @@ Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，
 
 标签 `v<版本>` 触发 `Build and release` 工作流。两个 macOS 架构的应用会用 Developer ID 签名、提交 Apple 公证并附上票据。工作流解压最终 ZIP，验证签名和公证后才上传构建产物。四个平台全部通过后，GitHub Releases 发布 `level-editor-v<版本>-<构建目标>.zip` 和自动更新清单 `level-editor-updates.json`。macOS 本地可用 `scripts/package-macos` 生成临时签名的应用，用 `python3 scripts/package-release.py --target aarch64-apple-darwin` 生成对应 ZIP。
 
-在 [仓库的 Actions Secrets 设置](https://github.com/bugs1111/LevelEditor/settings/secrets/actions) 创建以下五项。
+在 [仓库的 Actions Secrets 设置](https://github.com/PixemGames/level-editor/settings/secrets/actions) 创建以下五项。
 
 | Secret | 值 |
 | --- | --- |
@@ -363,6 +367,6 @@ Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，
 
 默认偏好目录为 macOS 的 `~/Library/Application Support/level-editor`、Windows 的 `%APPDATA%\level-editor` 和 Linux 的 `~/.config/level-editor`。新目录还没有设置文件时会读取旧偏好，下次保存设置时写入新目录。`LDTK_CONFIG_DIR` 可指定自定义目录。
 
-四平台安装包见 [GitHub 最新发布](https://github.com/bugs1111/LevelEditor/releases/latest)。早期的原生 CI、发布包校验、私有更新源和 ARM macOS 冷/热打开测试见[最终集成记录](docs/status/final-verification.md)。
+四平台安装包见 [GitHub 最新发布](https://github.com/PixemGames/level-editor/releases/latest)。早期的原生 CI、发布包校验、私有更新源和 ARM macOS 冷/热打开测试见[最终集成记录](docs/status/final-verification.md)。
 
 0.1.1 已修复取帧失败时 GPU 上传缓冲累积导致的 Home 高内存。四平台构建、GUI/GPU 与应用包的历史验证结果见 [0.1.1 包验收](docs/status/release-0.1.1-acceptance.json)及 [Home 内存调查](docs/status/home-memory-investigation.md)。
