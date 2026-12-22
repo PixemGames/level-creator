@@ -280,55 +280,46 @@ impl EditorApp {
         ) {
             paint_contained(parent.painter(), &texture, main, egui::Align2::CENTER_TOP);
         }
-        let version = env!("CARGO_PKG_VERSION");
-        let font = |size| FontId::new(size, egui::FontFamily::Name("heading".into()));
-        let version_galley = |scale: f32| {
-            parent
-                .painter()
-                .layout_job(egui::text::LayoutJob::single_section(
-                    version.to_owned(),
+        let painter = parent.painter();
+        let title_color = Color32::from_rgb(255, 180, 107);
+        let header_text = |scale: f32| {
+            let heading = |label: &str, size: f32, spacing: f32, color| {
+                painter.layout_job(egui::text::LayoutJob::single_section(
+                    label.to_owned(),
                     egui::TextFormat {
-                        font_id: font(140. * scale),
-                        color: theme::LIGHT,
-                        extra_letter_spacing: -8.4 * scale,
+                        font_id: FontId::new(
+                            size * scale,
+                            egui::FontFamily::Name("heading".into()),
+                        ),
+                        color,
+                        extra_letter_spacing: spacing * scale,
                         ..Default::default()
                     },
                 ))
+            };
+            (
+                heading("Level Editor", 120., -3.6, title_color),
+                heading(env!("CARGO_PKG_VERSION"), 140., -8.4, theme::LIGHT),
+            )
         };
-        let title_color = Color32::from_rgb(255, 125, 10);
-        let title = parent
-            .painter()
-            .layout_no_wrap("Level Editor".into(), font(80.), title_color);
-        let full_version = version_galley(1.);
+        let (mut title, mut version) = header_text(1.);
         let text_top = crate::app::update_dialog::banner_rect(ctx)
             .filter(|banner| banner.intersects(header))
             .map_or(header.top(), |banner| banner.bottom() + 4.);
-        let text_height = title.size().y.max(full_version.size().y);
-        let header_scale = ((width - 40.) / (title.size().x + full_version.size().x))
-            .min((header.bottom() - text_top - 8.).max(1.) / text_height)
-            .min(1.);
-        let text_y = header
-            .center()
-            .y
-            .max(text_top + header_scale * text_height * 0.5);
-        parent.painter().text(
-            egui::pos2(header.left() + 8., text_y),
-            egui::Align2::LEFT_CENTER,
-            "Level Editor",
-            font(80. * header_scale),
-            title_color,
+        let scale = ((width - 40.) / (title.size().x + version.size().x))
+            .min((header.bottom() - text_top - 8.).max(1.) / version.size().y);
+        if scale < 1. {
+            (title, version) = header_text(scale);
+        }
+        let version_y = (header.center().y - version.size().y * 0.5).max(text_top) + 4.;
+        // Align visible glyphs, since the two font sizes have different descender space.
+        let title_y = version_y + version.mesh_bounds.bottom() - title.mesh_bounds.bottom();
+        painter.galley(egui::pos2(header.left() + 8., title_y), title, title_color);
+        painter.galley(
+            egui::pos2(header.right() - 16. - version.size().x, version_y),
+            version,
+            theme::LIGHT,
         );
-        let galley = version_galley(header_scale);
-        let version_rect = Rect::from_min_size(
-            egui::pos2(
-                header.right() - 16. - galley.size().x,
-                text_y - galley.size().y * 0.5 + 4.,
-            ),
-            galley.size(),
-        );
-        parent
-            .painter()
-            .galley(version_rect.min, galley, theme::LIGHT);
         let mut action = None;
         let recent = self.settings.value["recentProjects"]
             .as_array()
@@ -1284,17 +1275,20 @@ mod tests {
             .unwrap_or_else(|| panic!("missing logo: {name}"))
     }
 
-    fn text_rect(output: &egui::FullOutput, needle: &str) -> Rect {
+    fn home_text<'a>(output: &'a egui::FullOutput, needle: &str) -> &'a egui::epaint::TextShape {
         output
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text == needle => {
-                    Some(text.galley.rect.translate(text.pos.to_vec2()))
-                }
+                egui::Shape::Text(text) if text.galley.job.text == needle => Some(text),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing source Home label {needle}"))
+    }
+
+    fn text_rect(output: &egui::FullOutput, needle: &str) -> Rect {
+        let text = home_text(output, needle);
+        text.galley.rect.translate(text.pos.to_vec2())
     }
 
     fn click(app: &mut EditorApp, ctx: &egui::Context, point: egui::Pos2) -> egui::FullOutput {
@@ -1368,7 +1362,16 @@ mod tests {
                 let version = env!("CARGO_PKG_VERSION");
                 let version_rect = text_rect(&output, version);
                 assert!(screen.contains_rect(version_rect));
-                assert!(text_rect(&output, "Level Editor").right() < version_rect.left());
+                let title = home_text(&output, "Level Editor");
+                let number = home_text(&output, version);
+                let title_font = &title.galley.job.sections[0].format.font_id;
+                let version_font = &number.galley.job.sections[0].format.font_id;
+                assert_eq!(title_font.family, version_font.family);
+                assert!(title_font.size >= version_font.size * 0.8);
+                let title_bounds = title.visual_bounding_rect();
+                let version_bounds = number.visual_bounding_rect();
+                assert!(title_bounds.right() < version_bounds.left());
+                assert!((title_bounds.bottom() - version_bounds.bottom()).abs() < 1.);
             }
         }
     }
