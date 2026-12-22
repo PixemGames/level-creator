@@ -2,10 +2,14 @@
 pub(crate) mod animation;
 #[path = "render_blur.rs"]
 mod blur;
+#[path = "render_rooms.rs"]
+mod rooms;
 #[path = "render_tile_groups.rs"]
 pub(crate) mod tile_groups;
 #[path = "render_world_layers.rs"]
 mod world_layers;
+use rooms::is_room;
+pub(crate) use rooms::{embedded_room, supports_rooms};
 pub fn configure_gpu(state: Option<&eframe::egui_wgpu::RenderState>) {
     blur::configure(state);
 }
@@ -180,25 +184,32 @@ pub(crate) fn placement_at(
             .map(|(key, _, bounds)| (key, bounds))
             .last();
     }
-    project
-        .levels_in_world(selected.world)
-        .rev()
-        .find_map(|(key, level)| {
-            let horizontal = free_level_axis(level, "worldX", "pxWid");
-            if !horizontal.contains(&x) {
-                return None;
-            }
-            let vertical = free_level_axis(level, "worldY", "pxHei");
-            (vertical.contains(&y) && active(level)).then_some((
-                key,
-                [
-                    horizontal.start,
-                    vertical.start,
-                    horizontal.end,
-                    vertical.end,
-                ],
-            ))
-        })
+    let rooms = supports_rooms(project, selected);
+    let mut hit = None;
+    for (key, level) in project.levels_in_world(selected.world).rev() {
+        let horizontal = free_level_axis(level, "worldX", "pxWid");
+        if !horizontal.contains(&x) {
+            continue;
+        }
+        let vertical = free_level_axis(level, "worldY", "pxHei");
+        if !vertical.contains(&y) || !active(level) {
+            continue;
+        }
+        let candidate = (
+            key,
+            [
+                horizontal.start,
+                vertical.start,
+                horizontal.end,
+                vertical.end,
+            ],
+        );
+        if !rooms || is_room(level) {
+            return Some(candidate);
+        }
+        hit.get_or_insert(candidate);
+    }
+    hit
 }
 
 const EMPTY_BOUNDS: [f32; 4] = [
@@ -1195,6 +1206,7 @@ impl Scene<'_> {
         let mut mesh = Mesh::with_texture(texture.id());
         let mut count = 0;
         let tile_groups = [values(&layer["autoLayerTiles"]), grid_tiles];
+        let openings = self.inherited_openings(level, layer);
         let animations = self.options.tile_animation.and_then(|(cache, clock_ms)| {
             if self.options.world
                 || !painter.is_visible()
@@ -1279,6 +1291,12 @@ impl Scene<'_> {
             });
             for tile in chunks.flatten() {
                 let anchor = tile_anchor(tile);
+                if auto && !openings.is_empty() {
+                    let [x, y] = pair(anchor, [0.; 2]);
+                    if openings.contains(&((x / grid) as i64, (y / grid) as i64)) {
+                        continue;
+                    }
+                }
                 let dst = if let Some(offsets) = &offsets {
                     let Some(dst) = shifted_destination(tile, anchor, offsets) else {
                         continue;
@@ -1651,6 +1669,7 @@ pub fn draw(
         .or_else(|| selected_level.and_then(|l| l["worldDepth"].as_i64()))
         .unwrap_or(0);
     let mut world_bounds = EMPTY_BOUNDS;
+    let rooms = supports_rooms(project, options.selected);
     let mut levels: Vec<_> = iter_placements(project, options.selected)
         .filter_map(|(key, level, mut bounds)| {
             if options.world {
@@ -1677,10 +1696,16 @@ pub fn draw(
                 return None;
             }
             let depth = level["worldDepth"].as_i64().unwrap_or(0);
-            Some((key, level, bounds, rect, depth))
+            let room = rooms
+                && if options.world {
+                    is_room(level)
+                } else {
+                    !options.single_layer
+                        && selected_level.is_some_and(|parent| embedded_room(parent, level))
+                };
+            Some((key, level, bounds, rect, depth, room))
         })
         .collect();
-    levels.sort_by_key(|(_, _, _, _, depth)| std::cmp::Reverse(*depth));
     let selected_rect = scene.screen(selected_bounds);
     if !options.world
         && let Some(level) = selected_level
@@ -1692,13 +1717,20 @@ pub fn draw(
             selected_bounds,
             selected_rect,
             level["worldDepth"].as_i64().unwrap_or(0),
+            false,
         ));
     }
+    // In level view draw neighbours first, the editable level next and
+    // its rooms last. Single-layer mode exposes the underlying level.
+    levels.sort_by_key(|(key, _, _, _, depth, room)| {
+        let foreground = !options.world && (*key == options.selected || *room);
+        (foreground, std::cmp::Reverse(*depth), *room)
+    });
     let mut count = 0;
     let mut current_highlight = None;
     let mut hover_rect = None;
     let mut world_level_fields = Vec::new();
-    for (key, level, bounds, rect, depth) in levels {
+    for (key, level, bounds, rect, depth, room) in levels {
         if !options.world
             && key == options.selected
             && let Some(rect) = hover_rect.take()
@@ -1727,7 +1759,7 @@ pub fn draw(
         } else {
             1.
         };
-        let nearby = !options.world && key != options.selected;
+        let nearby = !options.world && key != options.selected && !room;
         let origin = [bounds[0], bounds[1]];
         if nearby {
             let distance = level_bounds_distance(bounds, selected_bounds);
@@ -1964,6 +1996,23 @@ pub fn draw(
                     );
                 }
             }
+        }
+        if room && !options.world {
+            if options.details {
+                painter.rect_stroke(
+                    rect,
+                    0.,
+                    Stroke::new(1.0_f32, scene.level_color(level)),
+                    StrokeKind::Inside,
+                );
+            }
+            if options.world_hover == Some(key) {
+                hover_rect = Some(rect);
+                if options.details {
+                    scene.level_identifier(painter, key, level, rect, origin);
+                }
+            }
+            continue;
         }
         if key == options.selected && !options.world {
             if let Some(preview) = options.async_paint
