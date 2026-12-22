@@ -282,7 +282,6 @@ impl Scene<'_> {
                 }
             }
             let mut averages = [None; 256];
-            let openings = self.inherited_openings(level, layer);
             let mut emit = |tile: &Value| {
                 let px = values(tile_anchor(tile));
                 let x = cell(px.first().and_then(Value::as_f64).unwrap_or(0.) as f32);
@@ -300,9 +299,6 @@ impl Scene<'_> {
                     return;
                 }
                 let key = (grid as i32, x, y);
-                if !openings.is_empty() && openings.contains(&(i64::from(x), i64::from(y))) {
-                    return;
-                }
                 if manual_tiles && !seen.insert(key) {
                     return;
                 }

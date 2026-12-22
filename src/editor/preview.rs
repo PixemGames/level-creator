@@ -7,7 +7,6 @@ impl EditorApp {
             || self.brush_preview_waits_for_pointer
             || self.stroke_waiting_for_level
             || self.neighbor_level_press
-            || self.world_hover.is_some()
             || self.panel == Some(Panel::Level)
             || self.gesture.is_some()
             || self.picking_field()

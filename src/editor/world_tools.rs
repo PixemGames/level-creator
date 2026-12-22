@@ -791,12 +791,7 @@ impl EditorApp {
         let (local, world) =
             self.canvas_pointer_pixels(project, key, rect, pointer, ctx.pixels_per_point());
         if !self.world && entity_tools::placement_in_level(project, key, local) {
-            if self.single_layer || !canvas::supports_rooms(project, key) {
-                return None;
-            }
-            let hit = self.level_at_world(world)?;
-            return (hit != key && canvas::embedded_room(project.level(key)?, project.level(hit)?))
-                .then_some(hit);
+            return None;
         }
         self.level_at_world(world)
     }
@@ -1820,36 +1815,6 @@ mod tests {
         app.world_toggle_selection(key);
         let selected = frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
         assert!(!has_hover(&selected));
-    }
-
-    #[test]
-    fn embedded_room_uses_neighbor_navigation_unless_editing_a_single_layer() {
-        let mut app = editor();
-        app.world = false;
-        let parent = app.selected.unwrap();
-        let project = app.project.as_mut().unwrap();
-        project.move_level(parent, -32, 64, 0).unwrap();
-        let room = project.add_level(None, "Room", 64, 64).unwrap();
-        project.move_level(room, 0, 64, 0).unwrap();
-        let flag = project
-            .add_field_definition(None, "is_room", "Bool", false)
-            .unwrap();
-        project
-            .set_field_value(room, None, flag, json!(true))
-            .unwrap();
-        let ctx = egui::Context::default();
-        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
-        app.viewport.center = [48., 32.];
-        let hit = |app: &EditorApp| app.level_under_pointer(&ctx, rect, rect.center());
-        assert_eq!(hit(&app), Some(room));
-        app.single_layer = true;
-        assert_eq!(hit(&app), None);
-        app.single_layer = false;
-        app.navigate_neighbor_level(&ctx, room);
-        assert_eq!(app.selected, Some(room));
-        assert_eq!(hit(&app), None);
-        assert_eq!(app.viewport.center, [16., 32.]);
-        assert!(!app.dirty);
     }
 
     #[test]

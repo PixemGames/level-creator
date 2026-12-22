@@ -1552,15 +1552,6 @@ impl EditorApp {
         };
         let (local_world, _) =
             self.canvas_pointer_pixels(project, key, rect, pointer, ctx.pixels_per_point());
-        // Do not erase or continue a brush stroke underneath a room preview.
-        if self.gesture.is_none()
-            && (primary || secondary || self.stroke)
-            && entity_tools::placement_in_level(project, key, local_world)
-            && self.level_under_pointer(ctx, rect, pointer).is_some()
-        {
-            self.last_cell = None;
-            return;
-        }
         if !self.canvas_layer_visible(key, self.layer) {
             if pressed && primary && modifiers.alt && !modifiers.shift {
                 self.select_element_at(local_world, modifiers.command, Some(pointer));
