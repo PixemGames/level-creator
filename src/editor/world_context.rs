@@ -1,5 +1,9 @@
 //! World canvas context actions and the source level-location picker.
-use super::{panels::source_controls, *};
+use super::{
+    context_menu::{Menu, Row},
+    panels::source_controls,
+    *,
+};
 use serde_json::json;
 #[path = "partition_ui.rs"]
 mod partition_ui;
@@ -7,6 +11,7 @@ mod partition_ui;
 #[derive(Default)]
 pub(super) struct WorldContext {
     menu: Option<WorldMenu>,
+    canvas: Option<canvas_context::CanvasMenu>,
     partition: Option<partition_ui::Partition>,
     pub(super) picking: bool,
     pointer: Option<[f32; 2]>,
@@ -42,19 +47,6 @@ enum MenuAction {
     Delete(LevelKey),
     World(usize),
     Move(LevelKey, usize),
-}
-
-struct MenuRow {
-    action: MenuAction,
-    label: String,
-    detail: Option<String>,
-    enabled: bool,
-}
-
-impl MenuRow {
-    fn height(&self, separator: bool) -> f32 {
-        (if self.detail.is_some() { 47. } else { 31. }) + if separator { 1. } else { 0. }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,9 +203,8 @@ impl EditorApp {
             return true;
         }
         // Plain right drag is the eraser inside a level. Alt+right opens only the
-        // playtest action there, leaving painting and the point picker untouched.
+        // actions for the clicked point. Never intercept a stroke or field pick.
         let local_menu = !self.world
-            && !MAC_APP_STORE
             && !self.picking_field()
             && !self.stroke
             && self.gesture.is_none()
@@ -249,7 +240,7 @@ impl EditorApp {
                 self.level_at_world(position)
             };
             // World view has a menu everywhere. In level view use the regular
-            // menu outside a level and the playtest menu inside the active one.
+            // menu outside a level and the canvas menu inside the active one.
             if self.world || (local_menu && hit.is_some()) || (!local_menu && hit.is_none()) {
                 if self.world
                     && let Some(key) = hit
@@ -257,6 +248,16 @@ impl EditorApp {
                 {
                     self.navigate_level(key, false);
                 }
+                // This press bypasses canvas_controls. Commit the previous brush
+                // stroke before a menu action starts its own undo snapshot.
+                if local_menu && !self.settle_deferred_auto_paint() {
+                    return true;
+                }
+                self.world_context.canvas = if local_menu {
+                    hit.map(|key| self.canvas_menu(ctx, key, position))
+                } else {
+                    None
+                };
                 self.world_context.menu = Some(WorldMenu {
                     screen: pointer,
                     position,
@@ -296,29 +297,33 @@ impl EditorApp {
         let Some(menu) = self.world_context.menu else {
             return false;
         };
-        let basic = |label, action| MenuRow {
-            action,
-            label: locale::tr_ctx(ctx, label).to_uppercase(),
-            detail: None,
-            enabled: true,
-        };
-        let local_only = !self.world && menu.level.is_some();
-        let mut rows = Vec::new();
-        if !local_only {
-            rows.push(basic("New level", MenuAction::New));
+        if let Some(canvas) = self.world_context.canvas.as_mut() {
+            if self.world || Some(canvas.key) != self.selected {
+                self.cancel_world_context();
+                return true;
+            }
+            let outcome = canvas.show(response, menu.screen, covered_by_search, busy);
+            if !outcome.open {
+                self.world_context.menu = None;
+                let canvas = self.world_context.canvas.take().unwrap();
+                if let Some(action) = outcome.chosen {
+                    self.run_canvas_action(ctx, &canvas, action);
+                }
+            }
+            return true;
         }
+        let basic = |label, action| Row::translated(ctx, label, action);
+        let mut rows = vec![basic("New level", MenuAction::New)];
         if let Some(key) = menu.level {
-            if !local_only {
-                rows.push(basic("Duplicate", MenuAction::Duplicate(key)));
-                rows.push(basic("Delete", MenuAction::Delete(key)));
-                if let Some(project) = self.project.as_deref()
-                    && text(container(project, key.world), "worldLayout", "Free") == "Free"
-                {
-                    if let Some(other) = self.merge_partner(key) {
-                        rows.push(basic("Merge levels", MenuAction::Merge(key, other)));
-                    } else {
-                        rows.push(basic("Split level", MenuAction::Split(key)));
-                    }
+            rows.push(basic("Duplicate", MenuAction::Duplicate(key)));
+            rows.push(basic("Delete", MenuAction::Delete(key)).danger());
+            if let Some(project) = self.project.as_deref()
+                && text(container(project, key.world), "worldLayout", "Free") == "Free"
+            {
+                if let Some(other) = self.merge_partner(key) {
+                    rows.push(basic("Merge levels", MenuAction::Merge(key, other)));
+                } else {
+                    rows.push(basic("Split level", MenuAction::Split(key)));
                 }
             }
             if !MAC_APP_STORE
@@ -335,27 +340,29 @@ impl EditorApp {
             .project
             .as_ref()
             .and_then(|p| p.json["worlds"].as_array())
-            .filter(|worlds| !local_only && worlds.len() > 1)
+            .filter(|worlds| worlds.len() > 1)
             .map(|worlds| {
                 rows.extend(worlds.iter().enumerate().map(|(index, world)| {
                     let name = text(world, "identifier", "World").to_uppercase();
                     let count = world["levels"].as_array().map_or(0, Vec::len);
-                    MenuRow {
-                        action: menu
-                            .level
-                            .map_or(MenuAction::World(index), |key| MenuAction::Move(key, index)),
-                        label: if menu.level.is_some() {
+                    let action = menu
+                        .level
+                        .map_or(MenuAction::World(index), |key| MenuAction::Move(key, index));
+                    let mut row = Row::new(
+                        if menu.level.is_some() {
                             format!("➔ {name}")
                         } else {
                             name
                         },
-                        detail: Some(locale::format_ctx(
-                            ctx,
-                            "{count} level(s)",
-                            &[("count", &count.to_string())],
-                        )),
-                        enabled: Some(index) != self.active_world,
-                    }
+                        action,
+                    );
+                    row.detail = Some(locale::format_ctx(
+                        ctx,
+                        "{count} level(s)",
+                        &[("count", &count.to_string())],
+                    ));
+                    row.enabled = Some(index) != self.active_world;
+                    row
                 }));
                 locale::tr_ctx(
                     ctx,
@@ -366,180 +373,17 @@ impl EditorApp {
                     },
                 )
             });
-        let title_font = FontId::new(14.667, egui::FontFamily::Name("body-bold".into()));
-        let label_font = FontId::proportional(13.333);
-        let detail_font = FontId::proportional(12.);
-        let screen = ctx.content_rect();
-        let width = ctx.fonts_mut(|fonts| {
-            let mut measure = |label: &str, font: &FontId| {
-                fonts
-                    .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE)
-                    .size()
-                    .x
-            };
-            let mut width = heading.map_or(0., |title| measure(title, &title_font));
-            for row in &rows {
-                width = width.max(measure(&row.label, &label_font));
-                if let Some(detail) = &row.detail {
-                    width = width.max(measure(detail, &detail_font));
-                }
-            }
-            (width + 40.).min(screen.width() - 32.)
-        });
-        let natural_height = rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| row.height(index > 0 && index != world_rows_start))
-            .sum::<f32>()
-            + if heading.is_some() { 35. } else { 2. };
-        let height = natural_height.min((screen.height() - 32.).max(2.));
-        let x = if menu.screen.x >= screen.left() + screen.width() * 0.6 {
-            menu.screen.x - width
-        } else {
-            menu.screen.x
-        };
-        let y = if menu.screen.y >= screen.top() + screen.height() * 0.7 {
-            menu.screen.y - 10. - height
-        } else {
-            menu.screen.y + 10.
-        };
-        let position = egui::pos2(
-            x.clamp(
-                screen.left(),
-                (screen.right() - width - 2.).max(screen.left()),
-            ),
-            y.clamp(
-                screen.top() + 16.,
-                (screen.bottom() - height - 16.).max(screen.top() + 16.),
-            ),
-        );
-        let mut action = None;
-        let mut open = true;
-        // Source opens on button-down; the corresponding right-button release must not close it.
-        let close = if covered_by_search
-            || ctx.input(|i| {
-                i.pointer.button_down(egui::PointerButton::Secondary)
-                    || i.pointer.button_released(egui::PointerButton::Secondary)
-            }) {
-            egui::PopupCloseBehavior::IgnoreClicks
-        } else {
-            egui::PopupCloseBehavior::CloseOnClickOutside
-        };
-        egui::Popup::menu(response)
-            .id(egui::Id::new("world-context-menu"))
-            .at_position(position)
-            .align(egui::RectAlign::BOTTOM_START)
-            .align_alternatives(&[])
-            .gap(0.)
-            .width(width + 2.)
-            .frame(
-                source_controls::context_menu_frame(&ctx.style()).shadow(egui::epaint::Shadow {
-                    offset: [0, 4],
-                    blur: 16,
-                    spread: 0,
-                    color: Color32::BLACK,
-                }),
-            )
-            .open_bool(&mut open)
-            .close_behavior(close)
-            .show(|ui| {
-                ui.set_width(width);
-                let mut draw_rows = |ui: &mut egui::Ui| {
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    for (index, row) in rows.iter().enumerate() {
-                        if index == world_rows_start
-                            && let Some(heading) = heading
-                        {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(width, 33.), Sense::hover());
-                            ui.painter().rect_filled(rect, 0., theme::MEDIUM);
-                            ui.painter().text(
-                                rect.left_center() + egui::vec2(20., 0.),
-                                Align2::LEFT_CENTER,
-                                heading,
-                                title_font.clone(),
-                                Color32::WHITE,
-                            );
-                        }
-                        let separator = index > 0 && index != world_rows_start;
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(width, row.height(separator)),
-                            if row.enabled && !covered_by_search {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            },
-                        );
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                row.enabled,
-                                &row.label,
-                            )
-                        });
-                        let painter = ui.painter_at(rect);
-                        let color = if !row.enabled {
-                            source_controls::disabled_hatch(ui, rect);
-                            theme::LIGHT
-                        } else if response.hovered() && !covered_by_search {
-                            painter.rect_filled(rect, 0., theme::ACCENT);
-                            Color32::BLACK
-                        } else {
-                            theme::ACCENT
-                        };
-                        if separator {
-                            painter.hline(
-                                rect.x_range(),
-                                rect.top() + 0.5,
-                                Stroke::new(1_f32, theme::MEDIUM),
-                            );
-                        }
-                        let origin = rect.left_top() + egui::vec2(20., 15.5 + f32::from(separator));
-                        let paint_text = |text: &str, font: &FontId, origin, color| {
-                            let mut label = RichText::new(text).font(font.clone()).color(color);
-                            if !row.enabled {
-                                label = label.italics();
-                            }
-                            let galley = egui::WidgetText::from(label).into_galley(
-                                ui,
-                                Some(egui::TextWrapMode::Truncate),
-                                width - 40.,
-                                egui::TextStyle::Body,
-                            );
-                            painter.galley(
-                                origin - egui::vec2(0., galley.size().y / 2.),
-                                galley,
-                                color,
-                            );
-                        };
-                        paint_text(&row.label, &label_font, origin, color);
-                        if let Some(detail) = &row.detail {
-                            paint_text(
-                                detail,
-                                &detail_font,
-                                origin + egui::vec2(0., 16.5),
-                                Color32::from_rgb(115, 127, 157),
-                            );
-                        }
-                        if response.clicked() && row.enabled && !busy {
-                            action = Some(row.action);
-                        }
-                    }
-                };
-                if height < natural_height {
-                    ui.set_height(height - 2.);
-                    egui::ScrollArea::vertical()
-                        .max_height(height - 2.)
-                        .auto_shrink([false, true])
-                        .show(ui, draw_rows);
-                } else {
-                    draw_rows(ui);
-                }
-            });
-        if !open || action.is_some() {
+        let outcome = Menu {
+            rows: &rows,
+            heading: heading.map(|title| (world_rows_start, title)),
+            covered: covered_by_search,
+            busy,
+        }
+        .popup(response, menu.screen, egui::Id::new("world-context-menu"));
+        if !outcome.open {
             self.world_context.menu = None;
         }
-        match action {
+        match outcome.chosen {
             Some(MenuAction::PlayHere(point)) => self.request_playtest_at(ctx, Some(point)),
             Some(MenuAction::New) => {
                 if !self.create_level_at(menu.position, false) {
@@ -557,6 +401,10 @@ impl EditorApp {
         true
     }
     pub(super) fn world_context_overlay(&mut self, ui: &egui::Ui, rect: Rect) {
+        if let Some(menu) = &self.world_context.canvas {
+            menu.highlight(self, ui, rect);
+            return;
+        }
         if self.world_context.partition_active() {
             self.partition_overlay(ui, rect);
             return;
@@ -1545,6 +1393,281 @@ mod tests {
             assert_eq!(app.panel, Some(Panel::World));
             assert_eq!(app.project.as_ref().unwrap().json, before);
         }
+    }
+
+    fn level_canvas(p: Project) -> (EditorApp, egui::Context) {
+        let mut a = EditorApp::empty();
+        a.set_project(p);
+        a.world = false;
+        a.fit = false;
+        a.viewport.center = [128., 128.];
+        a.viewport.zoom = 1.;
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        (a, ctx)
+    }
+
+    fn alt_right(a: &mut EditorApp, ctx: &egui::Context, pos: egui::Pos2) -> egui::FullOutput {
+        let alt = egui::Modifiers::ALT;
+        frame(a, ctx, vec![egui::Event::PointerMoved(pos)], alt);
+        for pressed in [true, false] {
+            frame(
+                a,
+                ctx,
+                vec![button(pos, egui::PointerButton::Secondary, pressed, alt)],
+                alt,
+            );
+            assert!(!a.stroke);
+        }
+        assert!(a.world_context.menu_open());
+        frame(a, ctx, vec![], egui::Modifiers::NONE)
+    }
+
+    fn submenu(
+        a: &mut EditorApp,
+        ctx: &egui::Context,
+        parent: &egui::FullOutput,
+        name: &str,
+    ) -> egui::FullOutput {
+        let pos = label_center(parent, name);
+        frame(
+            a,
+            ctx,
+            vec![egui::Event::PointerMoved(pos)],
+            egui::Modifiers::NONE,
+        );
+        frame(a, ctx, vec![], egui::Modifiers::NONE)
+    }
+
+    #[test]
+    fn canvas_menu_dismissal_never_paints_and_plain_secondary_still_erases() {
+        let mut p = Project::new();
+        p.add_layer("Terrain", "IntGrid", 16).unwrap();
+        p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        locale::set(&ctx, locale::Language::SimplifiedChinese);
+        let before = a.project.as_ref().unwrap().json.clone();
+        let pos = egui::pos2(344., 244.);
+        let out = alt_right(&mut a, &ctx, pos);
+        label_center(&out, "清除当前格");
+        let coords = submenu(&mut a, &ctx, &out, "复制坐标");
+        label_center(&coords, "4, 4");
+        click(&mut a, &ctx, egui::pos2(300., 200.));
+        assert!(!a.world_context.menu_open());
+        assert_eq!(a.project.as_ref().unwrap().json, before);
+        assert!(!a.history.can_undo());
+        right_click(&mut a, &ctx, pos);
+        assert!(!a.world_context.menu_open());
+        assert_eq!(
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["intGridCsv"][68],
+            0
+        );
+        a.undo_action(false);
+        assert_eq!(
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["intGridCsv"][68],
+            1
+        );
+    }
+
+    #[test]
+    fn canvas_menu_selects_an_enclosing_zone_without_changing_direct_picks() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let zone = p.add_entity_def("LightZone", 96, 96).unwrap();
+        p.update_entity_definition(zone, &json!({"hollow":true,"pivotX":0.,"pivotY":0.}))
+            .unwrap();
+        p.add_entity(K, 0, zone, 32, 32).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        p.update_entity_definition(actor, &json!({"pivotX":0.,"pivotY":0.}))
+            .unwrap();
+        p.add_entity(K, 0, actor, 64, 64).unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        assert!(a.generic_element_at([56., 56.], false).is_none());
+        let pos = egui::pos2(344., 244.);
+        let out = alt_right(&mut a, &ctx, pos);
+        label_center(&out, "Actor");
+        let sub = submenu(&mut a, &ctx, &out, "SELECT OBJECT HERE");
+        let zone = label_center(&sub, "LightZone (Entity)");
+        let over = frame(
+            &mut a,
+            &ctx,
+            vec![egui::Event::PointerMoved(zone)],
+            egui::Modifiers::NONE,
+        );
+        assert!(over.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.stroke.color==theme::ACCENT && r.rect.size()==egui::vec2(96.,96.))));
+        click(&mut a, &ctx, zone);
+        assert_eq!(a.entity_index, Some(0));
+        assert_eq!(a.panel, Some(Panel::Entity));
+        assert!(!a.world_context.menu_open() && !a.dirty);
+    }
+
+    #[test]
+    fn canvas_menu_places_at_the_original_click_and_tracks_recent_entities() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        p.update_entity_definition(actor, &json!({"pivotX":0.,"pivotY":0.}))
+            .unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        let out = alt_right(&mut a, &ctx, egui::pos2(344., 244.));
+        let sub = submenu(&mut a, &ctx, &out, "PLACE ENTITY");
+        click(&mut a, &ctx, label_center(&sub, "Actor"));
+        assert_eq!(
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"][0]["px"],
+            json!([64, 64])
+        );
+        assert_eq!(a.recent_entities, vec![actor]);
+        a.undo_action(false);
+        assert_eq!(
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn canvas_menu_grid_selection_preserves_holes_disconnected_cells_and_undo() {
+        let mut p = Project::new();
+        p.add_layer("Terrain", "IntGrid", 16).unwrap();
+        for (x, y) in [(4, 4), (5, 4), (4, 5), (8, 4)] {
+            p.paint_int_grid(K, 0, x, y, 1).unwrap();
+        }
+        let (mut a, ctx) = level_canvas(p);
+        let pos = egui::pos2(344., 244.);
+        let out = alt_right(&mut a, &ctx, pos);
+        click(&mut a, &ctx, label_center(&out, "SELECT CONTIGUOUS AREA"));
+        assert_eq!(a.selection_group.as_ref().unwrap()["elementCount"], 3);
+        assert!(!a.selection_contains_world([88., 88.]));
+        let out = alt_right(&mut a, &ctx, pos);
+        click(&mut a, &ctx, label_center(&out, "DELETE"));
+        let csv = &a.project.as_ref().unwrap().layer(K, 0).unwrap()["intGridCsv"];
+        assert_eq!(csv[68], 0);
+        assert_eq!(csv[72], 1);
+        a.undo_action(false);
+        let out = alt_right(&mut a, &ctx, pos);
+        click(&mut a, &ctx, label_center(&out, "SELECT MATCHING CELLS"));
+        assert_eq!(a.selection_group.as_ref().unwrap()["elementCount"], 4);
+    }
+
+    #[test]
+    fn canvas_menu_duplicate_keeps_fields_and_clipboard_but_not_instance_ids() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let uid = p.add_entity_def("Actor", 16, 16).unwrap();
+        p.update_entity_definition(uid, &json!({"pivotX":0.,"pivotY":0.}))
+            .unwrap();
+        let gid = p
+            .add_field_definition(Some(uid), "gid", "String", false)
+            .unwrap();
+        let kind = p
+            .add_field_definition(Some(uid), "Kind", "String", false)
+            .unwrap();
+        p.add_entity(K, 0, uid, 64, 64).unwrap();
+        let iid = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        p.set_field_editor_value(K, Some(&iid), gid, json!("eve"))
+            .unwrap();
+        p.set_field_editor_value(K, Some(&iid), kind, json!("scientist"))
+            .unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        let saved = json!({"previous":true});
+        a.clipboard = Some(saved.clone());
+        let out = alt_right(&mut a, &ctx, egui::pos2(344., 244.));
+        click(&mut a, &ctx, label_center(&out, "DUPLICATE SELECTION"));
+        assert!(a.stamp.is_some() && !a.dirty);
+        click(&mut a, &ctx, egui::pos2(408., 244.));
+        let instances = &a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"];
+        assert_eq!(instances.as_array().unwrap().len(), 2);
+        let field = |i: usize, uid: i64| {
+            instances[i]["fieldInstances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|field| field["defUid"] == uid)
+                .unwrap()["__value"]
+                .clone()
+        };
+        assert_eq!(instances[0]["iid"], iid);
+        assert_ne!(instances[1]["iid"], iid);
+        assert_eq!(field(0, gid), "eve");
+        assert!(field(1, gid).is_null());
+        assert_eq!(field(1, kind), "scientist");
+        assert_eq!(a.clipboard, Some(saved));
+        a.undo_action(false);
+        assert_eq!(
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn canvas_menu_selects_whole_tile_stacks_using_the_same_match_as_bucket_fill() {
+        let mut p = Project::new();
+        let layer = p.add_layer("Tiles", "Tiles", 16).unwrap();
+        let atlas = p
+            .add_tileset(std::path::Path::new("atlas.png"), 16, 32, 32)
+            .unwrap();
+        p.assign_tileset(layer, atlas).unwrap();
+        for (x, t) in [(4, 0), (4, 1), (5, 1), (5, 0), (6, 0), (7, 1)] {
+            p.paint_tile_stacked(K, 0, x, 4, t, [t * 16, 0], 0, false, true)
+                .unwrap();
+        }
+        let (mut a, ctx) = level_canvas(p);
+        let pos = egui::pos2(344., 244.);
+        let out = alt_right(&mut a, &ctx, pos);
+        label_center(&out, "SHOW IN TILESET");
+        click(&mut a, &ctx, label_center(&out, "SELECT CONTIGUOUS AREA"));
+        let out = alt_right(&mut a, &ctx, pos);
+        click(&mut a, &ctx, label_center(&out, "DELETE"));
+        let tiles = a.project.as_ref().unwrap().layer(K, 0).unwrap()["gridTiles"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0]["px"], json!([96, 64]));
+        assert_eq!(tiles[1]["px"], json!([112, 64]));
+    }
+
+    #[test]
+    fn canvas_menu_fill_clear_and_paste_have_independent_undo_steps() {
+        let mut p = Project::new();
+        p.add_layer("Terrain", "IntGrid", 16).unwrap();
+        for y in 0..16 {
+            p.paint_int_grid(K, 0, 5, y, 1).unwrap();
+        }
+        let (mut a, ctx) = level_canvas(p);
+        a.int_value = 1;
+        let pos = egui::pos2(344., 244.);
+        let at = |a: &EditorApp, x: usize| {
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["intGridCsv"][64 + x]
+                .as_i64()
+                .unwrap()
+        };
+        let out = alt_right(&mut a, &ctx, pos);
+        click(&mut a, &ctx, label_center(&out, "FILL CONTIGUOUS AREA"));
+        assert_eq!((at(&a, 0), at(&a, 4), at(&a, 6)), (1, 1, 0));
+        let out = alt_right(&mut a, &ctx, pos);
+        click(&mut a, &ctx, label_center(&out, "CLEAR CELL"));
+        assert_eq!((at(&a, 0), at(&a, 4)), (1, 0));
+        a.undo_action(false);
+        assert_eq!((at(&a, 0), at(&a, 4)), (1, 1));
+        a.undo_action(false);
+        assert_eq!((at(&a, 0), at(&a, 4), at(&a, 5)), (0, 0, 1));
+        let out = alt_right(&mut a, &ctx, egui::pos2(360., 244.));
+        click(&mut a, &ctx, label_center(&out, "SELECT CONTIGUOUS AREA"));
+        let out = alt_right(&mut a, &ctx, egui::pos2(360., 244.));
+        click(&mut a, &ctx, label_center(&out, "CUT"));
+        assert_eq!(at(&a, 5), 0);
+        let out = alt_right(&mut a, &ctx, egui::pos2(344., 180.));
+        click(&mut a, &ctx, label_center(&out, "PASTE HERE"));
+        assert_eq!((at(&a, 4), at(&a, 5)), (1, 0));
+        a.undo_action(false);
+        assert_eq!((at(&a, 4), at(&a, 5)), (0, 0));
+        a.undo_action(false);
+        assert_eq!((at(&a, 4), at(&a, 5)), (0, 1));
     }
 
     #[test]

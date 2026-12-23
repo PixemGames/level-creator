@@ -6,6 +6,8 @@ mod bake_dialog;
 pub(crate) mod bleep;
 #[path = "editor/brush.rs"]
 mod brush;
+#[path = "editor/canvas_context.rs"]
+mod canvas_context;
 #[path = "editor/canvas_status.rs"]
 mod canvas_status;
 #[path = "editor/chrome.rs"]
@@ -14,6 +16,8 @@ mod chrome;
 mod command_args;
 #[path = "editor/command_tools.rs"]
 mod command_tools;
+#[path = "editor/context_menu.rs"]
+mod context_menu;
 #[path = "editor/crash.rs"]
 mod crash;
 #[path = "editor/entity_chain_preview.rs"]
@@ -332,6 +336,7 @@ pub struct EditorApp {
     new_grid: i32,
     settings: settings::Settings,
     mcp_server: Option<std::io::Result<crate::mcp::EditorServer>>,
+    recent_entities: Vec<i64>,
     clipboard: Option<Value>,
     selection: Option<[i32; 4]>,
     stamp: Option<Value>,
@@ -586,6 +591,7 @@ impl EditorApp {
             new_grid: 16,
             settings,
             mcp_server: None,
+            recent_entities: Vec::new(),
             clipboard: None,
             selection: None,
             stamp: None,
@@ -816,6 +822,7 @@ impl EditorApp {
         self.stamp = None;
         self.gesture = None;
         self.world_context = world_context::WorldContext::default();
+        self.recent_entities.clear();
         self.level_resize = None;
         self.definition_uid = None;
         self.rule_draft = None;
@@ -1334,6 +1341,9 @@ impl EditorApp {
         let project = self.project.as_mut().unwrap();
         match project.place_entity_with_outcome(key, self.layer, uid, cursor, pos) {
             Ok(ldtk_core::EntityPlacement::Placed) => {
+                self.recent_entities.retain(|&id| id != uid);
+                self.recent_entities.insert(0, uid);
+                self.recent_entities.truncate(6);
                 self.dirty = true;
                 if let Some(index) = project
                     .layer(key, self.layer)

@@ -8,6 +8,10 @@ pub(super) const TOOLBAR_ICON_SIZE: f32 = 14.;
 pub(super) const TOOLBAR_GAP: f32 = 2.;
 pub(super) const WORLD_SWITCHER: &str = "world-switcher";
 
+pub(super) fn has_rule_menu(kind: &str, def: &Value) -> bool {
+    kind == "AutoLayer" || !canvas::values(&def["autoRuleGroups"]).is_empty()
+}
+
 pub(super) fn toolbar_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(theme::DARK)
@@ -1070,140 +1074,60 @@ impl EditorApp {
             return;
         };
         let ctx = &response.ctx;
-        let screen = ctx.content_rect();
-        let height = if auto { 157. } else { 118. };
-        let y = if anchor.y >= screen.top() + screen.height() * 0.7 {
-            anchor.y - 10. - height
-        } else {
-            anchor.y + 10.
-        };
-        let pos = egui::pos2(
-            anchor.x,
-            y.clamp(
-                screen.top() + 16.,
-                (screen.bottom() - 16. - height).max(screen.top() + 16.),
+        #[derive(Clone, Copy, PartialEq)]
+        enum Action {
+            Visibility,
+            Instance,
+            Open(Panel),
+        }
+        let actions = [
+            (
+                "Toggle visibility",
+                egui::include_image!("../../assets/icons/visible.png"),
+                Action::Visibility,
             ),
+            (
+                "Edit rules",
+                egui::include_image!("../../assets/icons/rule.svg"),
+                Action::Open(Panel::Rules),
+            ),
+            (
+                "Edit layer settings",
+                egui::include_image!("../../assets/icons/edit.svg"),
+                Action::Open(Panel::Layers),
+            ),
+            (
+                "Current level instance",
+                egui::include_image!("../../assets/icons/settings.svg"),
+                Action::Instance,
+            ),
+        ];
+        let rows = actions
+            .into_iter()
+            .filter(|(_, _, action)| auto || *action != Action::Open(Panel::Rules))
+            .map(|(name, icon, action)| context_menu::Row::translated(ctx, name, action).icon(icon))
+            .collect::<Vec<_>>();
+        let menu = context_menu::Menu::new(&rows).modal(
+            response,
+            anchor,
+            response.id.with("layer-context"),
         );
-        let id = response.id.with("layer-context");
-        let menu = egui::Modal::new(id)
-            .area(
-                egui::Area::new(id)
-                    .kind(egui::UiKind::Modal)
-                    .order(egui::Order::Foreground)
-                    .sense(Sense::hover())
-                    .fixed_pos(pos)
-                    .fade_in(false),
-            )
-            .backdrop_color(Color32::TRANSPARENT)
-            .frame(
-                panels::source_controls::context_menu_frame(&ctx.style())
-                    .stroke(Stroke::new(1_f32, Color32::BLACK))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 4],
-                        blur: 16,
-                        spread: 0,
-                        color: Color32::BLACK,
-                    }),
-            )
-            .show(ctx, |ui| {
-                #[derive(Clone, Copy, PartialEq)]
-                enum Action {
-                    Visibility,
-                    Instance,
-                    Open(Panel),
+        if let Some(panel) = menu.chosen {
+            match panel {
+                Action::Open(panel) => {
+                    self.switch_layer(index);
+                    self.definition_uid = Some(uid);
+                    self.show_panel(Some(panel));
                 }
-                let actions = [
-                    (
-                        "Toggle visibility",
-                        egui::include_image!("../../assets/icons/visible.png"),
-                        Action::Visibility,
-                    ),
-                    (
-                        "Edit rules",
-                        egui::include_image!("../../assets/icons/rule.svg"),
-                        Action::Open(Panel::Rules),
-                    ),
-                    (
-                        "Edit layer settings",
-                        egui::include_image!("../../assets/icons/edit.svg"),
-                        Action::Open(Panel::Layers),
-                    ),
-                    (
-                        "Current level instance",
-                        egui::include_image!("../../assets/icons/settings.svg"),
-                        Action::Instance,
-                    ),
-                ];
-                let font = FontId::proportional(13.333);
-                let rows = actions
-                    .into_iter()
-                    .filter(|(_, _, panel)| auto || *panel != Action::Open(Panel::Rules))
-                    .map(|(text, icon, panel)| {
-                        let text = locale::tr(ui, text).to_uppercase();
-                        let caption =
-                            ui.painter()
-                                .layout_no_wrap(text, font.clone(), theme::ACCENT);
-                        (caption, icon, panel)
-                    })
-                    .collect::<Vec<_>>();
-                let width = 70.
-                    + rows
-                        .iter()
-                        .map(|(caption, _, _)| caption.size().x)
-                        .fold(0., f32::max);
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing.y = 0.;
-                for (i, (caption, icon, panel)) in rows.into_iter().enumerate() {
-                    let border = f32::from(i != 0);
-                    let (rect, item) =
-                        ui.allocate_exact_size(egui::vec2(width, 38. + border), Sense::click());
-                    item.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, caption.text())
-                    });
-                    let painter = ui.painter();
-                    let color = if item.hovered() {
-                        painter.rect_filled(rect, 0., theme::ACCENT);
-                        Color32::BLACK
-                    } else {
-                        theme::ACCENT
-                    };
-                    if i != 0 {
-                        painter.hline(
-                            rect.x_range(),
-                            rect.top() + 0.5,
-                            Stroke::new(1_f32, theme::MEDIUM),
-                        );
-                    }
-                    let left = egui::pos2(rect.left() + 20., rect.top() + 8. + border);
-                    egui::Image::new(icon)
-                        .tint(Color32::WHITE.gamma_multiply(0.7))
-                        .paint_at(ui, Rect::from_min_size(left, Vec2::splat(22.)));
-                    let label = left + egui::vec2(30., 11. - caption.size().y * 0.5);
-                    painter.galley_with_override_text_color(label, caption, color);
-                    if item.clicked() {
-                        match panel {
-                            Action::Open(panel) => {
-                                self.switch_layer(index);
-                                self.definition_uid = Some(uid);
-                                self.show_panel(Some(panel));
-                            }
-                            Action::Instance => self.open_layer_instance(index),
-                            Action::Visibility => {
-                                if let Some(key) = self.selected {
-                                    self.toggle_layer_visibility(
-                                        key,
-                                        index,
-                                        ui.input(|i| i.modifiers.shift),
-                                    );
-                                }
-                            }
-                        }
-                        self.layer_context_menu = None;
-                        ui.ctx().request_repaint();
+                Action::Instance => self.open_layer_instance(index),
+                Action::Visibility => {
+                    if let Some(key) = self.selected {
+                        self.toggle_layer_visibility(key, index, ctx.input(|i| i.modifiers.shift));
                     }
                 }
-            });
-        if menu.should_close() || menu.backdrop_response.secondary_clicked() {
+            }
+        }
+        if !menu.open {
             self.layer_context_menu = None;
             ctx.request_repaint();
         }
@@ -1593,10 +1517,7 @@ impl EditorApp {
                             egui::include_image!("../../assets/icons/hidden.png")
                         })
                         .paint_at(ui, Rect::from_center_size(eye.center(), Vec2::splat(20.8)));
-                        let auto = kind == "AutoLayer"
-                            || def["autoRuleGroups"]
-                                .as_array()
-                                .is_some_and(|a| !a.is_empty());
+                        let auto = has_rule_menu(kind, def);
                         let rule_rect = Rect::from_center_size(
                             rect.right_center() - egui::vec2(51.0, 0.0),
                             egui::vec2(43.0, 26.0),

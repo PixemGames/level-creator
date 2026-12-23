@@ -103,7 +103,7 @@ impl EditorApp {
     }
 }
 
-fn status_element(
+pub(super) fn status_element(
     ctx: &egui::Context,
     project: &Project,
     layer: &Value,

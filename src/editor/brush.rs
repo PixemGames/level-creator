@@ -783,17 +783,12 @@ impl EditorApp {
         }
     }
 
-    pub(super) fn fill(&mut self, start: [i32; 2], erase: bool) {
-        let Some(layer) = self
-            .selected
-            .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
-        else {
-            return;
-        };
+    /// Select and fill use the same four-neighbour and stacked-tile rules.
+    pub(super) fn matching_cells(layer: &Value, start: [i32; 2], connected: bool) -> Vec<[i32; 2]> {
         let width = number(layer, "__cWid", 0.0) as i32;
         let height = number(layer, "__cHei", 0.0) as i32;
         if start[0] < 0 || start[1] < 0 || start[0] >= width || start[1] >= height {
-            return;
+            return Vec::new();
         }
         let kind = text(layer, "__type", "");
         let mut values = vec![0i64; (width * height) as usize];
@@ -815,7 +810,7 @@ impl EditorApp {
                 }
             }
         } else {
-            return;
+            return Vec::new();
         }
         let target = values[(start[0] + start[1] * width) as usize];
         if kind == "Tiles" && target >= 0 {
@@ -837,8 +832,13 @@ impl EditorApp {
         } else {
             target
         };
-        if kind == "IntGrid" && target == if erase { 0 } else { self.int_value as i64 } {
-            return;
+        if !connected {
+            return values
+                .into_iter()
+                .enumerate()
+                .filter(|(_, v)| *v == target)
+                .map(|(i, _)| [i as i32 % width, i as i32 / width])
+                .collect();
         }
         let mut seen = vec![false; values.len()];
         let mut pending = vec![start];
@@ -859,6 +859,33 @@ impl EditorApp {
                 [cell[0], cell[1] - 1],
                 [cell[0], cell[1] + 1],
             ]);
+        }
+        cells
+    }
+
+    pub(super) fn fill(&mut self, start: [i32; 2], erase: bool) {
+        let Some(layer) = self
+            .selected
+            .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
+        else {
+            return;
+        };
+        let kind = text(layer, "__type", "");
+        if kind == "IntGrid" {
+            let width = number(layer, "__cWid", 0.) as i32;
+            if start[0] >= 0
+                && start[1] >= 0
+                && start[0] < width
+                && start[1] < number(layer, "__cHei", 0.) as i32
+                && layer["intGridCsv"][(start[0] + start[1] * width) as usize]
+                    == if erase { 0 } else { self.int_value }
+            {
+                return;
+            }
+        }
+        let cells = Self::matching_cells(layer, start, true);
+        if cells.is_empty() {
+            return;
         }
         if kind == "Tiles" && erase {
             if let Err(error) = self.erase_tile_region(&cells, false) {

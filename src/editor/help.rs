@@ -512,6 +512,7 @@ impl EditorApp {
                     &[
                         ("mouseleft", "Draw"),
                         ("mouseright", "Erase"),
+                        ("ALT mouseright", "Canvas context menu"),
                         ("mousemiddle or SPACE mouseleft", "Move the view"),
                         ("mousewheel or SPACE mouseright", "Zoom"),
                         ("+ / -", "Zoom"),
@@ -527,7 +528,6 @@ impl EditorApp {
                         &[
                             ("F5", "Play or reload the current level"),
                             ("mouseright", "Play from here in world view"),
-                            ("ALT mouseright", "Play from here while editing a level"),
                         ],
                         false,
                     );

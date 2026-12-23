@@ -3,11 +3,22 @@ use super::*;
 use serde_json::json;
 
 pub(super) fn entity_is_over(project: &Project, entity: &Value, local: [f32; 2]) -> bool {
+    entity_hit(project, entity, local) == EntityHit::Direct
+}
+
+#[derive(PartialEq)]
+enum EntityHit {
+    Outside,
+    Interior,
+    Direct,
+}
+
+fn entity_hit(project: &Project, entity: &Value, local: [f32; 2]) -> EntityHit {
     let Some(def) = project.json["defs"]["entities"]
         .as_array()
         .and_then(|defs| defs.iter().find(|d| d["uid"] == entity["defUid"]))
     else {
-        return false;
+        return EntityHit::Outside;
     };
     let local = local.map(f32::trunc);
     let w = number(entity, "width", 16.);
@@ -15,12 +26,21 @@ pub(super) fn entity_is_over(project: &Project, entity: &Value, local: [f32; 2])
     let x = entity["px"][0].as_f64().unwrap_or(0.) as f32;
     let y = entity["px"][1].as_f64().unwrap_or(0.) as f32;
     if (local[0] - x).abs() > w + 8. || (local[1] - y).abs() > h + 8. {
-        return false;
+        return EntityHit::Outside;
     }
     let pivot = [number(def, "pivotX", 0.), number(def, "pivotY", 0.)];
     let left = (x - w * pivot[0] + 0.5).floor();
     let top = (y - h * pivot[1] + 0.5).floor();
     let hollow = def["hollow"] == true;
+    let classify = |inside: &dyn Fn(f32) -> bool| {
+        if hollow && inside(-4.) {
+            EntityHit::Interior
+        } else if inside(if hollow { 4. } else { 3. }) {
+            EntityHit::Direct
+        } else {
+            EntityHit::Outside
+        }
+    };
     if def["renderMode"] == "Ellipse" {
         let dx2 = (local[0] - (x + (0.5 - pivot[0]) * w + 0.5).floor()).powi(2);
         let dy2 = (local[1] - (y + (0.5 - pivot[1]) * h + 0.5).floor()).powi(2);
@@ -29,11 +49,7 @@ pub(super) fn entity_is_over(project: &Project, entity: &Value, local: [f32; 2])
             let ry2 = (h * 0.5 + pad).powi(2);
             dx2 * ry2 + dy2 * rx2 <= rx2 * ry2
         };
-        if hollow {
-            !inside(-4.) && inside(4.)
-        } else {
-            inside(3.)
-        }
+        classify(&inside)
     } else {
         let inside = |pad: f32| {
             local[0] >= left - pad
@@ -41,15 +57,11 @@ pub(super) fn entity_is_over(project: &Project, entity: &Value, local: [f32; 2])
                 && local[1] >= top - pad
                 && local[1] <= top + h + pad
         };
-        if hollow {
-            inside(4.) && !inside(-4.)
-        } else {
-            inside(3.)
-        }
+        classify(&inside)
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Element {
     Grid,
     Entity(usize),
@@ -90,32 +102,56 @@ pub(super) fn layer_hit(
     local: [f32; 2],
     cell: [i32; 2],
 ) -> Option<Element> {
+    let mut top = None;
+    visit_hits(project, layer, local, cell, |element, interior| {
+        if !interior {
+            top = Some(element);
+        }
+    });
+    top
+}
+
+// Traverse in paint order. Ordinary picking only keeps the frontmost element.
+pub(super) fn visit_hits(
+    project: &Project,
+    layer: &Value,
+    local: [f32; 2],
+    cell: [i32; 2],
+    mut emit: impl FnMut(Element, bool),
+) {
     match text(layer, "__type", "") {
         "IntGrid" => {
             let width = number(layer, "__cWid", 0.) as i32;
             let height = number(layer, "__cHei", 0.) as i32;
-            (cell[0] >= 0
+            if cell[0] >= 0
                 && cell[1] >= 0
                 && cell[0] < width
                 && cell[1] < height
                 && layer["intGridCsv"][(cell[0] + cell[1] * width) as usize]
                     .as_i64()
                     .unwrap_or(0)
-                    > 0)
-            .then_some(Element::Grid)
+                    > 0
+            {
+                emit(Element::Grid, false);
+            }
         }
-        "Tiles" => tiles_at_cell(layer, cell).next().map(|_| Element::Grid),
+        "Tiles" => {
+            if tiles_at_cell(layer, cell).next().is_some() {
+                emit(Element::Grid, false);
+            }
+        }
         "Entities" => {
-            let mut hit = None;
             let def = layer["layerDefUid"]
                 .as_i64()
                 .and_then(|uid| project.layer_def(uid))
                 .unwrap_or(&Value::Null);
             for index in canvas::entity_display_order(layer, def) {
                 let entity = &layer["entityInstances"][index];
-                if entity_is_over(project, entity, local) {
-                    hit = Some(Element::Entity(index));
-                } else {
+                let hit = entity_hit(project, entity, local);
+                if hit != EntityHit::Outside {
+                    emit(Element::Entity(index), hit == EntityHit::Interior);
+                }
+                if hit != EntityHit::Direct {
                     for field in entity["fieldInstances"].as_array().into_iter().flatten() {
                         let values = match field["__type"].as_str() {
                             Some("Point") => std::slice::from_ref(&field["__value"]),
@@ -130,19 +166,21 @@ pub(super) fn layer_hit(
                                 && value["cy"].as_i64() == Some(i64::from(cell[1]))
                                 && let Some(uid) = field["defUid"].as_i64()
                             {
-                                hit = Some(Element::Point {
-                                    entity: index,
-                                    field: uid,
-                                    index: point,
-                                });
+                                emit(
+                                    Element::Point {
+                                        entity: index,
+                                        field: uid,
+                                        index: point,
+                                    },
+                                    false,
+                                );
                             }
                         }
                     }
                 }
             }
-            hit
         }
-        _ => None,
+        _ => {}
     }
 }
 
@@ -154,7 +192,30 @@ impl EditorApp {
     ) -> Option<(usize, [i32; 2], Element)> {
         let key = self.selected?;
         let project = self.project.as_ref()?;
-        let layers = project.level(key)?["layerInstances"].as_array()?;
+        self.pick_layers(key, active_only)
+            .into_iter()
+            .find_map(|index| {
+                let layer = project.layer(key, index)?;
+                let local = canvas::pointer_to_layer(
+                    project,
+                    key,
+                    index,
+                    &self.viewport,
+                    world.map(f32::round),
+                );
+                let grid = number(layer, "__gridSize", 16.).max(1.);
+                let cell = local.map(|v| (v / grid).floor() as i32);
+                layer_hit(project, layer, local, cell).map(|element| (index, cell, element))
+            })
+    }
+    pub(super) fn pick_layers(&self, key: LevelKey, active_only: bool) -> Vec<usize> {
+        let Some(project) = self.project.as_ref() else {
+            return vec![];
+        };
+        let Some(level) = project.level(key) else {
+            return vec![];
+        };
+        let layers = canvas::values(&level["layerInstances"]);
         let mut order = project.json["defs"]["layers"]
             .as_array()
             .into_iter()
@@ -168,32 +229,25 @@ impl EditorApp {
             let active = order.remove(pos);
             order.insert(0, active);
         }
-        order.into_iter().find_map(|index| {
+        order.retain(|&index| {
             let layer = &layers[index];
-            let uid = layer["layerDefUid"].as_i64()?;
-            let def = project.layer_def(uid)?;
-            if layer["visible"] == false
+            let Some(uid) = layer["layerDefUid"].as_i64() else {
+                return false;
+            };
+            let Some(def) = project.layer_def(uid) else {
+                return false;
+            };
+            !(layer["visible"] == false
                 || self.hidden.contains(&uid)
                 || (index != self.layer
                     && (def["canSelectWhenInactive"] == false
                         || number(def, "inactiveOpacity", 1.) <= 0.))
                 || (!self.details
-                    && !canvas::layer_visible_in_tiles_only(text(layer, "__type", ""), def))
-            {
-                return None;
-            }
-            let local = canvas::pointer_to_layer(
-                project,
-                key,
-                index,
-                &self.viewport,
-                world.map(f32::round),
-            );
-            let grid = number(layer, "__gridSize", 16.).max(1.);
-            let cell = local.map(|v| (v / grid).floor() as i32);
-            layer_hit(project, layer, local, cell).map(|element| (index, cell, element))
-        })
+                    && !canvas::layer_visible_in_tiles_only(text(layer, "__type", ""), def)))
+        });
+        order
     }
+
     pub(super) fn element_selection_group(
         &self,
         project: &Project,
@@ -429,7 +483,7 @@ impl EditorApp {
         self.bleep_selected_element(key, index, cell, element);
     }
 
-    fn apply_element_pick(
+    pub(super) fn apply_element_pick(
         &mut self,
         key: LevelKey,
         layer_index: usize,

@@ -4,6 +4,7 @@ use serde_json::json;
 impl EditorApp {
     pub(super) fn draw_brush_preview(&mut self, ui: &egui::Ui, rect: Rect, hovered: bool) {
         if self.world
+            || self.world_context.menu_open()
             || self.brush_preview_waits_for_pointer
             || self.stroke_waiting_for_level
             || self.neighbor_level_press
