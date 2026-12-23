@@ -25,6 +25,8 @@ pub(super) enum CanvasNotice {
     ResizeRemovals(usize),
     OutOfBounds(String),
     EntityLimit { maximum: i64, identifier: String },
+    LevelSplit,
+    LevelsMerged,
     SavedProject(String),
     SavedPlaytestSettings,
     SavedTileSelection,
@@ -70,6 +72,8 @@ impl CanvasNotice {
                 "You cannot have more than {count} {entity}.",
                 &[("count", &maximum.to_string()), ("entity", identifier)],
             ),
+            Self::LevelSplit => locale::tr_ctx(ctx, "Level split").into(),
+            Self::LevelsMerged => locale::tr_ctx(ctx, "Levels merged").into(),
             Self::SavedProject(_) => locale::tr_ctx(ctx, SAVED_PROJECT_TITLE).into(),
             Self::SavedPlaytestSettings => locale::tr_ctx(ctx, "Playtest settings saved.").into(),
             Self::SavedTileSelection => locale::tr_ctx(ctx, "Saved selection").into(),
@@ -318,7 +322,9 @@ impl EditorApp {
                     | CanvasNotice::NothingToSelect
                     | CanvasNotice::SymmetricRule
                     | CanvasNotice::LocateMissingPath => theme::notice::ERROR,
-                    CanvasNotice::SavedProject(_)
+                    CanvasNotice::LevelSplit
+                    | CanvasNotice::LevelsMerged
+                    | CanvasNotice::SavedProject(_)
                     | CanvasNotice::SavedPlaytestSettings
                     | CanvasNotice::ValueReset
                     | CanvasNotice::EnteredFullscreen => theme::notice::SUCCESS,

@@ -227,6 +227,7 @@ struct GridPresenceChange {
     after: Option<GridPresence>,
 }
 struct Action {
+    partition: Option<String>,
     removed: BTreeMap<String, crate::project::RemovedLevel>,
     buffer_edits: Vec<buffers::Edit>,
     changes: Vec<Change>,
@@ -511,6 +512,7 @@ impl Action {
         let mut storage = snapshot.storage;
         storage.extend(current.storage);
         Self {
+            partition: None,
             removed,
             buffer_edits,
             changes,
@@ -1065,8 +1067,11 @@ impl History {
         self.modified_levels.clear();
     }
     fn mark_action_levels_modified(&mut self, action: &Action) {
+        Self::collect_action_levels(action, &mut self.modified_levels);
+    }
+    fn collect_action_levels(action: &Action, ids: &mut BTreeSet<String>) {
         if let Some(iid) = &action.level_iid {
-            self.modified_levels.insert(iid.clone());
+            ids.insert(iid.clone());
         }
         for change in &action.changes {
             for pair in change.path.windows(2) {
@@ -1075,7 +1080,7 @@ impl History {
                     && key == "iid"
                     && let Some(iid) = id.as_str()
                 {
-                    self.modified_levels.insert(iid.into());
+                    ids.insert(iid.into());
                     break;
                 }
             }
@@ -1084,7 +1089,9 @@ impl History {
             {
                 for world in change.before.iter().chain(&change.after) {
                     for level in world["levels"].as_array().into_iter().flatten() {
-                        self.mark_level_modified(level);
+                        if let Some(id) = level["iid"].as_str() {
+                            ids.insert(id.into());
+                        }
                     }
                 }
             }
@@ -1212,6 +1219,21 @@ impl History {
         }
     }
     pub fn commit(&mut self, p: &Project) -> bool {
+        self.commit_scoped(p, None)
+    }
+
+    /// Only split/merge transactions participate in world-view undo. The
+    /// retained IID survives both directions, even when level indices change.
+    pub fn commit_partition(&mut self, p: &Project, retained: String) -> bool {
+        self.commit_scoped(p, Some(retained))
+    }
+
+    pub fn next_partition(&self, redo: bool) -> Option<&str> {
+        let stack = if redo { &self.redo } else { &self.undo };
+        stack.last()?.partition.as_deref()
+    }
+
+    fn commit_scoped(&mut self, p: &Project, partition: Option<String>) -> bool {
         let Some(snapshot) = self.pending.take() else {
             return false;
         };
@@ -1219,17 +1241,29 @@ impl History {
         if action.is_empty() {
             return false;
         }
-        self.mark_action_levels_modified(&action);
+        if let Some(retained) = partition {
+            // Pre-cut layer snapshots no longer refer to the same grid or
+            // ownership. Keep unrelated levels' independent timelines.
+            let mut affected = BTreeSet::from([retained.clone()]);
+            Self::collect_action_levels(&action, &mut affected);
+            self.undo
+                .retain(|a| a.level_iid.as_ref().is_none_or(|id| !affected.contains(id)));
+            self.modified_levels.extend(affected);
+            action.partition = Some(retained);
+        } else {
+            self.mark_action_levels_modified(&action);
+        }
         if action.level_iid.is_some() {
-            self.redo
-                .retain(|previous| previous.level_iid != action.level_iid);
+            self.redo.retain(|previous| {
+                previous.partition.is_none() && previous.level_iid != action.level_iid
+            });
         } else {
             self.redo.clear();
         }
         let scope = action.level_iid.clone();
         if scope.is_none() {
             action.bytes = action.estimated_bytes();
-            if action.bytes > MAX_BYTES {
+            if action.bytes > MAX_BYTES && action.partition.is_none() {
                 self.undo.retain(|previous| previous.level_iid.is_some());
                 return true;
             }
@@ -1259,6 +1293,10 @@ impl History {
                     .iter()
                     .position(|a| a.level_iid.is_none())
                     .expect("structural action");
+                // A single large partition must still be reversible.
+                if index + 1 == self.undo.len() {
+                    break;
+                }
                 self.undo.remove(index);
             }
         }

@@ -619,7 +619,7 @@ fn file_path_editor(
             });
         }
         if let Some(error) = ui.data(|data| data.get_temp::<String>(error_id)) {
-            ui.colored_label(Color32::LIGHT_RED, error);
+            ui.colored_label(theme::FIELD_ERROR, error);
         }
         text_editor::external_file_editor(ui, path, edit);
     }

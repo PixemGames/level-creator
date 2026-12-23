@@ -95,6 +95,19 @@ impl Language {
         self.translate(error).to_owned()
     }
 
+    /// Inline editing errors omit the file-level prefix and preserve literal
+    /// data such as the identifier of an obstructing level.
+    pub(super) fn edit_error(self, error: &str) -> String {
+        let detail = error.strip_prefix("Invalid LDtk data: ").unwrap_or(error);
+        self.diagnostic_with_detail(
+            detail,
+            &[
+                "Align cut to grid: {detail} px",
+                "Another level occupies the merged area: {detail}",
+            ],
+        )
+    }
+
     pub(super) fn project_error(self, error: &ldtk_core::Error) -> String {
         use ldtk_core::Error;
         if self == Self::English {
@@ -111,7 +124,7 @@ impl Language {
             ),
             Error::Invalid(detail) => self.format(
                 "Invalid LDtk data: {error}",
-                &[("error", self.translate(detail))],
+                &[("error", &self.edit_error(detail))],
             ),
             Error::Unsupported(detail) => self.format(
                 "Unsupported operation: {error}",

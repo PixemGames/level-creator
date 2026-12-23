@@ -551,6 +551,7 @@ impl EditorApp {
             || self.level_resize.is_some()
             || self.picking_field()
             || self.world_context.picking
+            || self.world_context.partition_active()
             || self.canvas_input_blocked(ctx)
             || resize_cursor
         {

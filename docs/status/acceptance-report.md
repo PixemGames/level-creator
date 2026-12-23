@@ -130,3 +130,15 @@ The first text-clipping follow-up, `acceptance-native-color-picker-clipped-debug
 The subsequent **debug** recheck passed actual visual inspection: `acceptance-native-color-picker-readable-debug.png` shows the complete Field identifier and Documentation labels inside their right-hand column, with the original field list unobscured. `acceptance-native-entity-move-aligned-debug.png` shows the single-line Edit control at the right edge, with inline fields, striped defaults and the faded inspector during a held EntityMove. Both runs retain 9 entities, `dirty=false`, `clicktrap=false`, and the intended panel/gesture state. They used 3 seconds of settling followed by 2.000/2.008 seconds of observation. These are visual and state checks, not debug-versus-release CPU comparisons. Their structured records are under `readable-labels-header-debug-followup`.
 
 The screenshots also show the updater's `Could not update · Details` banner in this private-feed session without credentials. It does not block the color or movement workflow; authenticated release discovery, download and replacement are separate updater verification, not established by these screenshots. These two accepted images supersede the unreadable clipping image for the specific label/header defects. No further whole-application pixel-equality conclusion is implied.
+
+## Free layout split and merge extension
+
+Linux x86-64, X11, software Vulkan, 1364×1024, Simplified Chinese, debug build. The world-view context actions extend the LDtk 1.5.4 interface. Testing used a disposable copy of an external-level project.
+
+- In a 19×28 shaft, a vertical cut across a patrol marked the actor, route and endpoints. A click left the tool active. Tab switched to a horizontal cut and highlighted a ladder. A valid cut produced 5×28 and 14×28 pieces. Undo, redo, multi-selection, merge, save and reload succeeded.
+- Merging a 44×13 level with a right-aligned 18×12 level produced a 44×25 rectangle. All four IntGrid layers had 312 additional zero cells each. The original cells, all 18 entity IIDs and world positions, and manual tile counts matched. Saving after undo restored both external files. The game project check returned zero errors and warnings after rejoining the shaft and after undoing the unequal merge.
+- The preview also reported the 96 px grid required by painted backdrop tiles. Automated tests cover blocking a third level, naming and identity, referenced entities, point translation, different art grid offsets, and external file retirement.
+
+The shared form rows, selectors, name field and notifications were exercised in English and Simplified Chinese. Escape dismissed an open selector without cancelling the operation. Arrow keys and Enter changed the retained level. A duplicate name showed an inline error and allowed correction. Hover revealed a long, truncated identifier. Tests also cover identifiers matching translated UI labels.
+
+Windows and macOS native input, packaged builds and project-specific gameplay after arbitrary changes to level names remain unverified.

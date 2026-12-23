@@ -2132,3 +2132,7 @@ impl Project {
 
 #[path = "entity_transfer.rs"]
 mod entity_transfer;
+
+#[path = "level_partition.rs"]
+mod level_partition;
+pub use level_partition::SplitConflict;

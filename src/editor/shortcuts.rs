@@ -404,6 +404,22 @@ impl EditorApp {
             }
             return;
         }
+        if self.world
+            && let Some(iid) = self.history.next_partition(redo).map(str::to_owned)
+            && let Some(project) = self.project.as_mut()
+        {
+            if redo {
+                self.history.redo(project);
+            } else {
+                self.history.undo(project);
+            }
+            self.animation_cache = None;
+            self.dirty = true;
+            if let Some((key, _)) = project.level_by_iid(&iid) {
+                self.navigate_level(key, false);
+            }
+            return;
+        }
         if self.world || self.panel.is_some_and(|p| p != Panel::Entity) {
             return;
         }
@@ -852,6 +868,7 @@ impl EditorApp {
         }
         if world_form_dialog::is_open(ctx)
             || self.world_context.no_room
+            || self.world_context.partition_active()
             || Self::definition_removal_open(ctx)
             || Self::backup_restore_open(ctx)
             || Self::home_backup_delete_open(ctx)
@@ -1099,7 +1116,7 @@ impl EditorApp {
                         if !focus
                             && matches!(
                                 self.panel,
-                                None | Some(Panel::Entity | Panel::TileAnimations)
+                                None | Some(Panel::Entity | Panel::TileAnimations | Panel::World)
                             ) =>
                     {
                         self.undo_action(modifiers.shift)
@@ -1108,7 +1125,7 @@ impl EditorApp {
                         if !focus
                             && matches!(
                                 self.panel,
-                                None | Some(Panel::Entity | Panel::TileAnimations)
+                                None | Some(Panel::Entity | Panel::TileAnimations | Panel::World)
                             ) =>
                     {
                         self.undo_action(true)

@@ -1,15 +1,22 @@
 //! World canvas context actions and the source level-location picker.
 use super::{panels::source_controls, *};
 use serde_json::json;
+#[path = "partition_ui.rs"]
+mod partition_ui;
 
 #[derive(Default)]
 pub(super) struct WorldContext {
     menu: Option<WorldMenu>,
+    partition: Option<partition_ui::Partition>,
     pub(super) picking: bool,
     pointer: Option<[f32; 2]>,
     pub(super) no_room: bool,
 }
 impl WorldContext {
+    pub(super) fn partition_active(&self) -> bool {
+        self.partition.is_some()
+    }
+
     pub(super) fn menu_open(&self) -> bool {
         self.menu.is_some()
     }
@@ -29,6 +36,8 @@ struct WorldMenu {
 enum MenuAction {
     New,
     PlayHere([i32; 2]),
+    Split(LevelKey),
+    Merge(LevelKey, LevelKey),
     Duplicate(LevelKey),
     Delete(LevelKey),
     World(usize),
@@ -146,6 +155,10 @@ impl EditorApp {
             self.cancel_world_context();
             return false;
         }
+        if self.world_context.partition_active() {
+            self.partition_input(ctx, rect, response);
+            return true;
+        }
         if self.world_context.picking {
             if !self.world {
                 self.cancel_world_context();
@@ -240,6 +253,7 @@ impl EditorApp {
             if self.world || (local_menu && hit.is_some()) || (!local_menu && hit.is_none()) {
                 if self.world
                     && let Some(key) = hit
+                    && self.merge_partner(key).is_none()
                 {
                     self.navigate_level(key, false);
                 }
@@ -297,6 +311,15 @@ impl EditorApp {
             if !local_only {
                 rows.push(basic("Duplicate", MenuAction::Duplicate(key)));
                 rows.push(basic("Delete", MenuAction::Delete(key)));
+                if let Some(project) = self.project.as_deref()
+                    && text(container(project, key.world), "worldLayout", "Free") == "Free"
+                {
+                    if let Some(other) = self.merge_partner(key) {
+                        rows.push(basic("Merge levels", MenuAction::Merge(key, other)));
+                    } else {
+                        rows.push(basic("Split level", MenuAction::Split(key)));
+                    }
+                }
             }
             if !MAC_APP_STORE
                 && let Some(origin) = canvas::level_origin(self.project.as_ref().unwrap(), key)
@@ -523,6 +546,8 @@ impl EditorApp {
                     self.world_context.no_room = true;
                 }
             }
+            Some(MenuAction::Split(key)) => self.begin_partition(key, None),
+            Some(MenuAction::Merge(key, other)) => self.begin_partition(key, Some(other)),
             Some(MenuAction::Duplicate(key)) => self.duplicate_context_level(key),
             Some(MenuAction::Delete(key)) => self.delete_context_level(key),
             Some(MenuAction::World(world)) => self.switch_world(Some(world), !self.world),
@@ -532,17 +557,15 @@ impl EditorApp {
         true
     }
     pub(super) fn world_context_overlay(&mut self, ui: &egui::Ui, rect: Rect) {
+        if self.world_context.partition_active() {
+            self.partition_overlay(ui, rect);
+            return;
+        }
         if !self.world_context.picking {
             return;
         }
         let painter = ui.painter().with_clip_rect(rect);
-        field_tools::picker_outline(
-            &painter,
-            rect.shrink(14.),
-            Stroke::new(4_f32, theme::ACCENT),
-            8.,
-            4.,
-        );
+        field_tools::picker_frame(&painter, rect.shrink(14.));
         if let Some(spot) = self
             .world_context
             .pointer
@@ -556,9 +579,9 @@ impl EditorApp {
             let b = self.viewport.to_screen([x + w, y + h], origin, size);
             let preview = Rect::from_min_max(a.into(), b.into());
             let color = if spot.overlaps {
-                Color32::from_rgb(255, 68, 0)
+                theme::picker::CONFLICT
             } else {
-                Color32::from_rgb(141, 203, 251)
+                theme::picker::PLACEMENT
             };
             let scale = self.viewport.zoom * density;
             painter.rect_filled(preview, 0., color.gamma_multiply(0.3));
@@ -1202,6 +1225,102 @@ mod tests {
         assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 1);
         assert!(a.last_chance.is_some());
     }
+    #[test]
+    fn free_world_split_merge_actions_and_undo() {
+        let mut a = editor();
+        a.viewport.center = [128., 128.];
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let pos = egui::pos2(400., 300.);
+        let output = right_click(&mut a, &ctx, pos);
+        click(&mut a, &ctx, label_center(&output, "SPLIT LEVEL"));
+        assert!(a.world_context.partition_active());
+        click(&mut a, &ctx, pos);
+        let confirm = |a: &mut EditorApp| {
+            frame(a, &ctx, vec![], egui::Modifiers::NONE);
+            let out = frame(a, &ctx, vec![], egui::Modifiers::NONE);
+            let cancel = label_center(&out, "Cancel");
+            click(a, &ctx, cancel - egui::vec2(118., 0.));
+            assert!(!a.world_context.partition_active());
+        };
+        confirm(&mut a);
+        let keys = a.project.as_ref().unwrap().level_keys();
+        assert_eq!(keys.len(), 2);
+        for key in keys {
+            a.world_toggle_selection(key);
+        }
+        let output = right_click(&mut a, &ctx, pos - egui::vec2(16., 0.));
+        click(&mut a, &ctx, label_center(&output, "MERGE LEVELS"));
+        confirm(&mut a);
+        assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 1);
+        a.undo_action(false);
+        assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 2);
+        a.undo_action(true);
+        assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 1);
+    }
+    #[test]
+    fn partition_selects_localize_choices_and_preserve_identifiers() {
+        for (language, left, right) in [
+            (locale::Language::English, "Left side", "Right side"),
+            (locale::Language::SimplifiedChinese, "左侧", "右侧"),
+        ] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            locale::set(&ctx, language);
+            let mut a = editor();
+            a.viewport.center = [128., 128.];
+            let idle = |a: &mut EditorApp| frame(a, &ctx, vec![], egui::Modifiers::NONE);
+            let press = |a: &mut EditorApp, key| {
+                for pressed in [true, false] {
+                    frame(
+                        a,
+                        &ctx,
+                        vec![egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        egui::Modifiers::NONE,
+                    );
+                }
+            };
+            a.begin_partition(K, None);
+            click(&mut a, &ctx, egui::pos2(400., 300.));
+            idle(&mut a);
+            let out = idle(&mut a);
+            click(&mut a, &ctx, label_center(&out, left));
+            assert!(egui::Popup::is_any_open(&ctx));
+            press(&mut a, Key::Escape);
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert!(a.world_context.partition_active());
+            let out = idle(&mut a);
+            click(&mut a, &ctx, label_center(&out, left));
+            press(&mut a, Key::ArrowDown);
+            press(&mut a, Key::Enter);
+            label_center(&idle(&mut a), right);
+            press(&mut a, Key::Escape);
+            assert!(!a.world_context.partition_active());
+            let p = a.project.as_mut().unwrap();
+            assert_eq!(p.level_keys(), [K]);
+            p.level_mut(K).unwrap()["useAutoIdentifier"] = json!(false);
+            p.level_mut(K).unwrap()["identifier"] = json!("Reset");
+            let second = p.add_level(None, "Playtest", 64, 128).unwrap();
+            p.move_level(second, 256, 0, 0).unwrap();
+            assert_eq!(p.level(K).unwrap()["identifier"], "Reset");
+            a.begin_partition(K, Some(second));
+            idle(&mut a);
+            idle(&mut a);
+            let out = idle(&mut a);
+            click(&mut a, &ctx, label_center(&out, "Reset"));
+            assert!(egui::Popup::is_any_open(&ctx));
+            let out = idle(&mut a);
+            click(&mut a, &ctx, label_center(&out, "Playtest"));
+            label_center(&idle(&mut a), "Playtest");
+        }
+    }
+
     #[test]
     fn chinese_world_menu_keeps_level_actions_available() {
         let mut a = editor();

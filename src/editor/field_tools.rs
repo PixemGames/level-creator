@@ -445,13 +445,13 @@ fn paint_array_field_drag(
     ));
 }
 
-pub(super) fn picker_outline(
-    painter: &egui::Painter,
-    rect: Rect,
-    stroke: Stroke,
-    dash: f32,
-    gap: f32,
-) {
+pub(super) const PICKER_MESSAGE_WIDTH: f32 = 204.;
+
+pub(super) fn picker_frame(painter: &egui::Painter, rect: Rect) {
+    picker_outline(painter, rect, Stroke::new(4_f32, theme::ACCENT), 8., 4.);
+}
+
+fn picker_outline(painter: &egui::Painter, rect: Rect, stroke: Stroke, dash: f32, gap: f32) {
     painter.extend(egui::Shape::dashed_line(
         &[
             rect.left_top(),
@@ -474,7 +474,7 @@ pub(super) fn picker_banner(
     error: bool,
 ) -> bool {
     let screen = ctx.content_rect();
-    let error_fill = Color32::from_rgb(227, 77, 0);
+    let error_fill = theme::button::PRIMARY;
     egui::Area::new(egui::Id::new(id))
         .fixed_pos(egui::pos2(
             screen.center().x - 200.,
@@ -773,13 +773,7 @@ impl EditorApp {
             }
             return;
         }
-        picker_outline(
-            &painter,
-            rect.shrink(14.),
-            Stroke::new(4_f32, theme::ACCENT),
-            8.,
-            4.,
-        );
+        picker_frame(&painter, rect.shrink(14.));
         let alpha = ui.input(|i| (i.time as f32 * 4.2).cos().abs());
         let mut count = 0;
         if !self.world
@@ -854,7 +848,7 @@ impl EditorApp {
             ui.ctx(),
             "entity-reference-picker",
             &message,
-            204.,
+            PICKER_MESSAGE_WIDTH,
             error.is_some(),
         ) {
             self.cancel_reference_pick();

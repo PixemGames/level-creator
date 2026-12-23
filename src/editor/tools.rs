@@ -155,6 +155,7 @@ pub(super) fn rectangle_tiles(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditHistory {
+    Partition(LevelKey),
     Recorded,
     Recoverable,
     Unrecorded,
@@ -167,6 +168,16 @@ impl EditorApp {
         operation: impl FnOnce(&mut Project) -> ldtk_core::Result<T>,
     ) -> Option<T> {
         self.edit_operation(label, None, EditHistory::Recorded, |p, _| operation(p))
+    }
+    pub(super) fn edit_partition(
+        &mut self,
+        label: &str,
+        keep: LevelKey,
+        operation: impl FnOnce(&mut Project) -> ldtk_core::Result<LevelKey>,
+    ) -> Option<LevelKey> {
+        self.edit_operation(label, None, EditHistory::Partition(keep), |p, _| {
+            operation(p)
+        })
     }
     pub(super) fn edit_recoverable<T>(
         &mut self,
@@ -230,6 +241,11 @@ impl EditorApp {
             self.status = "Restore the backup before editing it".into();
             return None;
         }
+        let partition = if let EditHistory::Partition(keep) = history {
+            Some(project.level_summary(keep)?["iid"].as_str()?.to_owned())
+        } else {
+            None
+        };
         let definitions = key.is_none().then(|| project.json["defs"].clone());
         let entity_owner = key
             .filter(|_| self.panel == Some(Panel::Entity))
@@ -257,7 +273,11 @@ impl EditorApp {
                 {
                     self.history.mark_entity_change(project, key, layer, entity);
                 }
-                let changed = history == EditHistory::Unrecorded || self.history.commit(project);
+                let changed = if let Some(retained) = partition {
+                    self.history.commit_partition(project, retained)
+                } else {
+                    history == EditHistory::Unrecorded || self.history.commit(project)
+                };
                 self.dirty |= changed;
                 if history == EditHistory::Unrecorded
                     && let Some(level) = key.and_then(|key| project.level(key))

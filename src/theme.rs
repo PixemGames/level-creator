@@ -12,10 +12,18 @@ pub const LIGHT: Color32 = Color32::from_rgb(0x54, 0x5d, 0x73);
 pub const GROUP_BAR: Color32 = Color32::from_rgb(115, 127, 157);
 pub const TEXT: Color32 = Color32::from_rgb(0xc1, 0xcf, 0xeb);
 pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0xcc, 0x00);
+pub const FIELD_ERROR: Color32 = Color32::LIGHT_RED;
 pub const HELP_TEXT: Color32 = Color32::from_rgb(121, 221, 138);
 pub const HELP_FILL: Color32 = Color32::from_rgb(60, 97, 72);
 pub const TOOLTIP_PADDING: egui::Margin = egui::Margin::symmetric(18, 12);
 pub const TOOLTIP_TEXT_WIDTH: f32 = 250.;
+
+pub(crate) mod picker {
+    use super::*;
+    pub const CONFLICT: Color32 = Color32::from_rgb(255, 68, 0);
+    pub const VALID: Color32 = Color32::LIGHT_GREEN;
+    pub const PLACEMENT: Color32 = Color32::from_rgb(141, 203, 251);
+}
 
 /// Action colors from the editor stylesheet. Color swatches and selection
 /// previews keep their own fills even when the pointer is over them.
