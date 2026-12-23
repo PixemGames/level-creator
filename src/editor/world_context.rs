@@ -17,7 +17,6 @@ pub(super) struct WorldContext {
     pub(super) picking: bool,
     duplicate_source: Option<LevelKey>,
     preview: Option<PlacementPreview>,
-    pub(super) no_room: bool,
 }
 impl WorldContext {
     pub(super) fn partition_active(&self) -> bool {
@@ -216,7 +215,7 @@ impl EditorApp {
                 let position = self.context_pointer(ctx, rect, pointer);
                 ctx.set_cursor_icon(egui::CursorIcon::Cell);
                 // Revalidate against live data on click. Idle repaints need no world scan.
-                if primary && !space && !pan && self.create_level_at(position, true) {
+                if primary && !space && !pan && self.create_level_at(position) {
                     return true;
                 }
                 if primary
@@ -294,35 +293,6 @@ impl EditorApp {
                 }
             }
         }
-        if self.world_context.no_room {
-            let mut pick = false;
-            let mut cancel = false;
-            let modal = project_dialogs::show_dialog(
-                ctx,
-                egui::Id::new("world-no-room"),
-                "New level",
-                440.,
-                |ui| {
-                    ui.label(locale::tr(
-                        ui,
-                        "No room for a level here! Do you want to pick another location?",
-                    ));
-                    ui.horizontal_wrapped(|ui| {
-                        pick = project_dialogs::action(ui, "Pick another location", true).clicked();
-                        cancel = project_dialogs::action(ui, "Cancel", false).clicked();
-                    });
-                },
-            );
-            if cancel || modal.should_close() {
-                self.cancel_world_context();
-            } else if pick
-                || modal.is_top_modal
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
-            {
-                self.start_level_spot_picker();
-            }
-            return true;
-        }
         let Some(menu) = self.world_context.menu else {
             return false;
         };
@@ -354,11 +324,7 @@ impl EditorApp {
         }
         match outcome.chosen {
             Some(MenuAction::PlayHere(point)) => self.request_playtest_at(ctx, Some(point)),
-            Some(MenuAction::New) => {
-                if !self.create_level_at(menu.position, false) {
-                    self.world_context.no_room = true;
-                }
-            }
+            Some(MenuAction::New) => self.start_level_spot_picker(),
             Some(MenuAction::Split(key)) => self.begin_partition(key, None),
             Some(MenuAction::Merge(key, other)) => self.begin_partition(key, Some(other)),
             Some(MenuAction::Duplicate(key)) => self.start_duplicate_level_picker(key),
@@ -372,21 +338,30 @@ impl EditorApp {
     fn world_menu_actions(&self, ctx: &egui::Context, menu: WorldMenu) -> Menu<MenuAction> {
         let basic = |label, action| Row::translated(ctx, label, action);
         let mut rows = vec![basic("New level", MenuAction::New)];
-        if let Some(key) = menu.level {
-            rows.push(basic("Duplicate", MenuAction::Duplicate(key)));
-            rows.push(basic("Delete", MenuAction::Delete(key)).danger());
-            if let Some(project) = self.project.as_deref()
-                && text(container(project, key.world), "worldLayout", "Free") == "Free"
-            {
+        if let (Some(key), Some(project)) = (menu.level, self.project.as_deref()) {
+            let name = |k| {
+                project
+                    .level_summary(k)
+                    .map_or("", |level| text(level, "identifier", ""))
+            };
+            let mut duplicate = basic("Duplicate", MenuAction::Duplicate(key));
+            let mut delete = basic("Delete", MenuAction::Delete(key)).danger();
+            if self.world_selection.len() > 1 {
+                duplicate.detail = Some(name(key).into());
+            }
+            delete.detail = Some(name(key).into());
+            delete.enabled = project.level_keys_in_world(key.world).nth(1).is_some();
+            rows.extend([duplicate, delete]);
+            if text(container(project, key.world), "worldLayout", "Free") == "Free" {
                 if let Some(other) = self.merge_partner(key) {
-                    rows.push(basic("Merge levels", MenuAction::Merge(key, other)));
+                    let mut merge = basic("Merge levels", MenuAction::Merge(key, other));
+                    merge.detail = Some([key, other].map(name).join(" + "));
+                    rows.push(merge);
                 } else {
                     rows.push(basic("Split level", MenuAction::Split(key)));
                 }
             }
-            if !MAC_APP_STORE
-                && let Some(origin) = canvas::level_origin(self.project.as_ref().unwrap(), key)
-            {
+            if !MAC_APP_STORE && let Some(origin) = canvas::level_origin(project, key) {
                 let point = std::array::from_fn(|i| (menu.position[i] - origin[i]) as i32);
                 let mut row = basic("Play from here", MenuAction::PlayHere(point));
                 row.enabled = Some(key) == self.selected && self.playtest.can_launch();
@@ -457,10 +432,8 @@ impl EditorApp {
             let preview = Rect::from_min_max(a.into(), b.into());
             let color = if spot.overlaps {
                 theme::picker::CONFLICT
-            } else if self.world_context.duplicate_source.is_some() {
-                theme::picker::VALID
             } else {
-                theme::picker::PLACEMENT
+                theme::picker::VALID
             };
             let scale = self.viewport.zoom * density;
             painter.rect_filled(preview, 0., color.gamma_multiply(0.3));
@@ -568,16 +541,28 @@ impl EditorApp {
                 spot.rect = [-w * 0.1, coord - h * 0.5, w + (w * 0.2).trunc(), h];
             }
         } else {
+            let anchor = LevelKey {
+                world: self.active_world,
+                level: 0,
+            };
+            let same_depth = || {
+                canvas::iter_placements(p, anchor)
+                    .filter(|(_, level, _)| {
+                        number(level, "worldDepth", 0.) as i64 == self.world_depth
+                    })
+                    .map(|(_, _, bounds)| bounds)
+            };
             if source.is_none() {
-                let placements = self.context_placements();
-                spot.overlaps = placements.iter().any(|(_, b)| {
+                // Keep the existing edge snap for new levels, ignoring other depths.
+                let placements: Vec<_> = same_depth().collect();
+                let inside = placements.iter().any(|b| {
                     position[0] >= b[0]
                         && position[0] < b[2]
                         && position[1] >= b[1]
                         && position[1] < b[3]
                 });
-                if !spot.overlaps {
-                    for (_, b) in &placements {
+                if !inside {
+                    for b in &placements {
                         if overlaps(spot.rect, *b) {
                             let center = [round((b[0] + b[2]) * 0.5), round((b[1] + b[3]) * 0.5)];
                             let bw = b[2] - b[0];
@@ -599,7 +584,6 @@ impl EditorApp {
                             }
                         }
                     }
-                    spot.overlaps = placements.iter().any(|(_, b)| overlaps(spot.rect, *b));
                 }
             }
             if layout == "GridVania" || self.grid {
@@ -615,23 +599,17 @@ impl EditorApp {
                     spot.rect[axis] = round(spot.rect[axis] / grid.max(1.)) * grid.max(1.);
                 }
             }
-            // Test the full snapped footprint against the source depth, including
-            // the original level. Edge contact is legal.
-            if let Some(key) = source {
-                spot.overlaps = canvas::iter_placements(p, key).any(|(_, level, bounds)| {
-                    number(level, "worldDepth", 0.) as i64 == self.world_depth
-                        && overlaps(spot.rect, bounds)
-                });
-            }
+            // Preview and commit check the same final footprint. Edge contact is legal.
+            spot.overlaps = same_depth().any(|bounds| overlaps(spot.rect, bounds));
         }
         Some(spot)
     }
-    fn create_level_at(&mut self, position: [f32; 2], reject_overlap: bool) -> bool {
+    fn create_level_at(&mut self, position: [f32; 2]) -> bool {
         let Some(spot) = self.level_insert_spot(position) else {
             return false;
         };
         let source = self.world_context.duplicate_source;
-        if (reject_overlap || source.is_some()) && spot.overlaps {
+        if spot.overlaps {
             return false;
         }
         let world = self.active_world;
@@ -814,7 +792,7 @@ mod tests {
             a.level_insert_spot([-128., -64.]).unwrap().rect,
             [-256., -128., 128., 64.]
         );
-        assert!(a.create_level_at([-128., -64.], true));
+        assert!(a.create_level_at([-128., -64.]));
         let created = a
             .project
             .as_ref()
@@ -837,7 +815,7 @@ mod tests {
             p.json["defaultLevelWidth"] = json!(96);
             p.json["defaultLevelHeight"] = json!(96);
             assert_eq!(a.level_insert_spot(point).unwrap().index, Some(1));
-            assert!(a.create_level_at(point, true));
+            assert!(a.create_level_at(point));
             let p = a.project.as_ref().unwrap();
             let key = a.selected.unwrap();
             assert_eq!(key.level, 1);
@@ -853,11 +831,18 @@ mod tests {
         }
     }
     #[test]
-    fn source_direct_new_allows_overlap_but_picker_rejects_it() {
+    fn new_level_rechecks_after_snapping_and_separates_depths() {
         let mut a = editor();
-        assert!(!a.create_level_at([128., 128.], true));
-        assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 1);
-        assert!(a.create_level_at([128., 128.], false));
+        assert!(!a.create_level_at([128., 128.]));
+        assert!(!a.dirty && !a.history.can_undo());
+        a.grid = true;
+        a.project.as_mut().unwrap().move_level(K, 5, 0, 0).unwrap();
+        // Pushed to x=261 then rounded to x=256, overlapping by five pixels.
+        let spot = a.level_insert_spot([300., 128.]).unwrap();
+        assert!(spot.overlaps);
+        assert!(!a.create_level_at([300., 128.]));
+        a.world_depth = 1;
+        assert!(a.create_level_at([128., 128.]));
         assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 2);
     }
     #[test]
@@ -872,7 +857,7 @@ mod tests {
             project.move_level(K, 512, -256, 0).unwrap();
             app.viewport.center = if world { [587., -166.] } else { [75., 90.] };
 
-            assert!(app.create_level_at([900., 360.], true));
+            assert!(app.create_level_at([900., 360.]));
             let created = app.selected.unwrap();
             let start = if world { [587., -166.] } else { [-185., -398.] };
             let end = if world { [900., 360.] } else { [128., 128.] };
@@ -910,8 +895,8 @@ mod tests {
     fn duplicate_picker_allows_touching_and_delete_preserves_recovery() {
         let mut a = editor();
         a.start_duplicate_level_picker(K);
-        assert!(!a.create_level_at([256., 128.], true));
-        assert!(a.create_level_at([384., 128.], true));
+        assert!(!a.create_level_at([256., 128.]));
+        assert!(a.create_level_at([384., 128.]));
         let p = a.project.as_ref().unwrap();
         assert_eq!(p.level_keys().len(), 2);
         assert_eq!(p.level(a.selected.unwrap()).unwrap()["worldX"], 256);
@@ -1141,6 +1126,28 @@ mod tests {
         assert!(a.last_chance.is_some());
     }
     #[test]
+    fn multi_selection_names_the_clicked_level_and_the_merge_pair() {
+        let mut a = editor();
+        let project = a.project.as_mut().unwrap();
+        let second = project.add_level(None, "Lab", 256, 256).unwrap();
+        project.move_level(second, 256, 0, 0).unwrap();
+        let first = project.level(K).unwrap()["identifier"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.world_toggle_selection(K);
+        a.world_toggle_selection(second);
+        a.viewport.center = [256., 128.];
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let out = right_click(&mut a, &ctx, egui::pos2(516., 300.));
+        label_center(&out, "Lab");
+        label_center(&out, &format!("Lab + {first}"));
+        click(&mut a, &ctx, label_center(&out, "DUPLICATE"));
+        assert_eq!(a.world_context.duplicate_source, Some(second));
+    }
+
+    #[test]
     fn free_world_split_merge_actions_and_undo() {
         let mut a = editor();
         a.viewport.center = [128., 128.];
@@ -1283,7 +1290,7 @@ mod tests {
         let _ = frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
         for (pos, color) in [
             (egui::pos2(400., 300.), Color32::from_rgb(255, 68, 0)),
-            (egui::pos2(740., 150.), Color32::from_rgb(141, 203, 251)),
+            (egui::pos2(740., 150.), theme::picker::VALID),
         ] {
             let output = frame(
                 &mut app,
@@ -1448,39 +1455,23 @@ mod tests {
         assert!(a.selected.is_none());
         assert!(a.world);
         a.start_level_spot_picker();
-        assert!(a.create_level_at([0., 0.], true));
+        assert!(a.create_level_at([0., 0.]));
         assert_eq!(a.selected.unwrap().world, Some(0));
     }
     #[test]
-    fn no_room_confirmation_keeps_world_open_and_only_enter_starts_picking() {
-        for key in [Key::Escape, Key::Enter] {
-            let mut app = editor();
-            app.show_panel(Some(Panel::World));
-            app.world_context.no_room = true;
-            let ctx = egui::Context::default();
-            theme::configure(&ctx);
-            let before = app.project.as_ref().unwrap().json.clone();
-            frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-            let output = frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-            label_center(&output, "Pick another location");
-            frame(
-                &mut app,
-                &ctx,
-                vec![egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                egui::Modifiers::NONE,
-            );
-            assert!(!app.world_context.no_room);
-            assert_eq!(app.world_context.picking, key == Key::Enter);
-            assert!(app.world);
-            assert_eq!(app.panel, Some(Panel::World));
-            assert_eq!(app.project.as_ref().unwrap().json, before);
-        }
+    fn new_menu_on_an_occupied_level_previews_until_a_valid_click() {
+        let mut app = editor();
+        app.viewport.center = [128., 128.];
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let pos = egui::pos2(400., 300.);
+        let out = right_click(&mut app, &ctx, pos);
+        click(&mut app, &ctx, label_center(&out, "NEW LEVEL"));
+        click(&mut app, &ctx, pos);
+        assert!(app.world_context.picking && !app.dirty && !app.history.can_undo());
+        click(&mut app, &ctx, egui::pos2(692., 300.));
+        assert!(!app.world_context.picking);
+        assert_eq!(app.project.as_ref().unwrap().level_keys().len(), 2);
     }
 
     fn level_canvas(p: Project) -> (EditorApp, egui::Context) {
@@ -1673,7 +1664,54 @@ mod tests {
     }
 
     #[test]
-    fn canvas_menu_copy_clears_gid_and_cut_reuses_identity_once() {
+    fn canvas_menu_shortcuts_use_only_the_enabled_clicked_target() {
+        for (key, modifiers) in [
+            (Key::C, egui::Modifiers::COMMAND),
+            (Key::X, egui::Modifiers::COMMAND),
+            (Key::Delete, egui::Modifiers::NONE),
+        ] {
+            let (mut a, ctx) = level_canvas(named_actor());
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            alt_right(&mut a, &ctx, egui::pos2(460., 350.));
+            let release = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            };
+            frame(&mut a, &ctx, vec![event.clone(), release], modifiers);
+            assert!(a.world_context.menu_open() && !a.dirty && a.clipboard.is_none());
+            alt_right(&mut a, &ctx, egui::pos2(344., 244.));
+            let mut events = vec![event];
+            if key == Key::C {
+                events.push(egui::Event::Copy);
+            }
+            if key == Key::X {
+                events.push(egui::Event::Cut);
+            }
+            frame(&mut a, &ctx, events, modifiers);
+            assert!(!a.world_context.menu_open(), "{key:?}");
+            assert_eq!(a.clipboard.is_some(), key != Key::Delete);
+            assert_eq!(a.cut_pending, key == Key::X);
+            assert_eq!(
+                a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(key == Key::C)
+            );
+        }
+    }
+
+    #[test]
+    fn canvas_menu_copy_preserves_fields_and_cut_reuses_identity_once() {
         for cut in [false, true] {
             let (mut a, ctx) = level_canvas(named_actor());
             let original =
@@ -1684,7 +1722,12 @@ mod tests {
                 &ctx,
                 label_center(&out, if cut { "CUT" } else { "COPY" }),
             );
-            let os = a.clipboard.as_ref().unwrap().to_string();
+            let clipboard = a.clipboard.as_ref().unwrap();
+            assert_eq!(
+                clipboard["layers"][0]["clipboard"]["entityInstances"][0]["fieldInstances"],
+                original["fieldInstances"]
+            );
+            let os = clipboard.to_string();
             let out = alt_right(&mut a, &ctx, egui::pos2(408., 244.));
             click(&mut a, &ctx, label_center(&out, "PASTE HERE"));
             frame(
@@ -1703,8 +1746,7 @@ mod tests {
             assert_eq!(instances[0]["fieldInstances"][0]["__value"], "eve");
             for e in &instances[1..] {
                 assert_ne!(e["iid"], original["iid"]);
-                assert_eq!(e["fieldInstances"][0]["__value"], Value::Null);
-                assert_eq!(e["fieldInstances"][0]["realEditorValues"], json!([]));
+                assert_eq!(e["fieldInstances"], original["fieldInstances"]);
             }
         }
     }
@@ -1767,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_menu_undo_cut_then_paste_creates_unnamed_copy() {
+    fn canvas_menu_undo_cut_then_paste_creates_copy_with_new_iid() {
         let (mut a, ctx) = level_canvas(named_actor());
         a.select_all();
         a.copy_selection(&ctx, true);
@@ -1778,7 +1820,7 @@ mod tests {
         assert_eq!(entities.len(), 2);
         assert_ne!(entities[0]["iid"], entities[1]["iid"]);
         assert_eq!(entities[0]["fieldInstances"][0]["__value"], "eve");
-        assert!(entities[1]["fieldInstances"][0]["__value"].is_null());
+        assert_eq!(entities[1]["fieldInstances"], entities[0]["fieldInstances"]);
     }
 
     #[test]
@@ -1790,8 +1832,8 @@ mod tests {
         p.json["worldGridHeight"] = json!(64);
         a.grid = false;
         a.start_duplicate_level_picker(K);
-        assert!(!a.create_level_at([315., 128.], true));
-        assert!(a.create_level_at([328., 180.], true));
+        assert!(!a.create_level_at([315., 128.]));
+        assert!(a.create_level_at([328., 180.]));
         let level = a
             .project
             .as_ref()
@@ -1809,7 +1851,7 @@ mod tests {
             p.add_level(None, "Second", 128, 128).unwrap();
             p.json["worldLayout"] = json!(layout);
             a.start_duplicate_level_picker(K);
-            assert!(a.create_level_at(point, true));
+            assert!(a.create_level_at(point));
             let key = a.selected.unwrap();
             let p = a.project.as_ref().unwrap();
             assert_eq!(key.level, 1);
@@ -1834,9 +1876,9 @@ mod tests {
         assert_eq!(spot.size, [256, 256]);
         assert!(!spot.overlaps);
         assert!(a.level_insert_spot([499., 128.]).unwrap().overlaps);
-        assert!(!a.create_level_at([499., 128.], true));
+        assert!(!a.create_level_at([499., 128.]));
         assert_eq!(a.project.as_ref().unwrap().json, before);
-        assert!(a.create_level_at([128., 384.], true));
+        assert!(a.create_level_at([128., 384.]));
         let p = a.project.as_ref().unwrap();
         let new = a.selected.unwrap();
         let l = p.level(new).unwrap();
@@ -1846,7 +1888,7 @@ mod tests {
         let dst = &p.layer(new, 0).unwrap()["entityInstances"][0];
         assert_ne!(src["iid"], dst["iid"]);
         assert_eq!(src["fieldInstances"][0]["__value"], "eve");
-        assert!(dst["fieldInstances"][0]["__value"].is_null());
+        assert_eq!(dst["fieldInstances"], src["fieldInstances"]);
     }
 
     #[test]
@@ -1971,7 +2013,10 @@ mod tests {
         assert_eq!(instances[0]["iid"], iid);
         assert_ne!(instances[1]["iid"], iid);
         assert_eq!(field(0, gid), "eve");
-        assert!(field(1, gid).is_null());
+        assert_eq!(
+            instances[1]["fieldInstances"],
+            instances[0]["fieldInstances"]
+        );
         assert_eq!(field(1, kind), "scientist");
         assert_eq!(a.clipboard, Some(saved));
         a.undo_action(false);
@@ -2027,8 +2072,13 @@ mod tests {
                 .unwrap()
         };
         let out = alt_right(&mut a, &ctx, pos);
+        let preview = submenu(&mut a, &ctx, &out, "FILL CONTIGUOUS AREA");
+        label_center(&preview, "80 cells to fill");
+        assert!(!a.dirty && !a.history.can_undo());
+        assert_eq!((at(&a, 0), at(&a, 4), at(&a, 6)), (0, 0, 0));
         click(&mut a, &ctx, label_center(&out, "FILL CONTIGUOUS AREA"));
         assert_eq!((at(&a, 0), at(&a, 4), at(&a, 6)), (1, 1, 0));
+        assert!(a.fill_preview_cells([4, 4]).is_empty());
         let out = alt_right(&mut a, &ctx, pos);
         click(&mut a, &ctx, label_center(&out, "CLEAR CELL"));
         assert_eq!((at(&a, 0), at(&a, 4)), (1, 0));
@@ -2160,7 +2210,8 @@ mod tests {
                 .last_mut()
                 .unwrap();
             e["fieldInstances"] = json!([
-                {"__identifier":"type","__type":"LocalEnum.Kind","defUid":75,"__value":value},
+                {"__identifier":"Species","__type":"LocalEnum.Kind","defUid":75,"__value":value},
+                {"__identifier":"type","__type":"LocalEnum.Mood","defUid":77,"__value":"HAPPY"},
                 {"__identifier":"gid","__type":"String","defUid":76,"__value":"BAT"}
             ]);
         }
@@ -2169,15 +2220,16 @@ mod tests {
         let before = a.project.as_ref().unwrap().json.clone();
         let pos = egui::pos2(344., 244.);
         let out = alt_right(&mut a, &ctx, pos);
+        label_center(&out, "Mob · BAT");
         let menu = submenu(&mut a, &ctx, &out, "FIND SIMILAR");
         label_center(&menu, "All Mob instances");
-        click(&mut a, &ctx, label_center(&menu, "type = BAT"));
+        click(&mut a, &ctx, label_center(&menu, "Species = BAT"));
         assert!(a.command_palette && !a.world_context.menu_open());
         let none = egui::Modifiers::NONE;
         let out = frame(&mut a, &ctx, vec![], none);
-        label_center(&out, "Find similar · Mob · type = BAT  (2)");
+        label_center(&out, "Find similar · Mob · Species = BAT  (2)");
         let filtered = frame(&mut a, &ctx, vec![egui::Event::Text("Cave".into())], none);
-        label_center(&filtered, "Find similar · Mob · type = BAT  (1 / 2)");
+        label_center(&filtered, "Find similar · Mob · Species = BAT  (1 / 2)");
         frame(
             &mut a,
             &ctx,
@@ -2195,6 +2247,34 @@ mod tests {
         assert_eq!(a.panel, Some(Panel::Entity));
         assert_eq!(a.search, "previous query");
         assert!(!a.command_palette && !a.dirty && !a.history.can_undo());
+        assert_eq!(a.project.as_ref().unwrap().json, before);
+    }
+
+    #[test]
+    fn locked_entity_menu_is_inspectable_but_never_creates_an_editable_selection() {
+        let (mut a, ctx) = level_canvas(named_actor());
+        let before = a.project.as_ref().unwrap().json.clone();
+        a.run_layer_action(&ctx, K, 0, visibility::LayerAction::Lock);
+        let out = alt_right(&mut a, &ctx, egui::pos2(344., 244.));
+        for label in ["Npc", "VIEW PROPERTIES", "FIND SIMILAR", "COPY IDENTIFIER"] {
+            label_center(&out, label);
+        }
+        let none = egui::Modifiers::NONE;
+        let key = egui::Event::Key {
+            key: Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: none,
+        };
+        frame(&mut a, &ctx, vec![key, egui::Event::Cut], none);
+        assert!(a.world_context.menu_open());
+        click(&mut a, &ctx, label_center(&out, "VIEW PROPERTIES"));
+        assert_eq!(a.panel, Some(Panel::Entity));
+        assert_eq!(a.entity_index, Some(0));
+        assert!(a.selection_group.is_none());
+        a.delete_selection();
+        assert!(!a.dirty && !a.history.can_undo() && a.clipboard.is_none());
         assert_eq!(a.project.as_ref().unwrap().json, before);
     }
 
@@ -2794,7 +2874,7 @@ mod tests {
         }
     }
     #[test]
-    fn actual_empty_space_new_level_and_picker_cancel_preserve_source_mode() {
+    fn empty_space_new_level_opens_picker_and_cancel_preserves_project() {
         let mut a = editor();
         a.world = false;
         a.viewport.center = [128., 128.];
@@ -2806,25 +2886,9 @@ mod tests {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         let point = egui::pos2(760., 560.);
-        let position = a.context_pointer(
-            &ctx,
-            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.)),
-            point,
-        );
-        let expected = a.level_insert_spot(position).unwrap().rect;
         let output = right_click(&mut a, &ctx, point);
         click(&mut a, &ctx, label_center(&output, "NEW LEVEL"));
-        assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 2);
-        assert!(!a.world);
-        let level = a
-            .project
-            .as_ref()
-            .unwrap()
-            .level(a.selected.unwrap())
-            .unwrap();
-        assert_eq!(level["worldX"], expected[0] as i32);
-        assert_eq!(level["worldY"], expected[1] as i32);
-        a.start_level_spot_picker();
+        assert!(a.world_context.picking);
         assert!(a.world);
         let output = frame(&mut a, &ctx, vec![], egui::Modifiers::NONE);
         // Area does one sizing pass before its interactive position stabilizes.
@@ -2833,7 +2897,7 @@ mod tests {
         click(&mut a, &ctx, label_center(&output, "CANCEL"));
         assert!(!a.world_context.picking);
         assert!(a.world);
-        assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 2);
+        assert_eq!(a.project.as_ref().unwrap().level_keys().len(), 1);
     }
     #[test]
     fn moving_from_linear_to_free_preserves_effective_world_position() {

@@ -22,7 +22,6 @@ pub(crate) mod picker {
     use super::*;
     pub const CONFLICT: Color32 = Color32::from_rgb(255, 68, 0);
     pub const VALID: Color32 = Color32::LIGHT_GREEN;
-    pub const PLACEMENT: Color32 = Color32::from_rgb(141, 203, 251);
 }
 
 /// Action colors from the editor stylesheet. Color swatches and selection

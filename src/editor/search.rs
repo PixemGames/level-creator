@@ -392,6 +392,13 @@ pub(super) fn enum_value(field: &Value) -> Option<&str> {
     field["__value"].as_str().filter(|v| !v.is_empty())
 }
 
+pub(super) fn entity_field_defs<'a>(project: &'a Project, entity: &Value) -> &'a Value {
+    values(&project.json["defs"]["entities"])
+        .iter()
+        .find(|def| def["uid"] == entity["defUid"])
+        .map_or(&Value::Null, |def| &def["fieldDefs"])
+}
+
 pub(super) fn related_entities(
     project: &Project,
     entity: &Value,
@@ -407,6 +414,8 @@ pub(super) fn related_entities(
         ));
     }
     let mut entries = Vec::new();
+    let references = OnceCell::new();
+    let definitions = searchable_fields(entity_field_defs(project, entity));
     for found in project.iter_entities() {
         let e = found.entity;
         if e["defUid"] != entity["defUid"] {
@@ -441,24 +450,22 @@ pub(super) fn related_entities(
             );
         }
         let mut label = name.to_owned();
-        for f in fields {
-            let value = if f["__identifier"] == "gid" {
-                f["__value"].as_str()
-            } else {
-                enum_value(f)
-            };
-            if let Some(value) = value.filter(|v| !v.is_empty()) {
-                label.push_str(" · ");
-                label.push_str(value);
-            }
+        for value in fields.iter().filter_map(enum_value) {
+            label.push_str(" · ");
+            label.push_str(value);
         }
         label.push_str(&format!("  ({}, {})", e["__grid"][0], e["__grid"][1]));
+        let mut terms = format!(
+            "{context} {label} {iid} {}",
+            text(layer, "__identifier", "")
+        );
+        for value in searchable_values(project, &references, &e["fieldInstances"], &definitions) {
+            terms.push(' ');
+            terms.push_str(&value);
+        }
         entries.push(Entry {
             category: Category::Entity,
-            keywords: keywords(&format!(
-                "{context} {label} {iid} {}",
-                text(layer, "__identifier", "")
-            )),
+            keywords: keywords(&terms),
             context,
             title: label,
             destination: Destination::Entity(iid.into()),
@@ -1246,6 +1253,44 @@ mod tests {
         );
         assert!(app.search_results("gold silver").is_empty());
         assert_eq!(app.search_results("player").len(), 2);
+    }
+
+    #[test]
+    fn related_filter_respects_searchable_flags_regardless_of_field_name() {
+        let mut project = Project::new();
+        let key = project.level_keys()[0];
+        project.add_layer("Actors", "Entities", 16).unwrap();
+        let def = project.add_entity_def("Actor", 16, 16).unwrap();
+        let first = project
+            .add_field_definition(Some(def), "gid", "String", false)
+            .unwrap();
+        let second = project
+            .add_field_definition(Some(def), "Caption", "String", false)
+            .unwrap();
+        project.add_entity(key, 0, def, 16, 16).unwrap();
+        let iid = project.layer(key, 0).unwrap()["entityInstances"][0]["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        project
+            .set_field_editor_value(key, Some(&iid), first, json!("cedar"))
+            .unwrap();
+        project
+            .set_field_editor_value(key, Some(&iid), second, json!("maple"))
+            .unwrap();
+        for enabled in [false, true] {
+            project
+                .update_field_definition(first, &json!({"searchable":enabled}))
+                .unwrap();
+            project
+                .update_field_definition(second, &json!({"searchable":!enabled}))
+                .unwrap();
+            let entity = &project.layer(key, 0).unwrap()["entityInstances"][0];
+            let results = related_entities(&project, entity, None);
+            let has = |term| matching(&results.entries, term, true).next().is_some();
+            assert_eq!(has("cedar"), enabled);
+            assert_eq!(has("maple"), !enabled);
+        }
     }
 
     #[test]

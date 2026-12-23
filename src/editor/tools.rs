@@ -478,12 +478,7 @@ impl EditorApp {
                         free_entities,
                         now.map(|_| &mut rules),
                     ) {
-                        Ok((mut next, report)) => {
-                            if copy {
-                                selection_tools::clear_drag_copy_gids(
-                                    project, key, &group, &mut next,
-                                );
-                            }
+                        Ok((next, report)) => {
                             if self.panel == Some(Panel::Entity)
                                 && group["elementCount"] == 1
                                 && let Some(layer) = project.layer(key, self.layer)

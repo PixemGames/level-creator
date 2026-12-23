@@ -3,7 +3,6 @@
 use super::*;
 use entity_inspector::{EntityLink, entity_links};
 use ldtk_core::EntityMatch;
-use std::collections::HashMap;
 
 pub(super) enum Target {
     Entity { iid: String, local: Option<Hit> },
@@ -36,35 +35,23 @@ impl Target {
 pub(super) fn menu(
     ctx: &egui::Context,
     project: &Project,
+    index: &mut reference_index::ReferenceIndex,
     key: LevelKey,
     entity: &Value,
     links: &mut Vec<Target>,
 ) -> Row<Command> {
     let iid = text(entity, "iid", "");
-    let outgoing = entity_links(entity).collect::<Vec<_>>();
-    let mut destinations: HashMap<_, _> = outgoing.iter().map(|link| (link.iid, None)).collect();
-    let mut incoming = Vec::new();
-    for found in project.iter_entities() {
+    index.refresh(project);
+    let mut items = Vec::new();
+    for link in entity_links(entity) {
+        let found = index.find(project, link.iid);
+        items.push(row(ctx, project, key, &link, found.as_ref(), false, links));
+    }
+    for found in index.sources(project, iid) {
         for link in entity_links(found.entity).filter(|link| link.iid == iid) {
-            incoming.push(row(ctx, project, key, &link, Some(&found), true, links));
-        }
-        if let Some(dest) = destinations.get_mut(text(found.entity, "iid", "")) {
-            *dest = Some(found);
+            items.push(row(ctx, project, key, &link, Some(&found), true, links));
         }
     }
-    let mut items = Vec::with_capacity(outgoing.len() + incoming.len());
-    for link in outgoing {
-        items.push(row(
-            ctx,
-            project,
-            key,
-            &link,
-            destinations[link.iid].as_ref(),
-            false,
-            links,
-        ));
-    }
-    items.extend(incoming);
     // Level fields also support EntityRef. Summary reads keep tile buffers cold.
     if canvas::values(&project.json["defs"]["levelFields"])
         .iter()
@@ -134,18 +121,13 @@ fn row(
         .level_summary(found.level)
         .expect("entity from level summary");
     let e = found.entity;
-    let entity_name = text(e, "__identifier", "");
-    let detail = gid(e).or_else(|| {
-        canvas::values(&e["fieldInstances"])
-            .iter()
-            .find(|f| f["__identifier"] == "type")
-            .and_then(|f| f["__value"].as_str())
-    });
-    let mut description = format!("{} · {entity_name}", text(level, "identifier", ""));
-    if let Some(detail) = detail {
-        description.push_str(&format!(" · {detail}"));
-    }
-    description.push_str(&format!("  ({}, {})", e["__grid"][0], e["__grid"][1]));
+    let description = format!(
+        "{} · {}  ({}, {})",
+        text(level, "identifier", ""),
+        entity_title(project, e),
+        e["__grid"][0],
+        e["__grid"][1]
+    );
     row.detail = Some(description);
     links.push(Target::Entity {
         iid: text(e, "iid", "").into(),

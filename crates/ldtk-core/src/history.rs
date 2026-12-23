@@ -1230,20 +1230,29 @@ impl History {
         }
         self.pending = Some(Snapshot::capture_layers(p, iid, &uids, true));
     }
-    /// Visibility changes only the addressed layer instance.
     pub fn begin_layer_visibility(&mut self, p: &Project, key: LevelKey, index: usize) {
-        if self.pending.is_none()
-            && let Some(uid) = p
-                .layer(key, index)
-                .and_then(|layer| layer["layerDefUid"].as_i64())
-            && let Some(iid) = p.level(key).and_then(|level| level["iid"].as_str())
-        {
-            self.pending = Some(Snapshot::capture_layers(
-                p,
-                iid,
-                &BTreeSet::from([uid]),
-                true,
-            ));
+        self.begin_layers_visibility(p, key, [index]);
+    }
+
+    /// One visibility action may affect several layer instances in the same level.
+    pub fn begin_layers_visibility(
+        &mut self,
+        p: &Project,
+        key: LevelKey,
+        indices: impl IntoIterator<Item = usize>,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(iid) = p.level(key).and_then(|level| level["iid"].as_str()) else {
+            return;
+        };
+        let uids: BTreeSet<_> = indices
+            .into_iter()
+            .filter_map(|index| p.layer(key, index)?["layerDefUid"].as_i64())
+            .collect();
+        if !uids.is_empty() {
+            self.pending = Some(Snapshot::capture_layers(p, iid, &uids, true));
         }
     }
 

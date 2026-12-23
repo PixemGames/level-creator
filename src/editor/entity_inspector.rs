@@ -71,7 +71,7 @@ fn coordinate(
     .inner
 }
 /// An LDtk reference is stored as an object, or as a bare IID in older files.
-/// String fields such as gid and quest names are not entity references.
+/// Only follow typed references, even when a string contains an entity IID.
 pub(super) struct EntityLink<'a> {
     pub field: &'a str,
     pub index: Option<usize>,
@@ -101,14 +101,6 @@ pub(super) fn entity_links(entity: &Value) -> impl Iterator<Item = EntityLink<'_
         })
 }
 
-fn incoming_references<'a>(
-    project: &'a Project,
-    iid: &'a str,
-) -> impl Iterator<Item = ldtk_core::EntityMatch<'a>> {
-    project
-        .iter_entities()
-        .filter(move |found| entity_links(found.entity).any(|link| link.iid == iid))
-}
 impl EditorApp {
     pub(super) fn show_entity_inspector(&mut self, ctx: &egui::Context) {
         if self
@@ -155,12 +147,7 @@ impl EditorApp {
             .order(egui::Order::Middle)
             .anchor(egui::Align2::RIGHT_CENTER, egui::Vec2::ZERO)
             .movable(false)
-            .enabled(
-                self.save_failure.is_none()
-                    && !self
-                        .selected
-                        .is_some_and(|key| self.layer_locked(key, self.layer)),
-            )
+            .enabled(self.save_failure.is_none())
             .constrain(false)
             .default_width(state.width)
             .default_height(max_height)
@@ -286,7 +273,8 @@ impl EditorApp {
             number(project.level(key).unwrap(), "pxWid", 256.) as i32,
             number(project.level(key).unwrap(), "pxHei", 256.) as i32,
         ];
-        let readonly = project.is_backup();
+        let locked = self.layer_locked(key, self.layer);
+        let readonly = locked || project.is_backup();
         let project_iid = text(&project.json, "iid", "").to_owned();
         ui.spacing_mut().item_spacing.y = 2.;
         let edit = ui
@@ -294,7 +282,8 @@ impl EditorApp {
                 ui.spacing_mut().interact_size.y = 17.;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let edit = ui
-                        .add(
+                        .add_enabled(
+                            !locked,
                             egui::Button::new(
                                 RichText::new(locale::tr(ui, "Edit"))
                                     .strong()
@@ -326,6 +315,9 @@ impl EditorApp {
                 .inner
             })
             .inner;
+        if locked {
+            ui.colored_label(theme::ACCENT, locale::tr(ui, "Layer locked"));
+        }
         if edit {
             self.definition_uid = def["uid"].as_i64();
             self.show_panel(Some(Panel::Entities));
@@ -398,7 +390,17 @@ impl EditorApp {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.;
                     let project = self.project.as_ref().unwrap();
-                    let refs: Vec<_> = incoming_references(project, iid).collect();
+                    // Inline levels lack change tokens. Avoid rebuilding temporary
+                    // hash tables every frame while the inspector is open.
+                    let refs: Vec<_> = if project.external_levels.is_empty() {
+                        project
+                            .iter_entities()
+                            .filter(|e| entity_links(e.entity).any(|link| link.iid == iid))
+                            .collect()
+                    } else {
+                        self.reference_index.refresh(project);
+                        self.reference_index.sources(project, iid).collect()
+                    };
                     let label_width = if !refs.is_empty() {
                         source_controls::property_label_intrinsic_width(
                             ui,

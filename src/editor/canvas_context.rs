@@ -45,7 +45,6 @@ pub(super) enum Command {
     WorldPosition,
     Name,
     Iid,
-    Gid,
     Place(usize, i64),
 }
 
@@ -61,6 +60,8 @@ pub(super) struct CanvasMenu {
     menu: Menu<Command>,
     links: Vec<references::Target>,
     hover: Option<Hit>,
+    hovering_fill: bool,
+    fill_preview: std::cell::OnceCell<FillPreview>,
 }
 
 impl CanvasMenu {
@@ -73,9 +74,52 @@ impl CanvasMenu {
     ) -> Outcome<Command> {
         self.menu.covered = covered;
         self.menu.busy = busy;
+        // A shortcut acts on the same saved click target as the corresponding row.
+        // egui-winit may deliver Copy/Cut instead of a key event.
+        if !response.ctx.wants_keyboard_input()
+            && let Some(chosen) = response.ctx.input(|input| {
+                input.events.iter().find_map(|event| {
+                    let action = match event {
+                        egui::Event::Copy => Command::Copy,
+                        egui::Event::Cut => Command::Cut,
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } => match key {
+                            Key::C | Key::X
+                                if modifiers.command
+                                    && !modifiers.alt
+                                    && !modifiers.shift
+                                    && !(cfg!(target_os = "macos") && modifiers.ctrl) =>
+                            {
+                                if *key == Key::C {
+                                    Command::Copy
+                                } else {
+                                    Command::Cut
+                                }
+                            }
+                            Key::Delete | Key::Backspace if modifiers.is_none() => Command::Delete,
+                            _ => return None,
+                        },
+                        _ => return None,
+                    };
+                    self.menu.allows(action).then_some(action)
+                })
+            })
+        {
+            return Outcome {
+                chosen: Some(chosen),
+                hovered: None,
+                open: false,
+            };
+        }
         let result = self
             .menu
             .popup(response, anchor, egui::Id::new("canvas-context-menu"));
+        self.hovering_fill = result.hovered == Some(Command::Fill);
         self.hover = match result.hovered {
             Some(Command::Select(i)) => self.hits.get(i).copied(),
             Some(Command::Follow(i)) => self.links.get(i).and_then(references::Target::preview),
@@ -85,6 +129,13 @@ impl CanvasMenu {
     }
 
     pub fn highlight(&self, app: &EditorApp, ui: &egui::Ui, rect: Rect) {
+        if self.hovering_fill {
+            let preview = self
+                .fill_preview
+                .get_or_init(|| FillPreview::new(app.fill_preview_cells(self.cell)));
+            preview.paint(app, ui, rect, self.key, self.layer);
+            return;
+        }
         let Some(hit) = self.hover else {
             return;
         };
@@ -131,12 +182,100 @@ impl CanvasMenu {
     }
 }
 
-fn gid(entity: &Value) -> Option<&str> {
-    canvas::values(&entity["fieldInstances"])
+// Cache horizontal runs for the lifetime of a popup. A large solid area
+// requires one rectangle per visible row, not one per cell on every frame.
+struct FillPreview {
+    count: usize,
+    runs: Vec<[i32; 3]>,
+}
+
+impl FillPreview {
+    fn new(mut cells: Vec<[i32; 2]>) -> Self {
+        let count = cells.len();
+        cells.sort_unstable_by_key(|&[x, y]| (y, x));
+        let mut runs: Vec<[i32; 3]> = Vec::new();
+        for [x, y] in cells {
+            if let Some([row, _, right]) = runs.last_mut()
+                && *row == y
+                && *right == x
+            {
+                *right += 1;
+            } else {
+                runs.push([y, x, x + 1]);
+            }
+        }
+        Self { count, runs }
+    }
+
+    fn paint(&self, app: &EditorApp, ui: &egui::Ui, rect: Rect, key: LevelKey, index: usize) {
+        let Some(p) = &app.project else { return };
+        let Some(layer) = p.layer(key, index) else {
+            return;
+        };
+        let Some(transform) = canvas::editing_transform(p, key, index, &app.viewport) else {
+            return;
+        };
+        let grid = number(layer, "__gridSize", 16.);
+        let origin = app
+            .viewport
+            .level_render_canvas_origin(rect, ui.ctx().pixels_per_point());
+        let point = |x: i32, y: i32| -> egui::Pos2 {
+            app.viewport
+                .to_screen(
+                    transform.point([x as f32 * grid, y as f32 * grid]),
+                    origin,
+                    rect.size().into(),
+                )
+                .into()
+        };
+        let painter = ui.painter().with_clip_rect(rect);
+        let first = self
+            .runs
+            .partition_point(|&[y, _, _]| point(0, y + 1).y < rect.top());
+        for &[y, left, right] in &self.runs[first..] {
+            let min = point(left, y);
+            if min.y > rect.bottom() {
+                break;
+            }
+            let area = Rect::from_min_max(min, point(right, y + 1));
+            if rect.intersects(area) {
+                painter.rect_filled(area, 0., theme::ACCENT.gamma_multiply(0.4));
+            }
+        }
+        let label = locale::format_ctx(
+            ui.ctx(),
+            "{count} cells to fill",
+            &[("count", &self.count.to_string())],
+        );
+        let text = painter.layout_no_wrap(label, theme::TextRole::StrongBody.font(), theme::ACCENT);
+        let pos = rect.left_top() + egui::vec2(20., 18.);
+        painter.rect_filled(
+            Rect::from_min_size(pos, text.size()).expand(7.),
+            3.,
+            theme::DARK,
+        );
+        painter.galley(pos, text, theme::ACCENT);
+    }
+}
+
+fn entity_title(project: &Project, entity: &Value) -> String {
+    let mut title = text(entity, "__identifier", "").to_owned();
+    let fields = canvas::values(&entity["fieldInstances"]);
+    // Prefer the enum used for the instance's icon, regardless of its name.
+    let kind = canvas::values(search::entity_field_defs(project, entity))
         .iter()
-        .find(|f| f["__identifier"] == "gid")?["__value"]
-        .as_str()
-        .filter(|s| !s.is_empty())
+        .filter(|def| def["editorDisplayMode"] == "EntityTile")
+        .find_map(|def| {
+            fields
+                .iter()
+                .find(|f| f["defUid"] == def["uid"])
+                .and_then(search::enum_value)
+        })
+        .or_else(|| fields.iter().find_map(search::enum_value));
+    if let Some(kind) = kind {
+        title.push_str(&format!(" · {kind}"));
+    }
+    title
 }
 
 fn label(ctx: &egui::Context, text: &str) -> String {
@@ -159,7 +298,7 @@ fn cell_at(
 
 impl EditorApp {
     pub(super) fn canvas_menu(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         key: LevelKey,
         world: [f32; 2],
@@ -172,8 +311,16 @@ impl EditorApp {
         let cell = cell_at(project, key, self.layer, &self.viewport, local).1;
         let mut hits = Vec::new();
         let mut interiors = Vec::new();
-        let mut layers = if self.layer_locked(key, self.layer) {
-            Vec::new()
+        let locked = self.layer_locked(key, self.layer);
+        let mut layers = if locked {
+            // Only the active, visible entity layer can be inspected through a lock.
+            // Keep normal picking, selection and paint tools locked.
+            project
+                .layer(key, self.layer)
+                .filter(|l| l["__type"] == "Entities" && self.canvas_layer_visible(key, self.layer))
+                .map(|_| self.layer)
+                .into_iter()
+                .collect()
         } else {
             self.pick_layers(key, self.single_layer)
         };
@@ -197,7 +344,8 @@ impl EditorApp {
             interiors[inner_start..].reverse();
         }
         let in_selection = self.selection_contains_world(local);
-        let selection = in_selection
+        let selection = !locked
+            && in_selection
             && self
                 .selection_group
                 .as_ref()
@@ -233,6 +381,7 @@ impl EditorApp {
         let sub = |name, children| Row::submenu(label(ctx, name), children);
         let mut rows = Vec::new();
         let mut links = Vec::new();
+        let mut heading = None;
         if hits.len() > 1 || (target.is_none() && !hits.is_empty()) {
             let options = hits
                 .iter()
@@ -250,9 +399,7 @@ impl EditorApp {
                     item.detail = Some(match hit.element {
                         Element::Entity(index) => {
                             let entity = &layer["entityInstances"][index];
-                            let id = gid(entity).unwrap_or_else(|| {
-                                text(entity, "iid", "").split('-').next().unwrap_or("")
-                            });
+                            let id = text(entity, "iid", "").split('-').next().unwrap_or("");
                             format!("{layer_name} · {id}")
                         }
                         _ => format!("{layer_name} · {}, {}", hit.cell[0], hit.cell[1]),
@@ -270,12 +417,29 @@ impl EditorApp {
             match hit.element {
                 Element::Entity(index) | Element::Point { entity: index, .. } => {
                     let e = &layer["entityInstances"][index];
-                    let mut edit = row("Edit properties", Select(0))
-                        .hint(current)
-                        .icon(egui::include_image!("../../assets/icons/edit.svg"));
-                    edit.detail = Some(text(e, "__identifier", "").to_owned());
+                    heading = Some(entity_title(project, e));
+                    let mut edit = row(
+                        if locked {
+                            "View properties"
+                        } else {
+                            "Edit properties"
+                        },
+                        Select(0),
+                    )
+                    .hint(current)
+                    .icon(egui::include_image!("../../assets/icons/edit.svg"));
+                    if locked {
+                        edit.detail = Some(label(ctx, "Layer locked"));
+                    }
                     rows.push(edit);
-                    rows.push(references::menu(ctx, project, key, e, &mut links));
+                    rows.push(references::menu(
+                        ctx,
+                        project,
+                        &mut self.reference_index,
+                        key,
+                        e,
+                        &mut links,
+                    ));
                     let all = locale::format_ctx(
                         ctx,
                         "All {name} instances",
@@ -294,17 +458,16 @@ impl EditorApp {
                         sub("Find similar", similar)
                             .icon(egui::include_image!("../../assets/icons/search.svg")),
                     );
-                    if matches!(hit.element, Element::Entity(_)) {
+                    if !locked && matches!(hit.element, Element::Entity(_)) {
                         rows.push(
                             row("Use as brush", Brush)
                                 .icon(egui::include_image!("../../assets/icons/pick.svg")),
                         );
                     }
-                    rows.push(row("Edit entity definition", Definition));
-                    let mut identifiers = vec![row("Entity name", Name), Row::new("IID", Iid)];
-                    if gid(e).is_some() {
-                        identifiers.push(Row::new("gid", Gid));
+                    if !locked {
+                        rows.push(row("Edit entity definition", Definition));
                     }
+                    let identifiers = vec![row("Entity name", Name), Row::new("IID", Iid)];
                     rows.push(sub("Copy identifier", identifiers));
                 }
                 Element::Grid => {
@@ -336,8 +499,9 @@ impl EditorApp {
             .selection_group
             .as_ref()
             .is_some_and(|g| g["elementCount"] == 0);
-        if (selection && !empty)
-            || target.is_some_and(|hit| in_selection || hit.element != Element::Grid)
+        if !locked
+            && ((selection && !empty)
+                || target.is_some_and(|hit| in_selection || hit.element != Element::Grid))
         {
             let modifier = chrome::shortcut_label("CTRL", cfg!(target_os = "macos"));
             let names = if selection {
@@ -465,9 +629,11 @@ impl EditorApp {
             hits,
             target,
             selection,
-            menu: Menu::new(rows),
+            menu: Menu::new(rows).with_heading(0, heading.as_deref()),
             links,
             hover: None,
+            hovering_fill: false,
+            fill_preview: Default::default(),
         }
     }
 
@@ -556,6 +722,18 @@ impl EditorApp {
             cell,
             element,
         } = hit;
+        if inspect
+            && layer == self.layer
+            && self.layer_locked(key, layer)
+            && self.canvas_layer_visible(key, layer)
+            && let Element::Entity(index) | Element::Point { entity: index, .. } = element
+        {
+            self.clear_canvas_target();
+            self.entity_index = Some(index);
+            self.panel = Some(Panel::Entity);
+            self.bleep_selected_element(key, layer, cell, element);
+            return true;
+        }
         if !self.layer_editable(key, layer) || (self.single_layer && layer != self.layer) {
             return false;
         }
@@ -597,13 +775,33 @@ impl EditorApp {
         let Some(project) = self.project.as_ref() else {
             return;
         };
+        if self.layer_locked(key, self.layer)
+            && !matches!(
+                action,
+                Layer(..)
+                    | Select(_)
+                    | Follow(_)
+                    | FindSimilar(_)
+                    | Name
+                    | Iid
+                    | GridPosition
+                    | LevelPosition
+                    | WorldPosition
+                    | Play
+                    | Deselect
+                    | Level
+                    | Rules(_)
+            )
+        {
+            self.report_locked_layer();
+            return;
+        }
         let target = menu
             .target
-            .filter(|hit| hit.layer == self.layer && self.layer_editable(key, hit.layer));
+            .filter(|hit| hit.layer == self.layer && self.canvas_layer_visible(key, hit.layer));
         let copy_xy = |[x, y]: [i32; 2]| ctx.copy_text(format!("{x}, {y}"));
         match action {
             Layer(index, action) => self.run_layer_action(ctx, key, index, action),
-            Fill | SelectLayer if self.layer_locked(key, self.layer) => self.report_locked_layer(),
             Fill | SelectLayer | Paste if !self.layer_editable(key, self.layer) => return,
             Place(index, _) if index != self.layer || !self.layer_editable(key, index) => return,
             Play => self.request_playtest_at(ctx, Some(menu.level)),
@@ -621,7 +819,7 @@ impl EditorApp {
                 }
             }
             CreateArea(layer, uid) => self.create_selected_area(ctx, key, layer, uid),
-            Name | Iid | Gid | Definition | FindSimilar(_) => {
+            Name | Iid | Definition | FindSimilar(_) => {
                 let Some(Hit {
                     layer,
                     element: Element::Entity(index) | Element::Point { entity: index, .. },
@@ -644,11 +842,6 @@ impl EditorApp {
                     }
                     Name => ctx.copy_text(text(e, "__identifier", "").to_owned()),
                     Iid => ctx.copy_text(text(e, "iid", "").to_owned()),
-                    Gid => {
-                        if let Some(value) = gid(e) {
-                            ctx.copy_text(value.into());
-                        }
-                    }
                     _ => {
                         self.definition_uid = e["defUid"].as_i64();
                         self.show_panel(Some(Panel::Entities));
@@ -752,8 +945,7 @@ impl EditorApp {
             .unwrap()
             .refresh_selection_group_geometry(key, group, &self.selection_geometries(key));
         match result {
-            Ok(mut stamp) => {
-                selection_tools::clear_duplicate_ids(&mut stamp);
+            Ok(stamp) => {
                 self.clear_canvas_target();
                 self.stamp = Some(stamp);
             }

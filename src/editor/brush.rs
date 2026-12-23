@@ -3,6 +3,13 @@ use ldtk_core::TilePaint;
 
 pub(super) const ASYNC_RENDER_DELAY: f64 = 0.25;
 
+enum FillPlan {
+    Grid(Vec<[i32; 2]>),
+    EraseTiles(Vec<[i32; 2]>),
+    Random(Vec<[i32; 2]>, i32, Vec<i32>),
+    Tiles(Vec<([i32; 2], [i32; 2])>),
+}
+
 pub(super) struct EntityRenderSnapshot {
     level: LevelKey,
     layer_uid: i64,
@@ -863,13 +870,11 @@ impl EditorApp {
         cells
     }
 
-    pub(super) fn fill(&mut self, start: [i32; 2], erase: bool) {
-        let Some(layer) = self
-            .selected
-            .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
-        else {
-            return;
-        };
+    // Preview and paint resolve the same cells, including holes in a tile stamp.
+    // Random tile IDs are sampled only when the user actually paints.
+    fn plan_fill(&self, start: [i32; 2], erase: bool) -> Option<FillPlan> {
+        let project = self.project.as_ref()?;
+        let layer = project.layer(self.selected?, self.layer)?;
         let kind = text(layer, "__type", "");
         if kind == "IntGrid" {
             let width = number(layer, "__cWid", 0.) as i32;
@@ -880,53 +885,38 @@ impl EditorApp {
                 && layer["intGridCsv"][(start[0] + start[1] * width) as usize]
                     == if erase { 0 } else { self.int_value }
             {
-                return;
+                return None;
             }
         }
         let cells = Self::matching_cells(layer, start, true);
         if cells.is_empty() {
-            return;
+            return None;
         }
-        if kind == "Tiles" && erase {
-            if let Err(error) = self.erase_tile_region(&cells, false) {
-                self.status = error.to_string();
-                self.status_error = true;
-            }
-        } else if kind == "IntGrid" {
-            self.paint_cells(&cells, erase);
-        } else {
-            // Source bucket fill repeats the rectangular stamp relative to the clicked cell.
-            let Some(layer) = self
-                .selected
-                .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
-            else {
-                return;
-            };
-            let Some(def) = layer["__tilesetDefUid"]
-                .as_i64()
-                .and_then(|uid| self.project.as_ref()?.tileset(uid))
-            else {
-                return;
-            };
-            let columns = number(def, "__cWid", 1.0).max(1.0) as i32;
-            let ids = self.selected_tile_ids_for(def["uid"].as_i64().unwrap_or(-1));
-            if self.random_tiles {
-                self.paint_random_tile_region(cells, columns, &ids);
-                return;
-            }
-            let scale = layer["__tilesetDefUid"]
-                .as_i64()
-                .and_then(|uid| self.project.as_ref()?.tileset(uid))
-                .map(|d| {
-                    (number(d, "tileGridSize", 16.0) / number(layer, "__gridSize", 16.0))
-                        .round()
-                        .max(1.0) as i32
-                })
-                .unwrap_or(1);
-            let left = cells.iter().map(|p| p[0]).min().unwrap_or(start[0]);
-            let top = cells.iter().map(|p| p[1]).min().unwrap_or(start[1]);
-            let tile = self.tile_rect;
-            self.paint_tile_region(cells.into_iter().filter_map(|cell| {
+        if kind == "IntGrid" {
+            return Some(FillPlan::Grid(cells));
+        }
+        if erase {
+            return Some(FillPlan::EraseTiles(cells));
+        }
+        let uid = layer["__tilesetDefUid"].as_i64()?;
+        let def = project.tileset(uid)?;
+        let columns = number(def, "__cWid", 1.).max(1.) as i32;
+        let ids = self.selected_tile_ids_for(uid);
+        if ids.is_empty() {
+            return None;
+        }
+        if self.random_tiles {
+            return Some(FillPlan::Random(cells, columns, ids));
+        }
+        let scale = (number(def, "tileGridSize", 16.) / number(layer, "__gridSize", 16.))
+            .round()
+            .max(1.) as i32;
+        let left = cells.iter().map(|p| p[0]).min().unwrap_or(start[0]);
+        let top = cells.iter().map(|p| p[1]).min().unwrap_or(start[1]);
+        let tile = self.tile_rect;
+        let tiles = cells
+            .into_iter()
+            .filter_map(|cell| {
                 let dx = cell[0] - left;
                 let dy = cell[1] - top;
                 if dx.rem_euclid(scale) != 0 || dy.rem_euclid(scale) != 0 {
@@ -938,7 +928,33 @@ impl EditorApp {
                 ];
                 ids.contains(&(src[0] + src[1] * columns))
                     .then_some((cell, src))
-            }));
+            })
+            .collect();
+        Some(FillPlan::Tiles(tiles))
+    }
+
+    pub(super) fn fill_preview_cells(&self, start: [i32; 2]) -> Vec<[i32; 2]> {
+        match self.plan_fill(start, false) {
+            Some(FillPlan::Grid(cells) | FillPlan::Random(cells, ..)) => cells,
+            Some(FillPlan::Tiles(tiles)) => tiles.into_iter().map(|(cell, _)| cell).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn fill(&mut self, start: [i32; 2], erase: bool) {
+        match self.plan_fill(start, erase) {
+            Some(FillPlan::Grid(cells)) => self.paint_cells(&cells, erase),
+            Some(FillPlan::EraseTiles(cells)) => {
+                if let Err(error) = self.erase_tile_region(&cells, false) {
+                    self.status = error.to_string();
+                    self.status_error = true;
+                }
+            }
+            Some(FillPlan::Random(cells, columns, ids)) => {
+                self.paint_random_tile_region(cells, columns, &ids)
+            }
+            Some(FillPlan::Tiles(tiles)) => self.paint_tile_region(tiles),
+            None => {}
         }
     }
 }
@@ -961,6 +977,20 @@ mod tests {
         app.assets.embedded(&egui::Context::default());
         let key = app.selected.unwrap();
         (app, key)
+    }
+
+    #[test]
+    fn fill_preview_respects_sparse_stamps_and_does_not_advance_randomness() {
+        let (mut app, _) = sparse_editor();
+        app.random_tiles = false;
+        let cells = app.fill_preview_cells([0, 0]);
+        assert!(cells.contains(&[0, 0]) && cells.contains(&[2, 0]));
+        assert!(!cells.iter().any(|p| p[0] % 3 == 1));
+        app.random_tiles = true;
+        let seed = app.random_state;
+        assert_eq!(app.fill_preview_cells([0, 0]).len(), 256);
+        assert_eq!(app.random_state, seed);
+        assert!(!app.dirty && !app.history.can_undo());
     }
 
     #[test]

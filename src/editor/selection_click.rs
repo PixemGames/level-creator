@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(entities[1]["px"], json!([72, 56]));
         assert_ne!(entities[0]["iid"], entities[1]["iid"]);
         assert_eq!(entities[0]["fieldInstances"][0]["__value"], "eve");
-        assert!(entities[1]["fieldInstances"][0]["__value"].is_null());
+        assert_eq!(entities[1]["fieldInstances"], entities[0]["fieldInstances"]);
         assert_eq!(app.panel, Some(Panel::Entity));
         assert_eq!(app.entity_index, Some(1));
 

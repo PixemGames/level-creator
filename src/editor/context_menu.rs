@@ -325,6 +325,18 @@ impl<A> Menu<A> {
         }
     }
 
+    pub fn allows(&self, action: A) -> bool
+    where
+        A: PartialEq,
+    {
+        !self.covered
+            && !self.busy
+            && self
+                .rows
+                .iter()
+                .any(|r| r.enabled && r.action.as_ref() == Some(&action))
+    }
+
     pub fn with_heading(mut self, at: usize, heading: Option<&str>) -> Self {
         self.heading = heading.map(|s| (at, s.to_owned()));
         self
@@ -504,13 +516,27 @@ impl<A: Copy> Menu<A> {
                 if let Some((at, heading)) = &self.heading
                     && *at == i
                 {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 33.), Sense::hover());
-                    ui.painter().rect_filled(rect, 0., theme::MEDIUM);
-                    ui.painter().text(
-                        rect.left_center() + egui::vec2(20., 0.),
-                        Align2::LEFT_CENTER,
-                        heading,
-                        title_font(),
+                    let (rect, header) =
+                        ui.allocate_exact_size(egui::vec2(width, 33.), Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 0., theme::MEDIUM);
+                    let text = egui::WidgetText::from(
+                        RichText::new(heading)
+                            .font(title_font())
+                            .color(Color32::WHITE),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        (width - 40.).max(1.),
+                        egui::TextStyle::Body,
+                    );
+                    if text.elided {
+                        header.on_hover_text(heading);
+                    }
+                    painter.galley(
+                        rect.left_center() + egui::vec2(20., -text.size().y * 0.5),
+                        text,
                         Color32::WHITE,
                     );
                 }

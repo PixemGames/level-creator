@@ -713,6 +713,8 @@
   "Lock layer": "锁定图层",
   "Unlock layer": "解锁图层",
   "Layer locked": "图层已锁定",
+  "View properties": "查看属性",
+  "{count} cells to fill": "将填充 {count} 格",
   "Show only this layer": "仅显示此图层",
   "Show all layers": "显示所有图层",
   "Toggle visibility": "切换可见性",

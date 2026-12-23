@@ -359,6 +359,9 @@ impl EditorApp {
         let group = self.selection_group.take().or_else(|| {
             let (project, key, entity) =
                 (self.project.as_ref()?, self.selected?, self.entity_index?);
+            if self.layer_locked(key, self.layer) {
+                return None;
+            }
             project.layer(key, self.layer)?["entityInstances"].get(entity)?;
             self.element_selection_group(
                 project,
@@ -889,7 +892,6 @@ impl EditorApp {
             return;
         }
         if world_form_dialog::is_open(ctx)
-            || self.world_context.no_room
             || self.world_context.partition_active()
             || Self::definition_removal_open(ctx)
             || Self::backup_restore_open(ctx)

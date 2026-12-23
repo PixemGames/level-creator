@@ -75,6 +75,8 @@ mod point_tools;
 mod preview;
 #[path = "editor/project_dialogs.rs"]
 mod project_dialogs;
+#[path = "editor/reference_index.rs"]
+mod reference_index;
 #[path = "editor/resize_tools.rs"]
 mod resize_tools;
 #[path = "editor/resources.rs"]
@@ -282,6 +284,7 @@ pub struct EditorApp {
     assets: Assets,
     hidden: HashSet<i64>,
     locked_layers: HashSet<String>,
+    reference_index: reference_index::ReferenceIndex,
     layer_visibility_press: Option<visibility::LayerVisibilityPress>,
     layer_context_menu: Option<(i64, egui::Pos2)>,
     world: bool,
@@ -539,6 +542,7 @@ impl EditorApp {
             assets: Assets::default(),
             hidden: HashSet::new(),
             locked_layers: HashSet::new(),
+            reference_index: Default::default(),
             layer_visibility_press: None,
             layer_context_menu: None,
             world: false,
@@ -809,6 +813,7 @@ impl EditorApp {
         self.atlas_remaps.clear();
         self.hidden.clear();
         self.locked_layers.clear();
+        self.reference_index = Default::default();
         self.cut_pending = false;
         self.dirty = false;
         self.clear_stroke_controls();

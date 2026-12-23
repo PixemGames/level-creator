@@ -251,29 +251,45 @@ impl EditorApp {
             return;
         }
         let show_all = self.only_visible_layer(key, index);
-        for i in self.other_layers(key, index) {
-            self.set_layer_visibility(key, i, show_all);
-        }
-        self.set_layer_visibility(key, index, true);
+        let changes = self
+            .other_layers(key, index)
+            .map(|i| (i, show_all))
+            .chain([(index, true)]);
+        self.apply_visibility(key, changes);
     }
 
     fn set_layer_visibility(&mut self, key: LevelKey, index: usize, visible: bool) {
-        if self.layer_visible(key, index) == visible {
+        self.apply_visibility(key, [(index, visible)]);
+    }
+
+    fn apply_visibility(
+        &mut self,
+        key: LevelKey,
+        changes: impl IntoIterator<Item = (usize, bool)>,
+    ) {
+        let changes: Vec<_> = changes
+            .into_iter()
+            .filter(|&(i, visible)| self.layer_visible(key, i) != visible)
+            .collect();
+        if changes.is_empty() {
             return;
         }
-        if let Some(project) = &mut self.project
-            && project.layer(key, index).is_some()
-        {
-            self.history.begin_layer_visibility(project, key, index);
-            let layer = project.layer_mut(key, index).unwrap();
-            layer["visible"] = visible.into();
-            self.hidden
-                .remove(&layer["layerDefUid"].as_i64().unwrap_or(-1));
-            self.history.commit(project);
-            self.dirty = true;
-            if let Some(ctx) = &self.repaint {
-                ctx.request_repaint();
+        let Some(project) = &mut self.project else {
+            return;
+        };
+        self.history
+            .begin_layers_visibility(project, key, changes.iter().map(|&(i, _)| i));
+        for (index, visible) in changes {
+            if let Some(layer) = project.layer_mut(key, index) {
+                layer["visible"] = visible.into();
+                self.hidden
+                    .remove(&layer["layerDefUid"].as_i64().unwrap_or(-1));
             }
+        }
+        self.history.commit(project);
+        self.dirty = true;
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
         }
     }
 
@@ -479,6 +495,35 @@ mod tests {
                 &serde_json::json!(1)
             )
         );
+    }
+
+    #[test]
+    fn solo_and_show_all_each_restore_the_exact_visibility_mix_in_one_step() {
+        let mut p = Project::new();
+        for label in ["Actors", "Terrain", "Background", "Decoration"] {
+            p.add_layer(label, "IntGrid", 16).unwrap();
+        }
+        let key = p.level_keys()[0];
+        p.layer_mut(key, 2).unwrap()["visible"] = false.into();
+        let mut app = EditorApp::empty();
+        app.set_project(p);
+        let visible =
+            |app: &EditorApp| std::array::from_fn::<_, 4, _>(|i| app.layer_visible(key, i));
+        let original = visible(&app);
+        app.toggle_layer_visibility(key, 1, true);
+        let solo = [false, true, false, false];
+        assert_eq!(visible(&app), solo);
+        app.toggle_layer_visibility(key, 1, true);
+        assert_eq!(visible(&app), [true; 4]);
+        for (redo, expected) in [
+            (false, solo),
+            (false, original),
+            (true, solo),
+            (true, [true; 4]),
+        ] {
+            app.undo_action(redo);
+            assert_eq!(visible(&app), expected);
+        }
     }
 
     #[test]

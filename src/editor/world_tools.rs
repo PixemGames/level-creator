@@ -129,9 +129,6 @@ pub(super) fn duplicate_world_level(
     let linear = linear_world_axis(project, copy).is_some();
     let level = project.level_mut(copy).unwrap();
     level["useAutoIdentifier"] = auto;
-    for layer in level["layerInstances"].as_array_mut().into_iter().flatten() {
-        selection_tools::clear_layer_gids(layer);
-    }
     if linear {
         level["worldX"] = json!(-1);
         level["worldY"] = json!(-1);
