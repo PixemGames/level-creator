@@ -1,6 +1,123 @@
 use super::*;
 use serde_json::json;
 
+// A named instance owns its string gid. References and prototype fields are
+// handled independently by the LDtk selection and duplication code.
+fn clear_gid(entity: &mut Value) {
+    for field in entity
+        .get_mut("fieldInstances")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if field["__identifier"] == "gid" && field["__type"] == "String" {
+            field["__value"] = Value::Null;
+            field["realEditorValues"] = json!([]);
+        }
+    }
+}
+
+pub(super) fn clear_layer_gids(layer: &mut Value) {
+    for e in layer
+        .get_mut("entityInstances")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        clear_gid(e);
+    }
+}
+
+pub(super) fn clear_duplicate_ids(value: &mut Value) {
+    if value["type"] == "SelectionGroup" {
+        for layer in value
+            .get_mut("layers")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(clip) = layer.get_mut("clipboard") {
+                clear_layer_gids(clip);
+            }
+        }
+    } else {
+        clear_layer_gids(value);
+    }
+}
+
+pub(super) fn group_entity_ids(group: &Value) -> HashSet<&str> {
+    canvas::values(&group["layers"])
+        .iter()
+        .flat_map(|l| canvas::values(&l["clipboard"]["entityInstances"]))
+        .filter_map(|e| e["iid"].as_str())
+        .collect()
+}
+
+// At a placement limit a copy-drag can move the original instead. Only clean
+// up instances which the operation actually created, including the new selection.
+pub(super) fn clear_drag_copy_gids(
+    p: &mut Project,
+    key: LevelKey,
+    before: &Value,
+    after: &mut Value,
+) {
+    let originals = group_entity_ids(before);
+    if originals.is_empty() {
+        return;
+    }
+    for entry in after["layers"].as_array_mut().into_iter().flatten() {
+        let mut created = HashSet::new();
+        for e in entry["clipboard"]["entityInstances"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = e["iid"].as_str()
+                && !originals.contains(id)
+            {
+                created.insert(id.to_owned());
+                clear_gid(e);
+            }
+        }
+        if created.is_empty() {
+            continue;
+        }
+        if let Some(level) = p.level_mut(key)
+            && let Some(layer) = level["layerInstances"].as_array_mut().and_then(|layers| {
+                layers
+                    .iter_mut()
+                    .find(|l| l["layerDefUid"] == entry["layerDefUid"])
+            })
+        {
+            for e in layer["entityInstances"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                if e["iid"].as_str().is_some_and(|id| created.contains(id)) {
+                    clear_gid(e);
+                }
+            }
+        }
+    }
+}
+
+// Marquees contain records for empty layers too. Only actual contents
+// identify destination layers, including for the blank cells around them.
+pub(super) fn group_writes_layer(group: &Value, layer: &Value) -> bool {
+    canvas::values(&group["layers"]).iter().any(|entry| {
+        entry["layerDefUid"] == layer["layerDefUid"]
+            && [
+                &entry["cellMask"],
+                &entry["points"],
+                &entry["clipboard"]["gridTiles"],
+                &entry["clipboard"]["entityInstances"],
+            ]
+            .into_iter()
+            .any(|items| !canvas::values(items).is_empty())
+    })
+}
+
 pub(super) fn selection_drag_started(ctx: &egui::Context, press: egui::Pos2) -> bool {
     let page = |point: egui::Pos2| egui::pos2(point.x.trunc(), point.y.trunc());
     let press = page(press);
@@ -32,6 +149,18 @@ impl EditorApp {
             let visible=self.layer_editable(key,index)&&(!self.single_layer||index==self.layer);
             json!({"layerDefUid":layer["layerDefUid"],"origin":origin,"scale":unit[0]-origin[0],"visible":visible})
         }).collect::<Vec<_>>())
+    }
+
+    pub(super) fn destination_geometries(&self, key: LevelKey, group: &Value) -> Value {
+        let mut geometries = self.selection_geometries(key);
+        if group["emptySpace"] == true {
+            for geo in geometries.as_array_mut().into_iter().flatten() {
+                if !group_writes_layer(group, geo) {
+                    geo["visible"] = false.into();
+                }
+            }
+        }
+        geometries
     }
 
     fn selection_smart_layer(&self) -> Option<(LevelKey, usize, f32, f32)> {
@@ -222,19 +351,7 @@ impl EditorApp {
                 layer["iid"]
                     .as_str()
                     .is_some_and(|iid| self.locked_layers.contains(iid))
-                    && canvas::values(&group["layers"]).iter().any(|entry| {
-                        // Marquees also store empty layer records. Blank destination
-                        // cells are protected separately by selection_geometries.
-                        entry["layerDefUid"] == layer["layerDefUid"]
-                            && [
-                                &entry["cellMask"],
-                                &entry["points"],
-                                &entry["clipboard"]["gridTiles"],
-                                &entry["clipboard"]["entityInstances"],
-                            ]
-                            .into_iter()
-                            .any(|items| !canvas::values(items).is_empty())
-                    })
+                    && group_writes_layer(group, layer)
             })
     }
 
@@ -530,7 +647,11 @@ impl EditorApp {
                     .ok()
             })
         };
-        if let Some(value) = result {
+        if let Some(mut value) = result {
+            self.cut_pending = cut && !group_entity_ids(&value).is_empty();
+            if !cut {
+                clear_duplicate_ids(&mut value);
+            }
             ctx.copy_text(value.to_string());
             self.clipboard = Some(value);
             if cut {
@@ -555,12 +676,18 @@ impl EditorApp {
         let Some(key) = self.selected else {
             return;
         };
-        let Some(value) = self.stamp.clone().or_else(|| self.clipboard.clone()) else {
+        let Some(mut value) = self.stamp.clone().or_else(|| self.clipboard.clone()) else {
             return;
         };
         if self.layer_locked(key, self.layer) || self.group_touches_locked_layer(key, &value) {
             self.report_locked_layer();
             return;
+        }
+        // Never trust a cut flag from the OS clipboard. Only the first successful
+        // paste of the editor's current cut may reuse instance identities.
+        let cut = self.cut_pending && self.clipboard.as_ref() == Some(&value);
+        if !cut {
+            clear_duplicate_ids(&mut value);
         }
         let index = self.layer;
         let flips = self.flips;
@@ -578,22 +705,30 @@ impl EditorApp {
             [cell[0] as f32 * grid as f32, cell[1] as f32 * grid as f32],
         )
         .map(f64::from);
-        let geometries = self.selection_geometries(key);
+        let geometries = self.destination_geometries(key, &value);
         let result = self.edit_level_marked("Selection pasted", key, |p, history| {
             if value["type"] == "SelectionGroup" {
-                p.paste_selection_group_with_geometry(
-                    key,
-                    &value,
-                    origin,
-                    &geometries,
-                    false,
-                    false,
-                    stack,
-                )
-                .map(|group| {
-                    bleep::mark_group(history, p, key, &group, true);
-                    Some(group)
-                })
+                let group = if cut {
+                    p.paste_cut_selection_group_with_geometry(
+                        key,
+                        &value,
+                        origin,
+                        &geometries,
+                        stack,
+                    )?
+                } else {
+                    p.paste_selection_group_with_geometry(
+                        key,
+                        &value,
+                        origin,
+                        &geometries,
+                        false,
+                        false,
+                        stack,
+                    )?
+                };
+                bleep::mark_group(history, p, key, &group, true);
+                Ok(Some(group))
             } else {
                 p.paste_region(
                     key,
@@ -610,6 +745,9 @@ impl EditorApp {
             }
         });
         if let Some(Some(group)) = result {
+            if cut {
+                self.cut_pending = false;
+            }
             self.set_selection_group(group);
         }
     }

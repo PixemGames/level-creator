@@ -769,6 +769,40 @@ impl Action {
             self.restore(p, undo, true);
             return Ok(());
         }
+        // Level timelines are independent. A cut pasted elsewhere must be
+        // undone at its destination before its source can restore the same IID.
+        let restoring: HashSet<_> = self
+            .changes
+            .iter()
+            .filter_map(|change| {
+                let [.., Segment::Key(list), Segment::Item(key, id)] = change.path.as_slice()
+                else {
+                    return None;
+                };
+                let removed = if undo { &change.after } else { &change.before };
+                if list != "entityInstances" || key != "iid" || removed.is_some() {
+                    return None;
+                }
+                id.as_str()
+            })
+            .collect();
+        if !restoring.is_empty()
+            && p.iter_entities().any(|m| {
+                m.level != key
+                    && m.entity["iid"]
+                        .as_str()
+                        .is_some_and(|id| restoring.contains(id))
+            })
+        {
+            return Err(crate::Error::Invalid(
+                if undo {
+                    "Undo the paste in the destination level first."
+                } else {
+                    "Redo the cut in the source level first."
+                }
+                .into(),
+            ));
+        }
         let translation = self.changes.iter().all(|change| {
             let path = match change.path.as_slice() {
                 [Segment::Key(worlds), Segment::Item(_, _), rest @ ..] if worlds == "worlds" => {
@@ -1336,44 +1370,37 @@ impl History {
     }
     /// Undo the selected level's latest edit even when another level was edited later.
     pub fn undo_level(&mut self, p: &mut Project, key: LevelKey) -> bool {
-        let iid = p.level(key).and_then(|level| level["iid"].as_str());
-        let Some(index) = self
-            .undo
-            .iter()
-            .rposition(|a| a.level_iid.as_deref() == iid && iid.is_some())
-        else {
-            return false;
-        };
-        self.pending = None;
-        let action = self.undo.remove(index);
-        if action.restore_level(p, key, true).is_err() {
-            self.undo.insert(index, action);
-            return false;
-        }
-        action.reload_level_grid_presence(p);
-        self.mark_action_levels_modified(&action);
-        self.redo.push(action);
-        true
+        self.try_level_change(p, key, false).unwrap_or(false)
     }
     pub fn redo_level(&mut self, p: &mut Project, key: LevelKey) -> bool {
+        self.try_level_change(p, key, true).unwrap_or(false)
+    }
+    /// Return an error for a blocked change, leaving both timelines untouched.
+    pub fn try_level_change(
+        &mut self,
+        p: &mut Project,
+        key: LevelKey,
+        redo: bool,
+    ) -> crate::Result<bool> {
         let iid = p.level(key).and_then(|level| level["iid"].as_str());
-        let Some(index) = self
-            .redo
+        let timeline = if redo { &mut self.redo } else { &mut self.undo };
+        let Some(index) = timeline
             .iter()
             .rposition(|a| a.level_iid.as_deref() == iid && iid.is_some())
         else {
-            return false;
+            return Ok(false);
         };
         self.pending = None;
-        let action = self.redo.remove(index);
-        if action.restore_level(p, key, false).is_err() {
-            self.redo.insert(index, action);
-            return false;
-        }
+        timeline[index].restore_level(p, key, !redo)?;
+        let action = timeline.remove(index);
         action.reload_level_grid_presence(p);
         self.mark_action_levels_modified(&action);
-        self.undo.push(action);
-        true
+        if redo {
+            self.undo.push(action);
+        } else {
+            self.redo.push(action);
+        }
+        Ok(true)
     }
     /// Apply structural-event invalidation after finishing any active gesture.
     /// Current document contents and structural project undo/redo remain intact.

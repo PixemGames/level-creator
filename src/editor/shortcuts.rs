@@ -429,13 +429,32 @@ impl EditorApp {
             let before = project
                 .level(key)
                 .map(|l| [number(l, "worldX", 0.0), number(l, "worldY", 0.0)]);
-            let changed = if redo {
-                self.history.redo_level(project, key)
-            } else {
-                self.history.undo_level(project, key)
+            let changed = match self.history.try_level_change(project, key, redo) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    let message = match error {
+                        ldtk_core::Error::Invalid(message) => message,
+                        other => other.to_string(),
+                    };
+                    let ctx = self.repaint.clone().unwrap_or_default();
+                    self.notify_quick(locale::tr_ctx(&ctx, &message).into());
+                    return;
+                }
             };
             self.dirty |= changed;
             if changed {
+                // Undoing an unrelated edit must not turn a pending move into a copy.
+                if self.cut_pending
+                    && let Some(clip) = &self.clipboard
+                    && let Some(level) = project.level(key)
+                    && clip["levelIid"] == level["iid"]
+                {
+                    let ids = selection_tools::group_entity_ids(clip);
+                    self.cut_pending = !canvas::values(&level["layerInstances"])
+                        .iter()
+                        .flat_map(|l| canvas::values(&l["entityInstances"]))
+                        .any(|e| e["iid"].as_str().is_some_and(|id| ids.contains(id)));
+                }
                 self.point_pick = None;
                 self.async_paint = None;
                 feedback = bounds.map(|bounds| (key, bounds));
@@ -980,7 +999,11 @@ impl EditorApp {
                     if self.toolbar_panel_shortcut(key, modifiers) {
                         break;
                     }
-                    self.canvas_display_shortcut(key, modifiers);
+                    if self.canvas_display_shortcut(key, modifiers)
+                        && matches!(key, Key::A | Key::E | Key::H)
+                    {
+                        self.refresh_canvas_menu(ctx);
+                    }
                 }
             }
             return;
@@ -1005,6 +1028,7 @@ impl EditorApp {
                         if let Ok(value) = serde_json::from_str::<Value>(contents)
                             && value["gridSize"].is_number()
                         {
+                            self.cut_pending &= self.clipboard.as_ref() == Some(&value);
                             self.clipboard = Some(value);
                         }
                         self.start_paste();

@@ -1785,13 +1785,8 @@ mod tests {
         assert_eq!(app.project.as_ref().unwrap().json, before);
         click_at(&mut app, &ctx, Panel::World, pos);
         click(&mut app, &ctx, Panel::World, "CONFIRM");
-        let project = app.project.as_ref().unwrap();
-        assert_eq!(project.level_keys().len(), 2);
-        let level = project.level(app.selected.unwrap()).unwrap();
-        assert_eq!(
-            (level["worldX"].as_i64(), level["worldY"].as_i64()),
-            (Some(64), Some(64))
-        );
+        assert!(app.world_context.picking);
+        assert_eq!(app.project.as_ref().unwrap().json, before);
     }
     #[test]
     fn source_level_iid_copy_uses_clipboard_and_does_not_edit() {

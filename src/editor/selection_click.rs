@@ -574,7 +574,17 @@ mod tests {
         let mut project = Project::new();
         project.add_layer("Actors", "Entities", 16).unwrap();
         let uid = project.add_entity_def("Actor", 16, 16).unwrap();
+        let gid = project
+            .add_field_definition(Some(uid), "gid", "String", false)
+            .unwrap();
         project.add_entity(K, 0, uid, 40, 40).unwrap();
+        let iid = project.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        project
+            .set_field_editor_value(K, Some(&iid), gid, json!("eve"))
+            .unwrap();
         let mut app = app(project);
         app.grid = false;
         assert!(app.select_element_at([40., 40.], true, Some(egui::Pos2::ZERO)));
@@ -592,6 +602,8 @@ mod tests {
         assert_eq!(entities[0]["px"], json!([40, 40]));
         assert_eq!(entities[1]["px"], json!([72, 56]));
         assert_ne!(entities[0]["iid"], entities[1]["iid"]);
+        assert_eq!(entities[0]["fieldInstances"][0]["__value"], "eve");
+        assert!(entities[1]["fieldInstances"][0]["__value"].is_null());
         assert_eq!(app.panel, Some(Panel::Entity));
         assert_eq!(app.entity_index, Some(1));
 

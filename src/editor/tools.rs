@@ -9,7 +9,12 @@ pub(super) struct CameraDrag {
     previous: egui::Pos2,
 }
 
-pub(super) fn space_secondary_pressed(input: &egui::InputState) -> bool {
+// A press, mouse motion and modifier release may all arrive in one frame.
+// Resolve the gesture at the press so an Alt-click cannot become an erase.
+pub(super) fn context_press(input: &egui::InputState) -> Option<(egui::Pos2, egui::Modifiers)> {
+    if !input.pointer.secondary_pressed() {
+        return None;
+    }
     let mut space = input.key_down(Key::Space);
     for event in input.events.iter().rev() {
         match event {
@@ -22,12 +27,13 @@ pub(super) fn space_secondary_pressed(input: &egui::InputState) -> bool {
             egui::Event::PointerButton {
                 button: egui::PointerButton::Secondary,
                 pressed: true,
-                ..
-            } if space => return true,
+                pos,
+                modifiers,
+            } => return (!space).then_some((*pos, *modifiers)),
             _ => {}
         }
     }
-    false
+    None
 }
 
 pub(super) enum Gesture {
@@ -439,7 +445,7 @@ impl EditorApp {
                         self.finish_stroke();
                         return;
                     }
-                    let geometries = self.selection_geometries(key);
+                    let geometries = self.destination_geometries(key, &group);
                     let free_entities =
                         !self.grid && ldtk_core::selection_group_is_entity_only(&group);
                     let now = self
@@ -472,7 +478,12 @@ impl EditorApp {
                         free_entities,
                         now.map(|_| &mut rules),
                     ) {
-                        Ok((next, report)) => {
+                        Ok((mut next, report)) => {
+                            if copy {
+                                selection_tools::clear_drag_copy_gids(
+                                    project, key, &group, &mut next,
+                                );
+                            }
                             if self.panel == Some(Panel::Entity)
                                 && group["elementCount"] == 1
                                 && let Some(layer) = project.layer(key, self.layer)

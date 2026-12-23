@@ -51,13 +51,14 @@ pub(super) enum Command {
 
 pub(super) struct CanvasMenu {
     pub key: LevelKey,
+    layer: usize,
     level: [i32; 2],
     world: [i32; 2],
     cell: [i32; 2],
     hits: Vec<Hit>,
     target: Option<Hit>,
     selection: bool,
-    rows: Vec<Row<Command>>,
+    menu: Menu<Command>,
     links: Vec<references::Target>,
     hover: Option<Hit>,
 }
@@ -70,13 +71,11 @@ impl CanvasMenu {
         covered: bool,
         busy: bool,
     ) -> Outcome<Command> {
-        let result = Menu {
-            rows: &self.rows,
-            heading: None,
-            covered,
-            busy,
-        }
-        .popup(response, anchor, egui::Id::new("canvas-context-menu"));
+        self.menu.covered = covered;
+        self.menu.busy = busy;
+        let result = self
+            .menu
+            .popup(response, anchor, egui::Id::new("canvas-context-menu"));
         self.hover = match result.hovered {
             Some(Command::Select(i)) => self.hits.get(i).copied(),
             Some(Command::Follow(i)) => self.links.get(i).and_then(references::Target::preview),
@@ -210,10 +209,26 @@ impl EditorApp {
         {
             hits[..=i].rotate_right(1);
         }
-        let target = hits.first().copied().filter(|_| !selection);
+        // A hit on another layer is a candidate for explicit picking, never an
+        // implicit edit target, even if the current layer is empty here.
+        let target = hits
+            .first()
+            .copied()
+            .filter(|h| !selection && h.layer == self.layer);
         // Hollow zones are discoverable from inside, but never take a click
         // away from their contents or turn empty space into a delete target.
         hits.extend(interiors);
+        let current = project
+            .layer(key, self.layer)
+            .map_or("", |l| text(l, "__identifier", ""));
+        let destinations = |group: &Value| {
+            canvas::values(&project.level(key).unwrap()["layerInstances"])
+                .iter()
+                .filter(|layer| selection_tools::group_writes_layer(group, layer))
+                .map(|layer| text(layer, "__identifier", ""))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
         let row = |name, action| Row::translated(ctx, name, action);
         let sub = |name, children| Row::submenu(label(ctx, name), children);
         let mut rows = Vec::new();
@@ -256,6 +271,7 @@ impl EditorApp {
                 Element::Entity(index) | Element::Point { entity: index, .. } => {
                     let e = &layer["entityInstances"][index];
                     let mut edit = row("Edit properties", Select(0))
+                        .hint(current)
                         .icon(egui::include_image!("../../assets/icons/edit.svg"));
                     edit.detail = Some(text(e, "__identifier", "").to_owned());
                     rows.push(edit);
@@ -298,13 +314,15 @@ impl EditorApp {
                     rows.push(brush);
                     rows.push(row("Select contiguous area", SelectMatching(true)));
                     rows.push(row("Select matching cells", SelectMatching(false)));
-                    if hit.layer == self.layer {
-                        rows.push(row("Fill contiguous area", Fill));
-                    }
+                    rows.push(row("Fill contiguous area", Fill).hint(current));
                     if layer["__type"] == "Tiles" && layer["__tilesetDefUid"].is_i64() {
                         rows.push(row("Show in tileset", Atlas));
                     }
-                    rows.push(row("Clear cell", Clear).danger());
+                    rows.push(
+                        row("Clear cell", Clear)
+                            .hint(text(layer, "__identifier", ""))
+                            .danger(),
+                    );
                 }
             }
         }
@@ -318,25 +336,32 @@ impl EditorApp {
             .selection_group
             .as_ref()
             .is_some_and(|g| g["elementCount"] == 0);
-        if (in_selection && !empty) || target.is_some_and(|hit| hit.element != Element::Grid) {
+        if (selection && !empty)
+            || target.is_some_and(|hit| in_selection || hit.element != Element::Grid)
+        {
             let modifier = chrome::shortcut_label("CTRL", cfg!(target_os = "macos"));
-            rows.push(
-                row("Cut", Cut)
-                    .icon(egui::include_image!("../../assets/icons/cut.svg"))
-                    .hint(&format!("{modifier}+X")),
-            );
+            let names = if selection {
+                self.selection_group.as_ref().map(destinations)
+            } else {
+                Some(current.to_owned())
+            };
+            let mut cut = row("Cut", Cut)
+                .icon(egui::include_image!("../../assets/icons/cut.svg"))
+                .hint(&format!("{modifier}+X"));
+            cut.detail = names.clone();
+            rows.push(cut);
             rows.push(
                 row("Copy", Copy)
                     .icon(egui::include_image!("../../assets/icons/copy.svg"))
                     .hint(&format!("{modifier}+C")),
             );
             rows.push(row("Duplicate selection", Duplicate));
-            rows.push(
-                row("Delete", Delete)
-                    .icon(egui::include_image!("../../assets/icons/delete.svg"))
-                    .hint("Del")
-                    .danger(),
-            );
+            let mut delete = row("Delete", Delete)
+                .icon(egui::include_image!("../../assets/icons/delete.svg"))
+                .hint("Del")
+                .danger();
+            delete.detail = names;
+            rows.push(delete);
         }
         if in_selection {
             rows.push(row("Deselect", Deselect).hint("Esc"));
@@ -347,7 +372,7 @@ impl EditorApp {
         if !selection && target.is_none() {
             if let Some(layer) = active {
                 if matches!(layer["__type"].as_str(), Some("Tiles" | "IntGrid")) {
-                    rows.push(row("Fill contiguous area", Fill));
+                    rows.push(row("Fill contiguous area", Fill).hint(current));
                 }
                 if layer["__type"] != "AutoLayer" {
                     rows.push(row("Select all on current layer", SelectLayer));
@@ -359,11 +384,7 @@ impl EditorApp {
             );
         }
         if !selection && target.is_none_or(|h| h.element == Element::Grid) {
-            let index = if active.is_some_and(|l| l["__type"] == "AutoLayer") {
-                self.layer
-            } else {
-                target.map_or(self.layer, |hit| hit.layer)
-            };
+            let index = self.layer;
             if let Some(layer) = project.layer(key, index)
                 && let Some(def) = layer["layerDefUid"]
                     .as_i64()
@@ -375,13 +396,22 @@ impl EditorApp {
                         .icon(egui::include_image!("../../assets/icons/rule.svg")),
                 );
             }
-            if self.details {
-                self.place_rows(ctx, project, key, &layers, &mut rows);
+            if self.details && active.is_some_and(|l| l["__type"] == "Entities") {
+                self.place_rows(ctx, project, key, &mut rows);
             }
         }
         if active.is_some() && (self.clipboard.is_some() || (target.is_none() && !selection)) {
-            let mut paste =
-                row("Paste here", Paste).icon(egui::include_image!("../../assets/icons/paste.svg"));
+            let names = self
+                .clipboard
+                .as_ref()
+                .map(destinations)
+                .unwrap_or_default();
+            let mut paste = if !names.is_empty() && names != current {
+                sub("Paste here", vec![Row::new(names, Paste)])
+            } else {
+                row("Paste here", Paste).hint(current)
+            }
+            .icon(egui::include_image!("../../assets/icons/paste.svg"));
             paste.enabled = self
                 .clipboard
                 .as_ref()
@@ -428,13 +458,14 @@ impl EditorApp {
         }
         CanvasMenu {
             key,
+            layer: self.layer,
             world,
             level,
             cell,
             hits,
             target,
             selection,
-            rows,
+            menu: Menu::new(rows),
             links,
             hover: None,
         }
@@ -445,22 +476,9 @@ impl EditorApp {
         ctx: &egui::Context,
         project: &Project,
         key: LevelKey,
-        layers: &[usize],
         rows: &mut Vec<Row<Command>>,
     ) {
-        // If several entity layers exist use only the active one, never guess
-        // which inactive layer a new instance belongs to.
-        let mut candidates = layers.iter().copied().filter(|i| {
-            project
-                .layer(key, *i)
-                .is_some_and(|l| l["__type"] == "Entities")
-        });
-        let Some(index) = candidates.next() else {
-            return;
-        };
-        if index != self.layer && candidates.next().is_some() {
-            return;
-        }
+        let index = self.layer;
         let layer = project.layer(key, index).unwrap();
         let Some(def) = layer["layerDefUid"]
             .as_i64()
@@ -538,7 +556,7 @@ impl EditorApp {
             cell,
             element,
         } = hit;
-        if self.layer_locked(key, layer) {
+        if !self.layer_editable(key, layer) || (self.single_layer && layer != self.layer) {
             return false;
         }
         let result =
@@ -573,18 +591,21 @@ impl EditorApp {
     ) {
         use Command::*;
         let key = menu.key;
-        if self.selected != Some(key) || self.world || self.is_busy() {
+        if self.selected != Some(key) || self.layer != menu.layer || self.world || self.is_busy() {
             return;
         }
         let Some(project) = self.project.as_ref() else {
             return;
         };
-        let target = menu.target;
+        let target = menu
+            .target
+            .filter(|hit| hit.layer == self.layer && self.layer_editable(key, hit.layer));
         let copy_xy = |[x, y]: [i32; 2]| ctx.copy_text(format!("{x}, {y}"));
         match action {
             Layer(index, action) => self.run_layer_action(ctx, key, index, action),
             Fill | SelectLayer if self.layer_locked(key, self.layer) => self.report_locked_layer(),
-            Place(index, _) if self.layer_locked(key, index) => self.report_locked_layer(),
+            Fill | SelectLayer | Paste if !self.layer_editable(key, self.layer) => return,
+            Place(index, _) if index != self.layer || !self.layer_editable(key, index) => return,
             Play => self.request_playtest_at(ctx, Some(menu.level)),
             GridPosition => copy_xy(menu.cell),
             LevelPosition => copy_xy(menu.level),
@@ -732,7 +753,7 @@ impl EditorApp {
             .refresh_selection_group_geometry(key, group, &self.selection_geometries(key));
         match result {
             Ok(mut stamp) => {
-                clear_duplicate_ids(&mut stamp);
+                selection_tools::clear_duplicate_ids(&mut stamp);
                 self.clear_canvas_target();
                 self.stamp = Some(stamp);
             }
@@ -822,25 +843,6 @@ impl EditorApp {
             Err(error) => {
                 self.status = error.to_string();
                 self.status_error = true;
-            }
-        }
-    }
-}
-
-// New instances get fresh IIDs in the paste implementation. Do not copy a
-// named instance's optional business ID into every successive stamp.
-fn clear_duplicate_ids(group: &mut Value) {
-    for layer in group["layers"].as_array_mut().into_iter().flatten() {
-        for e in layer["clipboard"]["entityInstances"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            for field in e["fieldInstances"].as_array_mut().into_iter().flatten() {
-                if field["__identifier"] == "gid" && field["__type"] == "String" {
-                    field["__value"] = Value::Null;
-                    field["realEditorValues"] = json!([]);
-                }
             }
         }
     }

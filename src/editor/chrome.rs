@@ -1107,7 +1107,7 @@ impl EditorApp {
                     context_menu::Row::translated(ctx, name, action).icon(icon)
                 }),
         );
-        let menu = context_menu::Menu::new(&rows).modal(
+        let menu = context_menu::Menu::new(rows).modal(
             response,
             anchor,
             response.id.with("layer-context"),

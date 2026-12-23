@@ -339,6 +339,7 @@ pub struct EditorApp {
     mcp_server: Option<std::io::Result<crate::mcp::EditorServer>>,
     recent_entities: Vec<i64>,
     clipboard: Option<Value>,
+    cut_pending: bool,
     selection: Option<[i32; 4]>,
     stamp: Option<Value>,
     random_tiles: bool,
@@ -595,6 +596,7 @@ impl EditorApp {
             mcp_server: None,
             recent_entities: Vec::new(),
             clipboard: None,
+            cut_pending: false,
             selection: None,
             stamp: None,
             random_tiles: false,
@@ -807,6 +809,7 @@ impl EditorApp {
         self.atlas_remaps.clear();
         self.hidden.clear();
         self.locked_layers.clear();
+        self.cut_pending = false;
         self.dirty = false;
         self.clear_stroke_controls();
         self.picking_map_brush = false;

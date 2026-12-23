@@ -1,6 +1,7 @@
 //! Context menu style and action rows shared by canvas, sidebar and inspectors.
 use super::*;
 use egui::containers::menu::{MenuConfig, SubMenu};
+use std::cell::{Cell, Ref, RefCell};
 
 pub(in crate::app) fn context_menu_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::popup(style)
@@ -105,7 +106,7 @@ pub(super) struct Row<A> {
     action: Option<A>,
     icon: Option<egui::ImageSource<'static>>,
     hint: String,
-    children: Vec<Self>,
+    children: Option<Box<Menu<A>>>,
     danger: bool,
 }
 
@@ -118,7 +119,7 @@ impl<A> Row<A> {
             detail: None,
             icon: None,
             hint: String::new(),
-            children: Vec::new(),
+            children: None,
             danger: false,
         }
     }
@@ -134,8 +135,12 @@ impl<A> Row<A> {
             enabled: !children.is_empty(),
             detail: None,
             icon: None,
-            hint: "›".into(),
-            children,
+            hint: if children.is_empty() {
+                String::new()
+            } else {
+                "›".into()
+            },
+            children: (!children.is_empty()).then(|| Box::new(Menu::new(children))),
             danger: false,
         }
     }
@@ -153,6 +158,103 @@ impl<A> Row<A> {
     pub fn danger(mut self) -> Self {
         self.danger = true;
         self
+    }
+
+    fn hint_font(&self) -> FontId {
+        FontId::proportional(if self.action.is_none() { 20. } else { 12. })
+    }
+
+    fn paint_text(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        mut origin: egui::Pos2,
+        color: Color32,
+        fits_width: bool,
+    ) {
+        let rect = response.rect;
+        let painter = ui.painter_at(rect);
+        if self.detail.is_some() {
+            origin.y -= 8.;
+        }
+        // A layer name may be longer than the action. Keep the action readable
+        // and let the second line use the full width below shortcuts.
+        let available = (rect.right() - 20. - origin.x).max(1.);
+        let mut clipped = false;
+        let mut draw_text = |value: &str, font: FontId, ink, width: f32, y: f32, right: bool| {
+            let mut text = RichText::new(value).font(font).color(ink);
+            if !self.enabled {
+                text = text.italics();
+            }
+            let galley = egui::WidgetText::from(text).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                width.max(1.),
+                egui::TextStyle::Body,
+            );
+            clipped |= galley.elided;
+            let size = galley.size();
+            let x = if right {
+                origin.x + available - size.x
+            } else {
+                origin.x
+            };
+            painter.galley(egui::pos2(x, y - size.y / 2.), galley, ink);
+            size.x
+        };
+        let mut space = available;
+        if !self.hint.is_empty() {
+            let hint_width = draw_text(
+                &self.hint,
+                self.hint_font(),
+                color,
+                if fits_width {
+                    available
+                } else {
+                    (available * 0.45).max(18.)
+                },
+                origin.y,
+                true,
+            );
+            space -= hint_width + 15.;
+        }
+        draw_text(
+            &self.label,
+            FontId::proportional(13.333),
+            color,
+            space,
+            origin.y,
+            false,
+        );
+        if let Some(detail) = &self.detail {
+            let ink = if color == Color32::BLACK {
+                theme::DARK
+            } else if color == Color32::WHITE {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(147, 160, 190)
+            };
+            draw_text(
+                detail,
+                FontId::proportional(12.),
+                ink,
+                available,
+                origin.y + 16.5,
+                false,
+            );
+        }
+        if clipped && response.hovered() {
+            let mut full = self.label.clone();
+            if self.action.is_some() && !self.hint.is_empty() {
+                full.push_str("    ");
+                full.push_str(&self.hint);
+            }
+            if let Some(detail) = &self.detail {
+                full.push('\n');
+                full.push_str(detail);
+            }
+            response.clone().on_hover_text(full);
+        }
     }
 
     fn height(&self) -> f32 {
@@ -175,11 +277,34 @@ fn popup_frame(style: &egui::Style) -> egui::Frame {
     })
 }
 
-pub(super) struct Menu<'a, A> {
-    pub rows: &'a [Row<A>],
-    pub heading: Option<(usize, &'a str)>,
+// A canvas menu and its submenus own a fixed snapshot of their rows. Measure
+// each list only when it first opens, and again if the display scale changes.
+pub(super) struct Menu<A> {
+    rows: Vec<Row<A>>,
+    heading: Option<(usize, String)>,
+    layout: RefCell<Option<MenuLayout>>,
+    reset_scroll: Cell<bool>,
     pub covered: bool,
     pub busy: bool,
+}
+
+struct MenuLayout {
+    scale: f32,
+    size: Vec2,
+    icon_column: bool,
+    // Heights include group headings and separators. The last offset is the end.
+    offsets: Vec<f32>,
+}
+
+impl MenuLayout {
+    fn visible(&self, viewport: Rect) -> std::ops::Range<usize> {
+        let start = self
+            .offsets
+            .partition_point(|&y| y <= viewport.top())
+            .saturating_sub(1);
+        let end = self.offsets.partition_point(|&y| y < viewport.bottom());
+        start..end.min(self.offsets.len() - 1)
+    }
 }
 
 pub(super) struct Outcome<A> {
@@ -188,17 +313,38 @@ pub(super) struct Outcome<A> {
     pub open: bool,
 }
 
-impl<'a, A: Copy> Menu<'a, A> {
-    pub fn new(rows: &'a [Row<A>]) -> Self {
+impl<A> Menu<A> {
+    pub fn new(rows: Vec<Row<A>>) -> Self {
         Self {
             rows,
             heading: None,
+            layout: RefCell::default(),
+            reset_scroll: Cell::new(true),
             covered: false,
             busy: false,
         }
     }
 
-    fn size(&self, ctx: &egui::Context) -> Vec2 {
+    pub fn with_heading(mut self, at: usize, heading: Option<&str>) -> Self {
+        self.heading = heading.map(|s| (at, s.to_owned()));
+        self
+    }
+
+    fn layout(&self, ctx: &egui::Context) -> Ref<'_, MenuLayout> {
+        let scale = ctx.pixels_per_point();
+        if self
+            .layout
+            .borrow()
+            .as_ref()
+            .is_none_or(|m| m.scale != scale)
+        {
+            self.layout.replace(Some(self.measure(ctx, scale)));
+        }
+        Ref::map(self.layout.borrow(), |m| m.as_ref().unwrap())
+    }
+
+    fn measure(&self, ctx: &egui::Context, scale: f32) -> MenuLayout {
+        let icon_column = self.rows.iter().any(|row| row.icon.is_some());
         let width = ctx.fonts_mut(|fonts| {
             let mut measure = |s: &str, font: FontId| {
                 fonts
@@ -208,33 +354,44 @@ impl<'a, A: Copy> Menu<'a, A> {
             };
             let mut width = self
                 .heading
+                .as_ref()
                 .map_or(0., |(_, s)| measure(s, title_font()) + 40.);
-            for row in self.rows {
+            for row in &self.rows {
                 let mut text = measure(&row.label, FontId::proportional(13.333));
                 if !row.hint.is_empty() {
-                    text += 24. + measure(&row.hint, FontId::proportional(12.));
+                    text += 24. + measure(&row.hint, row.hint_font());
                 }
                 if let Some(detail) = &row.detail {
                     text = text.max(measure(detail, FontId::proportional(12.)));
                 }
-                width = width.max(text + if row.icon.is_some() { 70. } else { 40. });
+                width = width.max(text + if icon_column { 70. } else { 40. });
             }
             width
         });
-        let height = self
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(i, row)| row.height() + f32::from(self.separator(i)))
-            .sum::<f32>()
-            + if self.heading.is_some() { 33. } else { 0. };
-        egui::vec2(width.ceil(), height)
+        let mut height = 0.;
+        let mut offsets = Vec::with_capacity(self.rows.len() + 1);
+        for (i, row) in self.rows.iter().enumerate() {
+            offsets.push(height);
+            if self.heading.as_ref().is_some_and(|(at, _)| *at == i) {
+                height += 33.;
+            }
+            height += row.height() + f32::from(self.separator(i));
+        }
+        offsets.push(height);
+        MenuLayout {
+            scale,
+            icon_column,
+            size: egui::vec2(width.ceil(), height),
+            offsets,
+        }
     }
 
     fn separator(&self, i: usize) -> bool {
-        i > 0 && self.heading.is_none_or(|(at, _)| i != at)
+        i > 0 && self.heading.as_ref().is_none_or(|(at, _)| i != *at)
     }
+}
 
+impl<A: Copy> Menu<A> {
     fn position(ctx: &egui::Context, anchor: egui::Pos2, size: Vec2) -> egui::Pos2 {
         let screen = ctx.content_rect();
         let size = size.min((screen.size() - Vec2::splat(34.)).max(Vec2::splat(1.)));
@@ -264,8 +421,12 @@ impl<'a, A: Copy> Menu<'a, A> {
     // Canvas popups let the editor continue to handle shortcuts and search.
     pub fn modal(&self, response: &egui::Response, anchor: egui::Pos2, id: egui::Id) -> Outcome<A> {
         let ctx = &response.ctx;
-        let size = self.size(ctx);
+        let layout = self.layout(ctx);
+        let size = layout.size;
         let position = Self::position(ctx, anchor, size);
+        // The short sidebar menu is rebuilt by its owning layer on each frame.
+        self.reset_scroll
+            .set(response.secondary_clicked() || response.clicked());
         let menu = egui::Modal::new(id)
             .area(
                 egui::Area::new(id)
@@ -277,7 +438,7 @@ impl<'a, A: Copy> Menu<'a, A> {
             )
             .backdrop_color(Color32::TRANSPARENT)
             .frame(popup_frame(&ctx.style()))
-            .show(ctx, |ui| self.draw(ui, size));
+            .show(ctx, |ui| self.draw(ui, &layout));
         let closed = menu.should_close() || menu.backdrop_response.secondary_clicked();
         let mut result = menu.inner;
         result.open = !closed && result.chosen.is_none();
@@ -286,7 +447,8 @@ impl<'a, A: Copy> Menu<'a, A> {
 
     pub fn popup(&self, response: &egui::Response, anchor: egui::Pos2, id: egui::Id) -> Outcome<A> {
         let ctx = &response.ctx;
-        let size = self.size(ctx);
+        let layout = self.layout(ctx);
+        let size = layout.size;
         let position = Self::position(ctx, anchor, size);
         // Opening on press must consume the matching right-button release.
         let close = if self.covered
@@ -314,12 +476,13 @@ impl<'a, A: Copy> Menu<'a, A> {
             .frame(popup_frame(&ctx.style()))
             .open_bool(&mut open)
             .close_behavior(close)
-            .show(|ui| result = self.draw(ui, size));
+            .show(|ui| result = self.draw(ui, &layout));
         result.open = open && result.chosen.is_none();
         result
     }
 
-    fn draw(&self, ui: &mut egui::Ui, size: Vec2) -> Outcome<A> {
+    fn draw(&self, ui: &mut egui::Ui, layout: &MenuLayout) -> Outcome<A> {
+        let size = layout.size;
         let ctx = ui.ctx().clone();
         let max = (ctx.content_rect().size() - Vec2::splat(34.)).max(Vec2::splat(1.));
         let width = size.x.min(max.x);
@@ -335,10 +498,11 @@ impl<'a, A: Copy> Menu<'a, A> {
             hovered: None,
             open: true,
         };
-        let mut draw = |ui: &mut egui::Ui| {
-            for (i, row) in self.rows.iter().enumerate() {
-                if let Some((at, heading)) = self.heading
-                    && at == i
+        let mut draw = |ui: &mut egui::Ui, range: std::ops::Range<usize>| {
+            for i in range {
+                let row = &self.rows[i];
+                if let Some((at, heading)) = &self.heading
+                    && *at == i
                 {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 33.), Sense::hover());
                     ui.painter().rect_filled(rect, 0., theme::MEDIUM);
@@ -408,64 +572,19 @@ impl<'a, A: Copy> Menu<'a, A> {
                             ui,
                             Rect::from_min_size(origin - egui::vec2(0., 10.), Vec2::splat(20.)),
                         );
+                }
+                if layout.icon_column {
                     origin.x += 30.;
                 }
-                if row.detail.is_some() {
-                    origin.y -= 8.;
-                }
-                let mut right = rect.right() - 20.;
-                if !row.hint.is_empty() {
-                    right = painter
-                        .text(
-                            egui::pos2(right, origin.y),
-                            Align2::RIGHT_CENTER,
-                            &row.hint,
-                            FontId::proportional(if row.action.is_none() { 20. } else { 12. }),
-                            color,
-                        )
-                        .left()
-                        - 15.;
-                }
-                let text = |label: &str, y: f32, size: f32, color| {
-                    let mut label = RichText::new(label)
-                        .font(FontId::proportional(size))
-                        .color(color);
-                    if !row.enabled {
-                        label = label.italics();
-                    }
-                    let galley = egui::WidgetText::from(label).into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Truncate),
-                        (right - origin.x).max(1.),
-                        egui::TextStyle::Body,
-                    );
-                    painter.galley(
-                        egui::pos2(origin.x, y - galley.size().y / 2.),
-                        galley,
-                        color,
-                    );
-                };
-                text(&row.label, origin.y, 13.333, color);
-                if let Some(detail) = &row.detail {
-                    text(
-                        detail,
-                        origin.y + 16.5,
-                        12.,
-                        if color == Color32::BLACK {
-                            theme::DARK
-                        } else {
-                            Color32::from_rgb(147, 160, 190)
-                        },
-                    );
-                }
-                if enabled && !row.children.is_empty() {
+                row.paint_text(ui, &response, origin, color, size.x <= max.x);
+                if enabled && let Some(submenu) = &row.children {
                     let config = MenuConfig::new()
                         .style(egui::style::StyleModifier::default())
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-                    if let Some(child) = SubMenu::new().config(config).show(ui, &response, |ui| {
-                        let child = Menu::new(&row.children);
-                        child.draw(ui, child.size(&ctx))
-                    }) {
+                    if let Some(child) = SubMenu::new()
+                        .config(config)
+                        .show(ui, &response, |ui| submenu.draw(ui, &submenu.layout(&ctx)))
+                    {
                         result = child.inner;
                     }
                 } else if enabled && response.clicked() {
@@ -475,12 +594,30 @@ impl<'a, A: Copy> Menu<'a, A> {
         };
         if size.y > max.y {
             ui.set_height(max.y);
-            egui::ScrollArea::vertical()
+            let mut scroll = egui::ScrollArea::vertical();
+            // egui persists offsets by popup ID. A fresh target starts at the top.
+            if self.reset_scroll.replace(false) {
+                scroll = scroll.vertical_scroll_offset(0.);
+            }
+            scroll
                 .max_height(max.y)
                 .auto_shrink([false, true])
-                .show(ui, draw);
+                .show_viewport(ui, |ui, viewport| {
+                    let range = layout.visible(viewport);
+                    let visible = viewport.translate(ui.max_rect().min.to_vec2());
+                    ui.set_clip_rect(ui.clip_rect().intersect(visible));
+                    ui.set_height(size.y);
+                    // Preserve the same widget IDs when scrolling past mixed-height rows.
+                    let skipped_heading = self
+                        .heading
+                        .as_ref()
+                        .is_some_and(|(at, _)| *at < range.start);
+                    ui.skip_ahead_auto_ids(range.start + usize::from(skipped_heading));
+                    ui.add_space(layout.offsets[range.start]);
+                    draw(ui, range);
+                });
         } else {
-            draw(ui);
+            draw(ui, 0..self.rows.len());
         }
         result
     }
@@ -488,4 +625,72 @@ impl<'a, A: Copy> Menu<'a, A> {
 
 fn title_font() -> FontId {
     FontId::new(14.667, egui::FontFamily::Name("body-bold".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_mixed_menu_visits_only_visible_rows_and_counts_heading_once() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let rows = (0..2_000)
+            .map(|i| {
+                let mut row = Row::new(format!("Item {i}"), i);
+                if i % 2 == 1 {
+                    row.detail = Some("Layer".to_owned());
+                }
+                row
+            })
+            .collect();
+        let menu = Menu::new(rows).with_heading(2, Some("Worlds"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let layout = menu.layout(ctx);
+            let range =
+                |y, h| layout.visible(Rect::from_min_size(egui::pos2(0., y), egui::vec2(280., h)));
+            assert_eq!(range(0., 31.), 0..1);
+            assert_eq!(range(31., 48.), 1..2);
+            assert_eq!(range(79., 33.), 2..3);
+            assert_eq!(range(142., 2.), 2..4);
+            assert_eq!(range(layout.size.y - 48., 48.), 1999..2000);
+            assert!(range(48_000., 400.).len() <= 12);
+            assert!(std::ptr::eq(&*layout, &*menu.layout(ctx)));
+        });
+    }
+
+    #[test]
+    fn narrow_menu_keeps_action_visible_and_uses_full_detail_line() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut row = Row::new("CLEAR CELL", 1).hint(&"Terrain_".repeat(35));
+        row.detail = Some("Ground + Scenery + Objects".to_owned());
+        let menu = Menu::new(vec![row]);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320., 240.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    menu.draw(ui, &menu.layout(ctx));
+                });
+            },
+        );
+        let text = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(text.len(), 3);
+        assert!(text[0].galley.elided);
+        assert!(!text[1].galley.elided && !text[2].galley.elided);
+        assert!(text[1].pos.x + text[1].galley.size().x < text[0].pos.x);
+    }
 }

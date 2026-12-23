@@ -1638,7 +1638,7 @@ impl Project {
                 geometries,
                 [false, false],
                 false,
-                false,
+                Transfer::Move,
                 true,
                 None,
                 true,
@@ -1668,7 +1668,7 @@ impl Project {
                 geometries,
                 [flip_x, flip_y],
                 false,
-                false,
+                Transfer::Move,
                 false,
                 None,
                 true,
@@ -1687,24 +1687,60 @@ impl Project {
         flip_y: bool,
         stack: bool,
     ) -> Result<Value> {
+        self.paste_group_geometry(
+            key,
+            group,
+            origin_world,
+            geometries,
+            [flip_x, flip_y],
+            stack,
+            Transfer::Copy,
+        )
+    }
+
+    /// Finish a local cut once, keeping the identities of removed instances.
+    /// An ordinary paste always allocates new identities.
+    pub fn paste_cut_selection_group_with_geometry(
+        &mut self,
+        key: LevelKey,
+        group: &Value,
+        origin_world: [f64; 2],
+        geometries: &Value,
+        stack: bool,
+    ) -> Result<Value> {
+        self.paste_group_geometry(
+            key,
+            group,
+            origin_world,
+            geometries,
+            [false; 2],
+            stack,
+            Transfer::Cut,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paste_group_geometry(
+        &mut self,
+        key: LevelKey,
+        group: &Value,
+        origin_world: [f64; 2],
+        geometries: &Value,
+        flips: [bool; 2],
+        stack: bool,
+        transfer: Transfer,
+    ) -> Result<Value> {
         self.edit_document(|p| {
-            let group = paste_geometry(group, geometries)?;
+            let mut group = paste_geometry(group, geometries)?;
+            // The refreshed selection belongs to the destination, even across levels.
+            group["levelIid"] =
+                p.level(key).ok_or_else(|| invalid("level not loaded"))?["iid"].clone();
             let delta = [
                 origin_world[0] - group["origin"][0].as_f64().unwrap_or(0.),
                 origin_world[1] - group["origin"][1].as_f64().unwrap_or(0.),
             ];
             apply_geometry(
-                p,
-                key,
-                &group,
-                delta,
-                geometries,
-                [flip_x, flip_y],
-                stack,
-                true,
-                false,
-                None,
-                true,
+                p, key, &group, delta, geometries, flips, stack, transfer, false, None, true,
             )
             .map(|(group, _)| group)
         })
@@ -1766,7 +1802,7 @@ impl Project {
             geometries,
             [false; 2],
             copy,
-            copy,
+            if copy { Transfer::Copy } else { Transfer::Move },
             free_entities,
             copy.then_some(&mut report.copy_limits),
             pending.is_none(),
@@ -1966,6 +2002,13 @@ fn clear_arrival_rectangles(
     Ok(json!(rects))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    Move,
+    Copy,
+    Cut,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_geometry(
     p: &mut Project,
@@ -1975,7 +2018,7 @@ fn apply_geometry(
     geometries: &Value,
     flips: [bool; 2],
     stack: bool,
-    duplicate: bool,
+    transfer: Transfer,
     free_entities: bool,
     drag_warnings: Option<&mut Vec<(i64, String)>>,
     rebuild_all_rules: bool,
@@ -1989,6 +2032,7 @@ fn apply_geometry(
     if element_count(group) == 0 {
         return Ok((group.clone(), vec![]));
     }
+    let duplicate = transfer != Transfer::Move;
     if !duplicate && !free_entities && group["compatibleGrids"] == false {
         return Err(invalid("selection contains incompatible layer grid sizes"));
     }
@@ -2001,10 +2045,26 @@ fn apply_geometry(
         None => BTreeSet::new(),
     };
     let ids = selected_ids(group);
+    if transfer == Transfer::Cut
+        && !ids.is_empty()
+        && p.iter_entities()
+            .any(|m| m.entity["iid"].as_str().is_some_and(|id| ids.contains(id)))
+    {
+        return Err(invalid("cut entity already exists"));
+    }
     let remaps = if duplicate {
         ids.iter()
             .filter(|id| !move_originals.contains(*id))
-            .map(|id| (id.clone(), json!(iid())))
+            .map(|id| {
+                (
+                    id.clone(),
+                    if transfer == Transfer::Cut {
+                        json!(id)
+                    } else {
+                        iid()
+                    },
+                )
+            })
             .collect()
     } else {
         BTreeMap::new()
@@ -2128,6 +2188,10 @@ fn apply_geometry(
         group["origin"][1].as_f64().unwrap_or(0.) + delta[1]
     ]);
     out = p.refresh_selection_group(key, &out)?;
+    if transfer == Transfer::Cut && selected_ids(&out) != ids {
+        // edit_document will roll back any partial paste and destination clears.
+        return Err(invalid("cut entities do not fit at this position"));
+    }
     geometry_stats(&mut out)?;
     Ok((out, out_of_bounds))
 }

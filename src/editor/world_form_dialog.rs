@@ -142,8 +142,7 @@ impl EditorApp {
                     self.apply_world_form_settings(world, patch)
                 }
                 WorldFormAction::DuplicateLevel(key) => {
-                    self.duplicate_context_level(key);
-                    self.fit = true;
+                    self.start_duplicate_level_picker(key);
                 }
                 WorldFormAction::DeleteLevel(key) => {
                     self.delete_context_level(key);
@@ -411,8 +410,7 @@ mod tests {
         }
     }
     #[test]
-    fn actual_form_duplicate_requires_confirmation_cancel_is_unchanged_and_copy_uses_source_offset()
-    {
+    fn actual_form_duplicate_requires_confirmation_and_waits_for_placement() {
         let mut app = editor();
         let ctx = egui::Context::default();
         theme::configure(&ctx);
@@ -427,15 +425,8 @@ mod tests {
         assert_eq!(app.project.as_ref().unwrap().json, before);
         click(&mut app, &ctx, "Duplicate level");
         click(&mut app, &ctx, "CONFIRM");
-        let p = app.project.as_ref().unwrap();
-        assert_eq!(p.level_keys().len(), 2);
-        let copy = p.level(app.selected.unwrap()).unwrap();
-        assert_eq!(
-            (copy["worldX"].as_i64(), copy["worldY"].as_i64()),
-            (Some(64), Some(64))
-        );
-        assert!(!copy["identifier"].as_str().unwrap().contains("_copy"));
-        assert!(app.fit);
+        assert!(app.world_context.picking);
+        assert_eq!(app.project.as_ref().unwrap().json, before);
     }
     #[test]
     fn actual_form_last_level_guard_and_confirmed_delete_selects_closest_with_recovery() {
@@ -667,6 +658,7 @@ mod tests {
         click(&mut app, &ctx, "Duplicate level");
         frame(&mut app, &ctx, vec![key(egui::Key::Enter)]);
         assert!(!is_open(&ctx));
-        assert_eq!(app.project.as_ref().unwrap().level_keys().len(), 2);
+        assert!(app.world_context.picking);
+        assert_eq!(app.project.as_ref().unwrap().level_keys().len(), 1);
     }
 }

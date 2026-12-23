@@ -332,20 +332,22 @@ impl EditorApp {
                     modifiers,
                     ..
                 } => {
-                    self.layer_visibility_press = hit_row(pos, true)
-                        .map(|index| {
-                            let paint = (!modifiers.shift).then(|| !self.layer_visible(key, index));
-                            self.toggle_layer_visibility(key, index, modifiers.shift);
-                            LayerVisibilityPress {
-                                key,
-                                origin: index,
-                                paint,
-                            }
-                        })
-                        .filter(|_| {
-                            button == egui::PointerButton::Primary
-                                && !(cfg!(target_os = "macos") && modifiers.ctrl)
-                        });
+                    // The context click also starts on the eye. Never toggle it on press.
+                    if button != egui::PointerButton::Primary
+                        || cfg!(target_os = "macos") && modifiers.ctrl
+                    {
+                        self.layer_visibility_press = None;
+                        continue;
+                    }
+                    self.layer_visibility_press = hit_row(pos, true).map(|index| {
+                        let paint = (!modifiers.shift).then(|| !self.layer_visible(key, index));
+                        self.toggle_layer_visibility(key, index, modifiers.shift);
+                        LayerVisibilityPress {
+                            key,
+                            origin: index,
+                            paint,
+                        }
+                    });
                 }
                 egui::Event::PointerMoved(pos) => {
                     if let Some(press) = &self.layer_visibility_press

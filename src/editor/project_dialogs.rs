@@ -1919,14 +1919,13 @@ mod tests {
         };
         let menu = open_menu(&mut app, eye);
         let toggle = label(&menu, "TOGGLE VISIBILITY");
-        assert!(!app.layer_visible(key, 1));
-        click(&mut app, &ctx, toggle.center());
         assert!(app.layer_visible(key, 1));
+        assert!(!app.dirty && !app.history.can_undo());
+        click(&mut app, &ctx, toggle.center());
+        assert!(!app.layer_visible(key, 1));
         assert_eq!(app.layer, 0);
         app.undo_action(false);
-        assert!(!app.layer_visible(key, 1));
-        app.undo_action(false);
-        assert!(app.layer_visible(key, 1));
+        assert!(app.layer_visible(key, 1) && !app.history.can_undo());
 
         let menu = open_menu(&mut app, lower);
         label(&menu, "TOGGLE VISIBILITY");
