@@ -355,21 +355,23 @@ impl EditorApp {
                 if group["emptySpace"] == false {
                     group["originalRects"] = json!([]);
                 }
+                // An empty marquee still supplies the bounds for "Create area".
+                // Keep it out of the clipboard and out of element selections.
+                if group["elementCount"] == 0 && group["emptySpace"] == true {
+                    let level = project.level(key).unwrap();
+                    group["originalRects"] = json!([{
+                        "leftPx": bounds[0].max(0),
+                        "rightPx": (bounds[0] + bounds[2] - 1).min(number(level, "pxWid", 0.) as i32 - 1),
+                        "topPx": bounds[1].max(0),
+                        "bottomPx": (bounds[1] + bounds[3] - 1).min(number(level, "pxHei", 0.) as i32 - 1)
+                    }]);
+                }
                 if append
                     && let Some(previous) = self.selection_group.as_ref()
                     && previous["elementCount"].as_u64().is_some_and(|n| n > 0)
                 {
-                    if group["elementCount"] == 0 {
-                        if group["emptySpace"] == false {
-                            return Ok(previous.clone());
-                        }
-                        let level = project.level(key).unwrap();
-                        group["originalRects"] = json!([{
-                            "leftPx": bounds[0].max(0),
-                            "rightPx": (bounds[0] + bounds[2] - 1).min(number(level, "pxWid", 0.) as i32),
-                            "topPx": bounds[1].max(0),
-                            "bottomPx": (bounds[1] + bounds[3] - 1).min(number(level, "pxHei", 0.) as i32)
-                        }]);
+                    if group["elementCount"] == 0 && group["emptySpace"] == false {
+                        return Ok(previous.clone());
                     }
                     return project.append_selection_group(key, previous, group, &geometries);
                 }
@@ -377,7 +379,7 @@ impl EditorApp {
             });
         match result {
             Ok(group) => {
-                if append {
+                if append && !(group["elementCount"] == 0 && group["emptySpace"] == true) {
                     self.apply_single_marquee_pick(key, &group);
                     self.set_selection_group(group);
                     return;
@@ -466,6 +468,9 @@ impl EditorApp {
         let Some(group) = self.selection_group.clone() else {
             return;
         };
+        if group["elementCount"] == 0 {
+            return;
+        }
         let geometries = self.selection_geometries(key);
         let result = if cut {
             self.edit_level_marked("Selection cut", key, |p, history| {

@@ -5,6 +5,10 @@ use super::{
     *,
 };
 use serde_json::json;
+#[path = "canvas_areas.rs"]
+mod areas;
+#[path = "canvas_references.rs"]
+mod references;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Hit {
@@ -17,6 +21,8 @@ struct Hit {
 pub(super) enum Command {
     Play,
     Select(usize),
+    Follow(usize),
+    CreateArea(usize, i64),
     Brush,
     Definition,
     Rules(usize),
@@ -50,7 +56,8 @@ pub(super) struct CanvasMenu {
     target: Option<Hit>,
     selection: bool,
     rows: Vec<Row<Command>>,
-    hover: Option<usize>,
+    links: Vec<references::Target>,
+    hover: Option<Hit>,
 }
 
 impl CanvasMenu {
@@ -69,14 +76,15 @@ impl CanvasMenu {
         }
         .popup(response, anchor, egui::Id::new("canvas-context-menu"));
         self.hover = match result.hovered {
-            Some(Command::Select(i)) => Some(i),
+            Some(Command::Select(i)) => self.hits.get(i).copied(),
+            Some(Command::Follow(i)) => self.links.get(i).and_then(references::Target::preview),
             _ => None,
         };
         result
     }
 
     pub fn highlight(&self, app: &EditorApp, ui: &egui::Ui, rect: Rect) {
-        let Some(hit) = self.hover.and_then(|i| self.hits.get(i)) else {
+        let Some(hit) = self.hover else {
             return;
         };
         let Some(project) = &app.project else { return };
@@ -203,6 +211,7 @@ impl EditorApp {
         let row = |name, action| Row::translated(ctx, name, action);
         let sub = |name, children| Row::submenu(label(ctx, name), children);
         let mut rows = Vec::new();
+        let mut links = Vec::new();
         if hits.len() > 1 || (target.is_none() && !hits.is_empty()) {
             let options = hits
                 .iter()
@@ -244,6 +253,7 @@ impl EditorApp {
                         .icon(egui::include_image!("../../assets/icons/edit.svg"));
                     edit.detail = Some(text(e, "__identifier", "").to_owned());
                     rows.push(edit);
+                    rows.push(references::menu(ctx, project, key, e, &mut links));
                     if matches!(hit.element, Element::Entity(_)) {
                         rows.push(
                             row("Use as brush", Brush)
@@ -274,7 +284,17 @@ impl EditorApp {
                 }
             }
         }
-        if in_selection || target.is_some_and(|hit| hit.element != Element::Grid) {
+        if selection
+            && self.details
+            && let Some(areas) = self.area_menu(ctx, project, key, &layers)
+        {
+            rows.push(areas);
+        }
+        let empty = self
+            .selection_group
+            .as_ref()
+            .is_some_and(|g| g["elementCount"] == 0);
+        if (in_selection && !empty) || target.is_some_and(|hit| hit.element != Element::Grid) {
             let modifier = chrome::shortcut_label("CTRL", cfg!(target_os = "macos"));
             rows.push(
                 row("Cut", Cut)
@@ -372,6 +392,7 @@ impl EditorApp {
             target,
             selection,
             rows,
+            links,
             hover: None,
         }
     }
@@ -524,6 +545,12 @@ impl EditorApp {
                     self.context_pick(key, *hit, true);
                 }
             }
+            Follow(i) => {
+                if let Some(link) = menu.links.get(i) {
+                    link.follow(self);
+                }
+            }
+            CreateArea(layer, uid) => self.create_selected_area(ctx, key, layer, uid),
             Name | Iid | Gid | Definition => {
                 let Some(Hit {
                     layer,

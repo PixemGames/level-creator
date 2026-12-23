@@ -21,7 +21,7 @@ pub use autotile::{
     trim_auto_rule_pattern,
 };
 pub use definitions::{AnimationRemapRisk, BakeMode, TilesetRemap};
-pub use edit::{EntityPlacement, TilePaint};
+pub use edit::{EntityPlacement, TilePaint, constrained_area_size};
 pub use field_edit::FieldArrayEdit;
 pub use history::History;
 pub use project::{

@@ -70,24 +70,44 @@ fn coordinate(
     })
     .inner
 }
+/// An LDtk reference is stored as an object, or as a bare IID in older files.
+/// String fields such as gid and quest names are not entity references.
+pub(super) struct EntityLink<'a> {
+    pub field: &'a str,
+    pub index: Option<usize>,
+    pub iid: &'a str,
+}
+
+pub(super) fn entity_links(entity: &Value) -> impl Iterator<Item = EntityLink<'_>> {
+    canvas::values(&entity["fieldInstances"])
+        .iter()
+        .flat_map(|field| {
+            let (values, array): (&[Value], bool) = match field["__type"].as_str() {
+                Some("EntityRef") => (std::slice::from_ref(&field["__value"]), false),
+                Some("Array<EntityRef>") => (canvas::values(&field["__value"]), true),
+                _ => (&[], false),
+            };
+            values.iter().enumerate().filter_map(move |(i, value)| {
+                let iid = value["entityIid"]
+                    .as_str()
+                    .or_else(|| value.as_str())
+                    .filter(|s| !s.is_empty())?;
+                Some(EntityLink {
+                    field: text(field, "__identifier", ""),
+                    index: array.then_some(i),
+                    iid,
+                })
+            })
+        })
+}
+
 fn incoming_references<'a>(
     project: &'a Project,
     iid: &'a str,
 ) -> impl Iterator<Item = ldtk_core::EntityMatch<'a>> {
-    project.iter_entities().filter(move |found| {
-        let points_to = |value: &Value| value["entityIid"] == iid || value.as_str() == Some(iid);
-        found.entity["fieldInstances"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|field| match field["__type"].as_str() {
-                Some("EntityRef") => points_to(&field["__value"]),
-                Some("Array<EntityRef>") => field["__value"]
-                    .as_array()
-                    .is_some_and(|values| values.iter().any(points_to)),
-                _ => false,
-            })
-    })
+    project
+        .iter_entities()
+        .filter(move |found| entity_links(found.entity).any(|link| link.iid == iid))
 }
 impl EditorApp {
     pub(super) fn show_entity_inspector(&mut self, ctx: &egui::Context) {

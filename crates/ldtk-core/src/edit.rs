@@ -9,6 +9,19 @@ pub enum EntityPlacement {
     LimitReached { maximum: i64, identifier: String },
 }
 
+/// None for definitions that cannot serve as rectangular zones. Otherwise
+/// return the same size the resize tool would allow, in layer-local pixels.
+pub fn constrained_area_size(def: &Value, size: [i32; 2]) -> Option<[i32; 2]> {
+    if def["renderMode"] != "Rectangle" || def["resizableX"] != true || def["resizableY"] != true {
+        return None;
+    }
+    let initial = [
+        i32::try_from(def["width"].as_i64()?).ok()?,
+        i32::try_from(def["height"].as_i64()?).ok()?,
+    ];
+    Some(crate::constrained_entity_size(def, size, initial, None))
+}
+
 pub struct TilePaint {
     pub cell: [i32; 2],
     pub id: i32,
@@ -886,8 +899,25 @@ impl Project {
         cursor: [i32; 2],
         position: [i32; 2],
     ) -> Result<EntityPlacement> {
-        self.edit_document(|p| p.add_entity_inner(key, layer_index, def_uid, cursor, position))
+        self.edit_document(|p| {
+            p.add_entity_inner(key, layer_index, def_uid, cursor, position, None)
+        })
     }
+    /// Create a new rectangular instance without moving or discarding any existing
+    /// one. The click is level-local, while the rectangle is in target-layer pixels.
+    pub fn place_area_entity(
+        &mut self,
+        key: LevelKey,
+        layer_index: usize,
+        def_uid: i64,
+        cursor: [i32; 2],
+        [x, y, w, h]: [i32; 4],
+    ) -> Result<EntityPlacement> {
+        self.edit_document(|p| {
+            p.add_entity_inner(key, layer_index, def_uid, cursor, [x, y], Some([w, h]))
+        })
+    }
+
     pub fn layer_accepts_entity(&self, layer: &Value, definition: &Value) -> bool {
         if let Some(layer_def) = layer
             .get("layerDefUid")
@@ -1064,6 +1094,7 @@ impl Project {
         def_uid: i64,
         cursor: [i32; 2],
         position: [i32; 2],
+        area_size: Option<[i32; 2]>,
     ) -> Result<EntityPlacement> {
         let layer = self
             .layer(key, layer_index)
@@ -1091,7 +1122,7 @@ impl Project {
         {
             return Ok(EntityPlacement::Ignored);
         }
-        let [x, y] = position;
+        let mut anchor = position;
         if !self.layer_accepts_entity(layer, &definition) {
             return Ok(EntityPlacement::Ignored);
         }
@@ -1099,10 +1130,13 @@ impl Project {
         let matches = self.placement_matches(key, layer_index, &definition)?;
         let mut entity = build_entity(self, &definition, def_uid)?;
         let limit_reached = max > 0 && matches.len() as i64 >= max;
-        let behavior = definition
-            .get("limitBehavior")
-            .and_then(Value::as_str)
-            .unwrap_or("PreventAdding");
+        let behavior = if area_size.is_some() {
+            "PreventAdding"
+        } else {
+            definition["limitBehavior"]
+                .as_str()
+                .unwrap_or("PreventAdding")
+        };
         if limit_reached {
             match behavior {
                 "PreventAdding" => {
@@ -1128,6 +1162,20 @@ impl Project {
             .get("pivotY")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        if let Some(size) = area_size {
+            if constrained_area_size(&definition, size) != Some(size) {
+                return Err(invalid("rectangle does not fit this entity definition"));
+            }
+            // Invert the renderer's floor(anchor - pivot * size + 0.5).
+            for (axis, pivot) in [pivot_x, pivot_y].into_iter().enumerate() {
+                anchor[axis] = anchor[axis]
+                    .checked_sub((0.5 - pivot * f64::from(size[axis])).floor() as i32)
+                    .ok_or_else(|| invalid("entity anchor out of bounds"))?;
+            }
+            entity["width"] = size[0].into();
+            entity["height"] = size[1].into();
+        }
+        let [x, y] = anchor;
         entity["px"] = json!([x, y]);
         entity["__grid"] = json!([
             (i64::from(x) - i64::from(pivot_x == 1.0)) / i64::from(grid),

@@ -1670,6 +1670,220 @@ mod tests {
         assert_eq!((at(&a, 4), at(&a, 5)), (0, 1));
     }
 
+    fn zone_project() -> (Project, i64) {
+        let mut p = Project::new();
+        p.add_layer("Zones", "Entities", 16).unwrap();
+        let uid = p.add_entity_def("LightZone", 16, 16).unwrap();
+        p.update_entity_definition(
+            uid,
+            &json!({"resizableX":true,"resizableY":true,"pivotX":0.5,"pivotY":1.0,"hollow":true}),
+        )
+        .unwrap();
+        (p, uid)
+    }
+
+    #[test]
+    fn canvas_menu_empty_marquee_creates_exact_area_and_undo_redo_keep_iid() {
+        let (p, uid) = zone_project();
+        let (mut a, ctx) = level_canvas(p);
+        let start = egui::pos2(380., 284.);
+        let end = egui::pos2(344., 244.);
+        let mods = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        frame(&mut a, &ctx, vec![egui::Event::PointerMoved(start)], mods);
+        frame(
+            &mut a,
+            &ctx,
+            vec![button(start, egui::PointerButton::Primary, true, mods)],
+            mods,
+        );
+        frame(&mut a, &ctx, vec![egui::Event::PointerMoved(end)], mods);
+        frame(
+            &mut a,
+            &ctx,
+            vec![button(end, egui::PointerButton::Primary, false, mods)],
+            mods,
+        );
+        assert!(a.selection_contains_world([72., 72.]));
+        let out = alt_right(&mut a, &ctx, end);
+        let areas = submenu(&mut a, &ctx, &out, "CREATE AREA FROM SELECTION");
+        label_center(&areas, "Zones · 48 × 64 px");
+        assert!(!a.dirty);
+        click(&mut a, &ctx, label_center(&areas, "LightZone"));
+        assert_eq!(a.panel, Some(Panel::Entity));
+        assert_eq!(a.entity_index, Some(0));
+        assert_eq!(a.entity_uid, Some(uid));
+        let e = &a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"][0];
+        assert_eq!(e["px"], json!([88, 128]));
+        assert_eq!(e["width"], 48);
+        assert_eq!(e["height"], 64);
+        let iid = e["iid"].clone();
+        assert!(iid.is_string());
+        a.undo_action(false);
+        assert_eq!(
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"],
+            json!([])
+        );
+        a.undo_action(true);
+        assert_eq!(
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"][0]["iid"],
+            iid
+        );
+    }
+
+    #[test]
+    fn canvas_menu_area_keeps_terrain_and_respects_layer_offsets_and_limits() {
+        let (mut p, uid) = zone_project();
+        let zone_layer = p.layer(K, 0).unwrap()["layerDefUid"].as_i64().unwrap();
+        p.update_layer_properties(zone_layer, &json!({"pxOffsetX":4,"pxOffsetY":8}))
+            .unwrap();
+        p.update_entity_definition(uid, &json!({"maxCount":1,"limitBehavior":"MoveLastOne"}))
+            .unwrap();
+        p.add_layer("Grid", "IntGrid", 8).unwrap();
+        p.paint_int_grid(K, 0, 8, 8, 1).unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        a.capture_selection_rectangle([8, 8, 6, 4], true);
+        let out = alt_right(&mut a, &ctx, egui::pos2(344., 244.));
+        let areas = submenu(&mut a, &ctx, &out, "CREATE AREA FROM SELECTION");
+        click(&mut a, &ctx, label_center(&areas, "LightZone"));
+        let p = a.project.as_ref().unwrap();
+        let e = &p.layer(K, 1).unwrap()["entityInstances"][0];
+        assert_eq!(e["px"], json!([84, 88]));
+        assert_eq!(e["width"], 48);
+        assert_eq!(e["height"], 32);
+        assert_eq!(p.layer(K, 0).unwrap()["intGridCsv"][264], 1);
+        let before = p.json.clone();
+        a.capture_selection([9, 9, 4, 3]);
+        let menu = a.canvas_menu(&ctx, K, [152., 152.]);
+        a.run_canvas_action(&ctx, &menu, canvas_context::Command::CreateArea(1, uid));
+        assert_eq!(a.project.as_ref().unwrap().json, before);
+    }
+
+    #[test]
+    fn canvas_menu_cross_level_links_follow_both_ways_without_editing() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let uid = p.add_entity_def("Door", 16, 16).unwrap();
+        p.update_entity_definition(uid, &json!({"pivotX":0.,"pivotY":0.}))
+            .unwrap();
+        let field = p
+            .add_field_definition(Some(uid), "destination", "EntityRef", false)
+            .unwrap();
+        let other = p.add_level(None, "Laboratory", 256, 256).unwrap();
+        p.add_entity(K, 0, uid, 64, 64).unwrap();
+        p.add_entity(other, 0, uid, 112, 128).unwrap();
+        let id = |key| {
+            p.layer(key, 0).unwrap()["entityInstances"][0]["iid"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let source = id(K);
+        let target = id(other);
+        p.set_field_value(K, Some(&source), field, json!({"entityIid":target}))
+            .unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        locale::set(&ctx, locale::Language::SimplifiedChinese);
+        let before = a.project.as_ref().unwrap().json.clone();
+        for (pos, label, destination) in [
+            (egui::pos2(344., 244.), "引用目标 · destination", other),
+            (egui::pos2(408., 308.), "引用来源 · destination", K),
+        ] {
+            let out = alt_right(&mut a, &ctx, pos);
+            let links = submenu(&mut a, &ctx, &out, "实体引用");
+            click(&mut a, &ctx, label_center(&links, label));
+            assert_eq!(a.selected, Some(destination));
+            assert_eq!(a.entity_index, Some(0));
+            assert_eq!(a.panel, Some(Panel::Entity));
+            assert!(!a.dirty && !a.history.can_undo());
+        }
+        assert_eq!(a.project.as_ref().unwrap().json, before);
+    }
+
+    #[test]
+    fn canvas_menu_array_links_preserve_slots_and_ignore_string_ids() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let uid = p.add_entity_def("Switch", 16, 16).unwrap();
+        p.update_entity_definition(uid, &json!({"pivotX":0.,"pivotY":0.}))
+            .unwrap();
+        p.add_entity(K, 0, uid, 64, 64).unwrap();
+        p.add_entity(K, 0, uid, 144, 64).unwrap();
+        let entities = &mut p.layer_mut(K, 0).unwrap()["entityInstances"];
+        let id = entities[1]["iid"].clone();
+        entities[0]["fieldInstances"] = json!([
+            {"__type":"String","__identifier":"gid","__value":id},
+            {"__type":"Array<EntityRef>","__identifier":"targets","__value":[null,{"entityIid":"missing"},id]}
+        ]);
+        let (mut a, ctx) = level_canvas(p);
+        let out = alt_right(&mut a, &ctx, egui::pos2(344., 244.));
+        let links = submenu(&mut a, &ctx, &out, "ENTITY REFERENCES");
+        let missing = label_center(&links, "Missing target · missing");
+        click(&mut a, &ctx, missing);
+        assert!(a.world_context.menu_open());
+        let active = label_center(&links, "References · targets[2]");
+        let hover = frame(
+            &mut a,
+            &ctx,
+            vec![egui::Event::PointerMoved(active)],
+            egui::Modifiers::NONE,
+        );
+        assert!(hover.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.stroke.color==theme::ACCENT && r.rect.min==egui::pos2(416.,236.))));
+        click(&mut a, &ctx, active);
+        assert_eq!(a.entity_index, Some(1));
+        assert!(!a.dirty);
+    }
+
+    #[test]
+    fn canvas_menu_level_reference_navigates_to_its_properties() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let uid = p.add_entity_def("Target", 16, 16).unwrap();
+        let field = p
+            .add_field_definition(None, "LevelTarget", "EntityRef", false)
+            .unwrap();
+        p.add_entity(K, 0, uid, 64, 64).unwrap();
+        let id = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"].clone();
+        let other = p.add_level(None, "Source", 256, 256).unwrap();
+        p.set_field_value(other, None, field, json!({"entityIid":id}))
+            .unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        let out = alt_right(&mut a, &ctx, egui::pos2(336., 236.));
+        let links = submenu(&mut a, &ctx, &out, "ENTITY REFERENCES");
+        click(
+            &mut a,
+            &ctx,
+            label_center(&links, "Referenced by · LevelTarget"),
+        );
+        assert_eq!(a.selected, Some(other));
+        assert_eq!(a.panel, Some(Panel::Level));
+        assert!(!a.dirty);
+    }
+
+    #[test]
+    fn canvas_menu_rejects_incompatible_sizes_and_disjoint_rectangles() {
+        let (mut p, uid) = zone_project();
+        p.update_entity_definition(uid, &json!({"minWidth":64}))
+            .unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        a.capture_selection_rectangle([4, 4, 3, 4], true);
+        let out = alt_right(&mut a, &ctx, egui::pos2(344., 244.));
+        let areas = submenu(&mut a, &ctx, &out, "CREATE AREA FROM SELECTION");
+        click(
+            &mut a,
+            &ctx,
+            label_center(&areas, "Selection does not fit this area"),
+        );
+        assert!(!a.dirty && !a.history.can_undo());
+        a.cancel_world_context();
+        a.selection_group.as_mut().unwrap()["originalRects"] = json!([
+            {"leftPx":64,"topPx":64,"rightPx":127,"bottomPx":127},
+            {"leftPx":144,"topPx":144,"rightPx":207,"bottomPx":207}
+        ]);
+        let menu = a.canvas_menu(&ctx, K, [72., 72.]);
+        a.run_canvas_action(&ctx, &menu, canvas_context::Command::CreateArea(0, uid));
+        assert!(!a.dirty && !a.history.can_undo());
+    }
+
     #[test]
     fn play_from_here_uses_level_pixels_in_both_views_without_painting() {
         if MAC_APP_STORE {

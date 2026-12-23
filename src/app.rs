@@ -1311,6 +1311,12 @@ impl EditorApp {
         }
     }
 
+    fn remember_entity(recent: &mut Vec<i64>, uid: i64) {
+        recent.retain(|&id| id != uid);
+        recent.insert(0, uid);
+        recent.truncate(6);
+    }
+
     fn place_entity(&mut self, local: [f32; 2], level_pixel: [f32; 2]) {
         if !self.details {
             return;
@@ -1341,9 +1347,7 @@ impl EditorApp {
         let project = self.project.as_mut().unwrap();
         match project.place_entity_with_outcome(key, self.layer, uid, cursor, pos) {
             Ok(ldtk_core::EntityPlacement::Placed) => {
-                self.recent_entities.retain(|&id| id != uid);
-                self.recent_entities.insert(0, uid);
-                self.recent_entities.truncate(6);
+                Self::remember_entity(&mut self.recent_entities, uid);
                 self.dirty = true;
                 if let Some(index) = project
                     .layer(key, self.layer)
