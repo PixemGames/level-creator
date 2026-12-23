@@ -1017,6 +1017,13 @@ impl EditorApp {
         press: egui::Pos2,
         copy: bool,
     ) {
+        if self
+            .selection_group
+            .as_ref()
+            .is_some_and(|group| self.group_touches_locked_layer(key, group))
+        {
+            return;
+        }
         self.history.begin(self.project.as_ref().unwrap(), key);
         self.last_chance = None;
         self.stroke = true;
@@ -1596,10 +1603,13 @@ impl EditorApp {
         };
         let (local_world, _) =
             self.canvas_pointer_pixels(project, key, rect, pointer, ctx.pixels_per_point());
-        if !self.canvas_layer_visible(key, self.layer) {
+        if !self.layer_editable(key, self.layer) {
             if pressed && primary && modifiers.alt && !modifiers.shift {
                 self.select_element_at(local_world, modifiers.command, Some(pointer));
             } else {
+                if pressed && self.layer_locked(key, self.layer) {
+                    self.report_locked_layer();
+                }
                 self.finish_gesture();
                 self.finish_stroke();
             }

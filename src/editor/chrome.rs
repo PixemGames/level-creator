@@ -1076,16 +1076,13 @@ impl EditorApp {
         let ctx = &response.ctx;
         #[derive(Clone, Copy, PartialEq)]
         enum Action {
-            Visibility,
+            Quick(visibility::LayerAction),
             Instance,
             Open(Panel),
         }
+        let Some(key) = self.selected else { return };
+        let mut rows = self.layer_action_rows(ctx, key, index, Action::Quick);
         let actions = [
-            (
-                "Toggle visibility",
-                egui::include_image!("../../assets/icons/visible.png"),
-                Action::Visibility,
-            ),
             (
                 "Edit rules",
                 egui::include_image!("../../assets/icons/rule.svg"),
@@ -1102,11 +1099,14 @@ impl EditorApp {
                 Action::Instance,
             ),
         ];
-        let rows = actions
-            .into_iter()
-            .filter(|(_, _, action)| auto || *action != Action::Open(Panel::Rules))
-            .map(|(name, icon, action)| context_menu::Row::translated(ctx, name, action).icon(icon))
-            .collect::<Vec<_>>();
+        rows.extend(
+            actions
+                .into_iter()
+                .filter(|(_, _, action)| auto || *action != Action::Open(Panel::Rules))
+                .map(|(name, icon, action)| {
+                    context_menu::Row::translated(ctx, name, action).icon(icon)
+                }),
+        );
         let menu = context_menu::Menu::new(&rows).modal(
             response,
             anchor,
@@ -1120,11 +1120,7 @@ impl EditorApp {
                     self.show_panel(Some(panel));
                 }
                 Action::Instance => self.open_layer_instance(index),
-                Action::Visibility => {
-                    if let Some(key) = self.selected {
-                        self.toggle_layer_visibility(key, index, ctx.input(|i| i.modifiers.shift));
-                    }
-                }
+                Action::Quick(action) => self.run_layer_action(ctx, key, index, action),
             }
         }
         if !menu.open {
@@ -1522,7 +1518,17 @@ impl EditorApp {
                             rect.right_center() - egui::vec2(51.0, 0.0),
                             egui::vec2(43.0, 26.0),
                         );
-                        let controls_left = if auto { rule_rect.left() } else { eye.left() };
+                        let mut controls_left = if auto { rule_rect.left() } else { eye.left() };
+                        if self
+                            .selected
+                            .is_some_and(|key| self.layer_locked(key, *index))
+                        {
+                            let center = egui::pos2(controls_left - 11., row.center().y);
+                            egui::Image::new(egui::include_image!("../../assets/icons/lock.svg"))
+                                .tint(foreground)
+                                .paint_at(ui, Rect::from_center_size(center, Vec2::splat(16.)));
+                            controls_left -= 22.;
+                        }
                         let elided = panels::source_controls::single_line_text(
                             ui,
                             row.with_min_x(row.left() + 59.5)

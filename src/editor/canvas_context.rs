@@ -22,6 +22,7 @@ pub(super) enum Command {
     Play,
     Select(usize),
     Follow(usize),
+    FindSimilar(Option<usize>),
     CreateArea(usize, i64),
     Brush,
     Definition,
@@ -37,6 +38,7 @@ pub(super) enum Command {
     Deselect,
     Paste,
     SelectLayer,
+    Layer(usize, visibility::LayerAction),
     Level,
     GridPosition,
     LevelPosition,
@@ -171,7 +173,11 @@ impl EditorApp {
         let cell = cell_at(project, key, self.layer, &self.viewport, local).1;
         let mut hits = Vec::new();
         let mut interiors = Vec::new();
-        let mut layers = self.pick_layers(key, self.single_layer);
+        let mut layers = if self.layer_locked(key, self.layer) {
+            Vec::new()
+        } else {
+            self.pick_layers(key, self.single_layer)
+        };
         // Prefer the current layer, then front-to-back display order. Hidden and
         // protected layers stay out of the menu, as they do for Alt-click.
         layers.sort_by_key(|i| *i != self.layer);
@@ -254,6 +260,24 @@ impl EditorApp {
                     edit.detail = Some(text(e, "__identifier", "").to_owned());
                     rows.push(edit);
                     rows.push(references::menu(ctx, project, key, e, &mut links));
+                    let all = locale::format_ctx(
+                        ctx,
+                        "All {name} instances",
+                        &[("name", text(e, "__identifier", ""))],
+                    );
+                    let mut similar = vec![Row::new(all, FindSimilar(None))];
+                    for (i, field) in canvas::values(&e["fieldInstances"]).iter().enumerate() {
+                        if let Some(value) = search::enum_value(field) {
+                            similar.push(Row::new(
+                                format!("{} = {value}", text(field, "__identifier", "")),
+                                FindSimilar(Some(i)),
+                            ));
+                        }
+                    }
+                    rows.push(
+                        sub("Find similar", similar)
+                            .icon(egui::include_image!("../../assets/icons/search.svg")),
+                    );
                     if matches!(hit.element, Element::Entity(_)) {
                         rows.push(
                             row("Use as brush", Brush)
@@ -319,7 +343,7 @@ impl EditorApp {
         }
         let active = project
             .layer(key, self.layer)
-            .filter(|_| self.canvas_layer_visible(key, self.layer));
+            .filter(|_| self.layer_editable(key, self.layer));
         if !selection && target.is_none() {
             if let Some(layer) = active {
                 if matches!(layer["__type"].as_str(), Some("Tiles" | "IntGrid")) {
@@ -358,11 +382,30 @@ impl EditorApp {
         if active.is_some() && (self.clipboard.is_some() || (target.is_none() && !selection)) {
             let mut paste =
                 row("Paste here", Paste).icon(egui::include_image!("../../assets/icons/paste.svg"));
-            paste.enabled = self.clipboard.is_some();
+            paste.enabled = self
+                .clipboard
+                .as_ref()
+                .is_some_and(|group| !self.group_touches_locked_layer(key, group));
             rows.push(paste);
         }
         let mut coordinates = vec![];
-        if active.is_some() {
+        if let Some(layer) = project.layer(key, self.layer) {
+            let title = locale::format_ctx(
+                ctx,
+                "Layer {name}",
+                &[("name", text(layer, "__identifier", ""))],
+            );
+            rows.push(
+                Row::submenu(
+                    title,
+                    self.layer_action_rows(ctx, key, self.layer, |action| {
+                        Layer(self.layer, action)
+                    }),
+                )
+                .icon(egui::include_image!("../../assets/icons/layer.png")),
+            );
+        }
+        if self.canvas_layer_visible(key, self.layer) {
             coordinates.push(("Grid cell", cell, GridPosition));
         }
         let world = world.map(|p| p as i32);
@@ -477,7 +520,7 @@ impl EditorApp {
         }
     }
 
-    fn clear_canvas_target(&mut self) {
+    pub(super) fn clear_canvas_target(&mut self) {
         self.selection = None;
         self.selection_group = None;
         self.entity_index = None;
@@ -495,6 +538,9 @@ impl EditorApp {
             cell,
             element,
         } = hit;
+        if self.layer_locked(key, layer) {
+            return false;
+        }
         let result =
             self.element_selection_group(self.project.as_ref().unwrap(), key, layer, cell, element);
         let group = match result {
@@ -536,6 +582,9 @@ impl EditorApp {
         let target = menu.target;
         let copy_xy = |[x, y]: [i32; 2]| ctx.copy_text(format!("{x}, {y}"));
         match action {
+            Layer(index, action) => self.run_layer_action(ctx, key, index, action),
+            Fill | SelectLayer if self.layer_locked(key, self.layer) => self.report_locked_layer(),
+            Place(index, _) if self.layer_locked(key, index) => self.report_locked_layer(),
             Play => self.request_playtest_at(ctx, Some(menu.level)),
             GridPosition => copy_xy(menu.cell),
             LevelPosition => copy_xy(menu.level),
@@ -551,7 +600,7 @@ impl EditorApp {
                 }
             }
             CreateArea(layer, uid) => self.create_selected_area(ctx, key, layer, uid),
-            Name | Iid | Gid | Definition => {
+            Name | Iid | Gid | Definition | FindSimilar(_) => {
                 let Some(Hit {
                     layer,
                     element: Element::Entity(index) | Element::Point { entity: index, .. },
@@ -567,6 +616,11 @@ impl EditorApp {
                     return;
                 };
                 match action {
+                    FindSimilar(index) => {
+                        let field = index.and_then(|i| e["fieldInstances"].get(i));
+                        self.search_entries = Some(search::related_entities(project, e, field));
+                        self.open_project_search();
+                    }
                     Name => ctx.copy_text(text(e, "__identifier", "").to_owned()),
                     Iid => ctx.copy_text(text(e, "iid", "").to_owned()),
                     Gid => {

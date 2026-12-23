@@ -41,7 +41,7 @@ impl EditorApp {
         else {
             return;
         };
-        if !self.canvas_layer_visible(key, self.layer)
+        if !self.layer_editable(key, self.layer)
             || layer["__type"] == "AutoLayer"
                 && self
                     .stamp

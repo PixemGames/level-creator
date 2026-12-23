@@ -102,9 +102,14 @@ fn keywords(raw: &str) -> String {
 fn matching<'a>(
     entries: &'a [Entry],
     normalized: &str,
+    show_empty: bool,
 ) -> impl Iterator<Item = (usize, &'a Entry)> {
     let words: Vec<_> = normalized.split_whitespace().collect();
-    let entries = if normalized.is_empty() { &[] } else { entries };
+    let entries = if !show_empty && normalized.is_empty() {
+        &[]
+    } else {
+        entries
+    };
     entries
         .iter()
         .enumerate()
@@ -372,8 +377,107 @@ const PREVIEW_ROWS: usize = 21;
 const ROW_HEIGHT: f32 = 23.333;
 const RESULTS_PADDING: f32 = 8.;
 
+struct EntityScope {
+    title: String,
+    filter: String,
+    matches: usize,
+}
+
+/// Exact definition and enum identity, independent of full-text indexing flags.
+pub(super) fn enum_value(field: &Value) -> Option<&str> {
+    let ty = field["__type"].as_str()?;
+    if !ty.starts_with("LocalEnum.") && !ty.starts_with("ExternEnum.") {
+        return None;
+    }
+    field["__value"].as_str().filter(|v| !v.is_empty())
+}
+
+pub(super) fn related_entities(
+    project: &Project,
+    entity: &Value,
+    field: Option<&Value>,
+) -> SearchIndex {
+    let name = text(entity, "__identifier", "Entity");
+    let mut title = name.to_owned();
+    if let Some(field) = field {
+        title.push_str(&format!(
+            " · {} = {}",
+            text(field, "__identifier", ""),
+            enum_value(field).unwrap_or_default()
+        ));
+    }
+    let mut entries = Vec::new();
+    for found in project.iter_entities() {
+        let e = found.entity;
+        if e["defUid"] != entity["defUid"] {
+            continue;
+        }
+        let fields = values(&e["fieldInstances"]);
+        if let Some(field) = field
+            && !fields.iter().any(|f| {
+                f["defUid"] == field["defUid"]
+                    && f["__type"] == field["__type"]
+                    && f["__value"] == field["__value"]
+            })
+        {
+            continue;
+        }
+        let Some(iid) = e["iid"].as_str() else {
+            continue;
+        };
+        let Some(level) = project.level_summary(found.level) else {
+            continue;
+        };
+        let layer = &level["layerInstances"][found.layer_index];
+        let mut context = text(level, "identifier", "").to_owned();
+        if project.json["worlds"]
+            .as_array()
+            .is_some_and(|ws| ws.len() > 1)
+            && let Some(world) = found.level.world
+        {
+            context = format!(
+                "{} / {context}",
+                text(&project.json["worlds"][world], "identifier", "")
+            );
+        }
+        let mut label = name.to_owned();
+        for f in fields {
+            let value = if f["__identifier"] == "gid" {
+                f["__value"].as_str()
+            } else {
+                enum_value(f)
+            };
+            if let Some(value) = value.filter(|v| !v.is_empty()) {
+                label.push_str(" · ");
+                label.push_str(value);
+            }
+        }
+        label.push_str(&format!("  ({}, {})", e["__grid"][0], e["__grid"][1]));
+        entries.push(Entry {
+            category: Category::Entity,
+            keywords: keywords(&format!(
+                "{context} {label} {iid} {}",
+                text(layer, "__identifier", "")
+            )),
+            context,
+            title: label,
+            destination: Destination::Entity(iid.into()),
+        });
+    }
+    SearchIndex {
+        entries,
+        scope: Some(EntityScope {
+            title,
+            filter: String::new(),
+            matches: 0,
+        }),
+        ..Default::default()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SearchIndex {
+    scope: Option<EntityScope>,
     entries: Vec<Entry>,
     query: String,
     width: f32,
@@ -390,6 +494,10 @@ struct SearchRow {
 
 impl SearchIndex {
     fn layout(&mut self, ui: &egui::Ui, query: &str, expanded: bool, width: f32) {
+        let query = self
+            .scope
+            .as_ref()
+            .map_or(query, |scope| scope.filter.as_str());
         let pixels_per_point = ui.pixels_per_point();
         if self.query == query
             && self.width == width
@@ -406,11 +514,20 @@ impl SearchIndex {
         self.rows.clear();
         let limit = if expanded { usize::MAX } else { PREVIEW_ROWS };
         let mut top = 0.;
-        for (entry, result) in matching(&self.entries, &keywords(query)).take(limit) {
+        let normalized = keywords(query);
+        let mut results = matching(&self.entries, &normalized, self.scope.is_some());
+        for (entry, result) in results.by_ref().take(limit) {
             let (title, _) = result_labels(ui, result, width);
             let height = ROW_HEIGHT.max(title.size().y + 6.);
             self.rows.push(SearchRow { entry, top, height });
             top += height;
+        }
+        if let Some(scope) = &mut self.scope {
+            scope.matches = if normalized.is_empty() {
+                self.entries.len()
+            } else {
+                self.rows.len() + results.count()
+            };
         }
     }
 }
@@ -610,7 +727,7 @@ impl EditorApp {
             .as_deref()
             .map(search_index)
             .unwrap_or_default();
-        matching(&index, &keywords(query))
+        matching(&index, &keywords(query), false)
             .map(|(_, entry)| entry.clone())
             .collect()
     }
@@ -625,7 +742,11 @@ impl EditorApp {
         if self.is_busy() {
             return;
         }
-        let opening = self.search_entries.is_none();
+        let related = self
+            .search_entries
+            .as_ref()
+            .is_some_and(|index| index.scope.is_some());
+        let opening = self.search_entries.is_none() || (related && !self.search_focus);
         let id = egui::Id::new("command-palette");
         let width = 733.333_f32.min(ctx.content_rect().width() - 16.).max(1.);
         let modal = egui::Modal::new(id)
@@ -635,10 +756,20 @@ impl EditorApp {
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let (query, hint) = if let Some(index) = self.search_entries.as_mut()
+                    && let Some(scope) = &mut index.scope
+                {
+                    (
+                        &mut scope.filter,
+                        "Filter by level, layer, enum value or ID",
+                    )
+                } else {
+                    (&mut self.search, "Search for worlds, levels, entities etc.")
+                };
                 let input = ui.add_sized(
                     [width, 33.],
-                    panels::source_controls::form_text_box(&mut self.search)
-                        .hint_text(locale::tr(ui, "Search for worlds, levels, entities etc."))
+                    panels::source_controls::form_text_box(query)
+                        .hint_text(locale::tr(ui, hint))
                         .font(FontId::proportional(14.667))
                         .background_color(theme::DARK)
                         .text_color(Color32::WHITE),
@@ -650,7 +781,7 @@ impl EditorApp {
                             .cursor
                             .set_char_range(Some(egui::text::CCursorRange::two(
                                 egui::text::CCursor::new(0),
-                                egui::text::CCursor::new(self.search.chars().count()),
+                                egui::text::CCursor::new(query.chars().count()),
                             )));
                         state.store(ctx, input.id);
                     }
@@ -662,7 +793,7 @@ impl EditorApp {
                     self.search_index = 0;
                     self.search_show_all = false;
                 }
-                if self.search.is_empty() {
+                if !related && self.search.is_empty() {
                     return None;
                 }
                 let index = self.search_entries.get_or_insert_with(|| SearchIndex {
@@ -676,6 +807,31 @@ impl EditorApp {
                 let layout_width = ui.available_width() - ui.spacing().scroll.allocated_width();
                 index.layout(ui, &self.search, self.search_show_all, layout_width);
                 let rows = &index.rows;
+                if let Some(scope) = &index.scope {
+                    let total = index.entries.len();
+                    let count = if scope.filter.is_empty() {
+                        total.to_string()
+                    } else {
+                        format!("{} / {total}", scope.matches)
+                    };
+                    egui::Frame::new()
+                        .fill(theme::DARK)
+                        .inner_margin(8.)
+                        .show(ui, |ui| {
+                            ui.set_width((width - 16.).max(1.));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {}  ({count})",
+                                    locale::tr(ui, "Find similar"),
+                                    scope.title
+                                ))
+                                .color(theme::ACCENT),
+                            );
+                            if rows.is_empty() {
+                                ui.label(locale::tr(ui, "No matching entities"));
+                            }
+                        });
+                }
                 let last = rows.last()?;
                 let rows_height = last.top + last.height;
 
@@ -703,10 +859,21 @@ impl EditorApp {
                     }
                     None
                 });
-                let more = !self.search_show_all && rows.len() == PREVIEW_ROWS;
+                let more = !self.search_show_all
+                    && index
+                        .scope
+                        .as_ref()
+                        .map_or(rows.len() == PREVIEW_ROWS, |scope| {
+                            scope.matches > rows.len()
+                        });
                 let content_height =
                     rows_height + 2. * RESULTS_PADDING + if more { 37. } else { 0. };
-                let height = content_height.min(ctx.content_rect().height() * 0.85);
+                let mut height = content_height.min(ctx.content_rect().height() * 0.85);
+                if related {
+                    height = height.min(
+                        (ctx.content_rect().bottom() - ui.cursor().top() - 16.).max(ROW_HEIGHT),
+                    );
+                }
                 ui.add_space(8.);
                 egui::Frame::new()
                     .fill(theme::DARK)
@@ -792,7 +959,11 @@ impl EditorApp {
             self.search_entries = None;
         }
         if !close && let Some(destination) = modal.inner {
-            self.select_search_destination(destination);
+            if related && let Destination::Entity(iid) = &destination {
+                self.follow_entity(iid);
+            } else {
+                self.select_search_destination(destination);
+            }
         }
     }
 }

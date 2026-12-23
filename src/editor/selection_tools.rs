@@ -29,7 +29,7 @@ impl EditorApp {
         };
         json!(project.level(key).and_then(|l|l["layerInstances"].as_array()).into_iter().flatten().enumerate().map(|(index,layer)|{
             let origin=canvas::layer_to_world(project,key,index,&self.viewport,[0.0,0.0]);let unit=canvas::layer_to_world(project,key,index,&self.viewport,[1.0,0.0]);
-            let visible=self.canvas_layer_visible(key,index)&&(!self.single_layer||index==self.layer);
+            let visible=self.layer_editable(key,index)&&(!self.single_layer||index==self.layer);
             json!({"layerDefUid":layer["layerDefUid"],"origin":origin,"scale":unit[0]-origin[0],"visible":visible})
         }).collect::<Vec<_>>())
     }
@@ -207,7 +207,45 @@ impl EditorApp {
                     })
             })
     }
+    // Paste maps source layers to destination instances by definition UID.
+    // Reject the whole operation so a mixed clipboard never pastes partially.
+    pub(super) fn group_touches_locked_layer(&self, key: LevelKey, group: &Value) -> bool {
+        if self.locked_layers.is_empty() {
+            return false;
+        }
+        let Some(level) = self.project.as_ref().and_then(|p| p.level(key)) else {
+            return false;
+        };
+        canvas::values(&level["layerInstances"])
+            .iter()
+            .any(|layer| {
+                layer["iid"]
+                    .as_str()
+                    .is_some_and(|iid| self.locked_layers.contains(iid))
+                    && canvas::values(&group["layers"]).iter().any(|entry| {
+                        // Marquees also store empty layer records. Blank destination
+                        // cells are protected separately by selection_geometries.
+                        entry["layerDefUid"] == layer["layerDefUid"]
+                            && [
+                                &entry["cellMask"],
+                                &entry["points"],
+                                &entry["clipboard"]["gridTiles"],
+                                &entry["clipboard"]["entityInstances"],
+                            ]
+                            .into_iter()
+                            .any(|items| !canvas::values(items).is_empty())
+                    })
+            })
+    }
+
     pub(super) fn set_selection_group(&mut self, group: Value) {
+        if self
+            .selected
+            .is_some_and(|key| self.group_touches_locked_layer(key, &group))
+        {
+            self.clear_canvas_target();
+            return;
+        }
         if group["elementCount"].as_u64().is_some_and(|n| n > 1) {
             self.entity_index = None;
             if self.panel == Some(Panel::Entity) {
@@ -270,7 +308,10 @@ impl EditorApp {
         let Some(project) = &self.project else {
             return vec![];
         };
-        let Some(level) = self.selected.and_then(|k| project.level(k)) else {
+        let Some(key) = self.selected else {
+            return vec![];
+        };
+        let Some(level) = project.level(key) else {
             return vec![];
         };
         level["layerInstances"]
@@ -286,6 +327,7 @@ impl EditorApp {
                     || (!self.single_layer
                         && d.is_some_and(|d| d["canSelectWhenInactive"] != false)))
                     && l["__type"] != "AutoLayer"
+                    && !self.layer_locked(key, *i)
             })
             .map(|(i, _)| i)
             .collect()
@@ -468,7 +510,7 @@ impl EditorApp {
         let Some(group) = self.selection_group.clone() else {
             return;
         };
-        if group["elementCount"] == 0 {
+        if group["elementCount"] == 0 || self.group_touches_locked_layer(key, &group) {
             return;
         }
         let geometries = self.selection_geometries(key);
@@ -498,6 +540,17 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn start_paste(&mut self) {
+        if let (Some(key), Some(value)) = (self.selected, &self.clipboard)
+            && (self.layer_locked(key, self.layer) || self.group_touches_locked_layer(key, value))
+        {
+            self.stamp = None;
+            self.report_locked_layer();
+            return;
+        }
+        self.stamp = self.clipboard.clone();
+    }
+
     pub(super) fn paste_at(&mut self, cell: [i32; 2]) {
         let Some(key) = self.selected else {
             return;
@@ -505,6 +558,10 @@ impl EditorApp {
         let Some(value) = self.stamp.clone().or_else(|| self.clipboard.clone()) else {
             return;
         };
+        if self.layer_locked(key, self.layer) || self.group_touches_locked_layer(key, &value) {
+            self.report_locked_layer();
+            return;
+        }
         let index = self.layer;
         let flips = self.flips;
         let stack = self.tile_stacking;
@@ -567,6 +624,9 @@ impl EditorApp {
             self.capture_selection(region);
         }
         let removed = if let Some(group) = self.selection_group.clone() {
+            if self.group_touches_locked_layer(key, &group) {
+                return;
+            }
             self.edit_level_marked("Selection deleted", key, |p, history| {
                 bleep::mark_group(history, p, key, &group, true);
                 p.delete_selection_group(key, &group)
@@ -574,6 +634,9 @@ impl EditorApp {
             .is_some()
         } else if let Some(index) = self.entity_index {
             let layer = self.layer;
+            if self.layer_locked(key, layer) {
+                return;
+            }
             self.edit_level_marked("Entity deleted", key, |p, history| {
                 if let Some(entity) = p
                     .layer(key, layer)

@@ -155,7 +155,12 @@ impl EditorApp {
             .order(egui::Order::Middle)
             .anchor(egui::Align2::RIGHT_CENTER, egui::Vec2::ZERO)
             .movable(false)
-            .enabled(self.save_failure.is_none())
+            .enabled(
+                self.save_failure.is_none()
+                    && !self
+                        .selected
+                        .is_some_and(|key| self.layer_locked(key, self.layer)),
+            )
             .constrain(false)
             .default_width(state.width)
             .default_height(max_height)

@@ -631,6 +631,9 @@ impl EditorApp {
         } else {
             return;
         };
+        if self.layer_locked(key, layer_index) {
+            return;
+        }
         let Some(layer) = layers.get(layer_index) else {
             return;
         };
@@ -741,7 +744,7 @@ impl EditorApp {
         true
     }
 
-    fn open_project_search(&mut self) {
+    pub(super) fn open_project_search(&mut self) {
         if !self.command_palette {
             self.search_index = 0;
             self.search_show_all = false;
@@ -1004,7 +1007,7 @@ impl EditorApp {
                         {
                             self.clipboard = Some(value);
                         }
-                        self.stamp = self.clipboard.clone();
+                        self.start_paste();
                         continue;
                     }
                     _ => {}
@@ -1133,7 +1136,7 @@ impl EditorApp {
                     Key::A if !focus => self.select_all(),
                     Key::C if !focus => self.copy_selection(ctx, false),
                     Key::X if !focus => self.copy_selection(ctx, true),
-                    Key::V if !focus => self.stamp = self.clipboard.clone(),
+                    Key::V if !focus => self.start_paste(),
                     Key::ArrowUp | Key::ArrowDown if !focus && !self.command_palette => {
                         self.change_entity_depth(key == Key::ArrowUp, modifiers.shift)
                     }

@@ -307,7 +307,10 @@ impl EditorApp {
                 ],
             );
         }
-        if let Some(group) = self.selection_group.take() {
+        if self.layer_locked(key, layer) {
+            self.clear_canvas_target();
+            self.report_locked_layer();
+        } else if let Some(group) = self.selection_group.take() {
             self.set_selection_group(group);
         }
         true

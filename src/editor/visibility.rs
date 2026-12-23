@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum LayerAction {
+    Visibility,
+    Solo,
+    Lock,
+}
+
 pub(super) struct LayerVisibilityPress {
     key: LevelKey,
     origin: usize,
@@ -126,6 +133,113 @@ impl EditorApp {
                     canvas::layer_visible_in_tiles_only(text(layer, "__type", ""), def)
                 }))
     }
+    pub(super) fn layer_locked(&self, key: LevelKey, index: usize) -> bool {
+        !self.locked_layers.is_empty()
+            && self
+                .project
+                .as_ref()
+                .and_then(|p| p.layer(key, index))
+                .and_then(|l| l["iid"].as_str())
+                .is_some_and(|iid| self.locked_layers.contains(iid))
+    }
+
+    pub(super) fn layer_editable(&self, key: LevelKey, index: usize) -> bool {
+        self.canvas_layer_visible(key, index) && !self.layer_locked(key, index)
+    }
+
+    pub(super) fn report_locked_layer(&mut self) {
+        let label = "Layer locked";
+        let message = self
+            .repaint
+            .as_ref()
+            .map_or(label, |ctx| locale::tr_ctx(ctx, label));
+        self.notify_quick(message.into());
+    }
+
+    fn other_layers(&self, key: LevelKey, index: usize) -> impl Iterator<Item = usize> + use<> {
+        let count = self
+            .project
+            .as_ref()
+            .and_then(|p| p.level(key))
+            .and_then(|l| l["layerInstances"].as_array())
+            .map_or(0, Vec::len);
+        (0..count).filter(move |i| *i != index)
+    }
+
+    fn only_visible_layer(&self, key: LevelKey, index: usize) -> bool {
+        self.layer_visible(key, index)
+            && self
+                .other_layers(key, index)
+                .all(|i| !self.layer_visible(key, i))
+    }
+
+    pub(super) fn layer_action_rows<A>(
+        &self,
+        ctx: &egui::Context,
+        key: LevelKey,
+        index: usize,
+        wrap: impl Fn(LayerAction) -> A,
+    ) -> Vec<context_menu::Row<A>> {
+        use context_menu::Row;
+        let locked = self.layer_locked(key, index);
+        let solo = if self.only_visible_layer(key, index) {
+            "Show all layers"
+        } else {
+            "Show only this layer"
+        };
+        vec![
+            Row::translated(ctx, "Toggle visibility", wrap(LayerAction::Visibility))
+                .icon(egui::include_image!("../../assets/icons/visible.png")),
+            Row::translated(ctx, solo, wrap(LayerAction::Solo))
+                .icon(egui::include_image!("../../assets/icons/singleLayer.svg")),
+            Row::translated(
+                ctx,
+                if locked { "Unlock layer" } else { "Lock layer" },
+                wrap(LayerAction::Lock),
+            )
+            .icon(if locked {
+                egui::include_image!("../../assets/icons/unlock.svg")
+            } else {
+                egui::include_image!("../../assets/icons/lock.svg")
+            }),
+        ]
+    }
+
+    pub(super) fn run_layer_action(
+        &mut self,
+        ctx: &egui::Context,
+        key: LevelKey,
+        index: usize,
+        action: LayerAction,
+    ) {
+        if action != LayerAction::Lock {
+            self.toggle_layer_visibility(
+                key,
+                index,
+                action == LayerAction::Solo || ctx.input(|i| i.modifiers.shift),
+            );
+            return;
+        }
+        // Instance IIDs survive layer reordering. A lock never changes the project or its history.
+        let Some(iid) = self
+            .project
+            .as_ref()
+            .and_then(|p| p.layer(key, index))
+            .and_then(|l| l["iid"].as_str())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if !self.locked_layers.remove(&iid) {
+            self.finish_gesture();
+            self.finish_stroke();
+            self.cancel_field_pick();
+            self.clear_canvas_target();
+            self.locked_layers.insert(iid);
+        }
+        ctx.request_repaint();
+    }
+
     pub(super) fn toggle_layer_visibility(&mut self, key: LevelKey, index: usize, solo: bool) {
         self.finish_gesture();
         self.finish_stroke();
@@ -136,15 +250,8 @@ impl EditorApp {
             self.set_layer_visibility(key, index, !visible);
             return;
         }
-        let count = self
-            .project
-            .as_ref()
-            .and_then(|p| p.level(key))
-            .and_then(|l| l["layerInstances"].as_array())
-            .map_or(0, Vec::len);
-        let others = (0..count).filter(|i| *i != index);
-        let show_all = visible && others.clone().all(|i| !self.layer_visible(key, i));
-        for i in others {
+        let show_all = self.only_visible_layer(key, index);
+        for i in self.other_layers(key, index) {
             self.set_layer_visibility(key, i, show_all);
         }
         self.set_layer_visibility(key, index, true);

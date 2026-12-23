@@ -281,6 +281,7 @@ pub struct EditorApp {
     camera_motion: CameraMotion,
     assets: Assets,
     hidden: HashSet<i64>,
+    locked_layers: HashSet<String>,
     layer_visibility_press: Option<visibility::LayerVisibilityPress>,
     layer_context_menu: Option<(i64, egui::Pos2)>,
     world: bool,
@@ -536,6 +537,7 @@ impl EditorApp {
             camera_motion: CameraMotion::default(),
             assets: Assets::default(),
             hidden: HashSet::new(),
+            locked_layers: HashSet::new(),
             layer_visibility_press: None,
             layer_context_menu: None,
             world: false,
@@ -804,6 +806,7 @@ impl EditorApp {
         self.layer_dialog = None;
         self.atlas_remaps.clear();
         self.hidden.clear();
+        self.locked_layers.clear();
         self.dirty = false;
         self.clear_stroke_controls();
         self.picking_map_brush = false;

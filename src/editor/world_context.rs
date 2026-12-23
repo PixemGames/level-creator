@@ -1759,6 +1759,183 @@ mod tests {
     }
 
     #[test]
+    fn canvas_menu_find_similar_filters_exact_enums_and_follows_across_levels() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let mob = p.add_entity_def("Mob", 16, 16).unwrap();
+        let boss = p.add_entity_def("Boss", 16, 16).unwrap();
+        p.update_entity_definition(mob, &json!({"pivotX":0.,"pivotY":0.}))
+            .unwrap();
+        let cave = p.add_level(None, "Cave", 256, 256).unwrap();
+        for (key, uid, x, value) in [
+            (K, mob, 64, "BAT"),
+            (K, mob, 96, "BATTLE"),
+            (K, boss, 128, "BAT"),
+            (cave, mob, 112, "BAT"),
+        ] {
+            p.add_entity(key, 0, uid, x, 64).unwrap();
+            let e = p.layer_mut(key, 0).unwrap()["entityInstances"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap();
+            e["fieldInstances"] = json!([
+                {"__identifier":"type","__type":"LocalEnum.Kind","defUid":75,"__value":value},
+                {"__identifier":"gid","__type":"String","defUid":76,"__value":"BAT"}
+            ]);
+        }
+        let (mut a, ctx) = level_canvas(p);
+        a.search = "previous query".into();
+        let before = a.project.as_ref().unwrap().json.clone();
+        let pos = egui::pos2(344., 244.);
+        let out = alt_right(&mut a, &ctx, pos);
+        let menu = submenu(&mut a, &ctx, &out, "FIND SIMILAR");
+        label_center(&menu, "All Mob instances");
+        click(&mut a, &ctx, label_center(&menu, "type = BAT"));
+        assert!(a.command_palette && !a.world_context.menu_open());
+        let none = egui::Modifiers::NONE;
+        let out = frame(&mut a, &ctx, vec![], none);
+        label_center(&out, "Find similar · Mob · type = BAT  (2)");
+        let filtered = frame(&mut a, &ctx, vec![egui::Event::Text("Cave".into())], none);
+        label_center(&filtered, "Find similar · Mob · type = BAT  (1 / 2)");
+        frame(
+            &mut a,
+            &ctx,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: none,
+            }],
+            none,
+        );
+        assert_eq!(a.selected, Some(cave));
+        assert_eq!(a.entity_index, Some(0));
+        assert_eq!(a.panel, Some(Panel::Entity));
+        assert_eq!(a.search, "previous query");
+        assert!(!a.command_palette && !a.dirty && !a.history.can_undo());
+        assert_eq!(a.project.as_ref().unwrap().json, before);
+    }
+
+    #[test]
+    fn canvas_menu_layer_lock_stops_paint_and_erase_without_editing_the_map() {
+        let mut p = Project::new();
+        p.add_layer("Terrain", "IntGrid", 16).unwrap();
+        let next = p.add_level(None, "Cave", 256, 256).unwrap();
+        p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        locale::set(&ctx, locale::Language::SimplifiedChinese);
+        let before = a.project.as_ref().unwrap().json.clone();
+        let pos = egui::pos2(344., 244.);
+        let out = alt_right(&mut a, &ctx, pos);
+        let menu = submenu(&mut a, &ctx, &out, "图层 Terrain");
+        click(&mut a, &ctx, label_center(&menu, "锁定图层"));
+        assert!(a.layer_visible(K, 0) && a.layer_locked(K, 0));
+        assert!(!a.layer_locked(next, 0));
+        right_click(&mut a, &ctx, pos);
+        click(&mut a, &ctx, egui::pos2(360., 244.));
+        assert!(!a.stroke && !a.dirty && !a.history.can_undo());
+        assert_eq!(a.project.as_ref().unwrap().json, before);
+        let out = alt_right(&mut a, &ctx, pos);
+        let menu = submenu(&mut a, &ctx, &out, "图层 Terrain");
+        click(&mut a, &ctx, label_center(&menu, "解锁图层"));
+        assert!(!a.layer_locked(K, 0));
+        right_click(&mut a, &ctx, pos);
+        assert_eq!(
+            a.project.as_ref().unwrap().layer(K, 0).unwrap()["intGridCsv"][68],
+            0
+        );
+        a.run_layer_action(&ctx, K, 0, visibility::LayerAction::Lock);
+        a.set_project(Project::new());
+        assert!(a.locked_layers.is_empty());
+    }
+
+    #[test]
+    fn canvas_menu_layer_lock_protects_bulk_selections_and_mixed_paste() {
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        p.add_layer("Front", "IntGrid", 16).unwrap();
+        for i in [0, 1] {
+            p.paint_int_grid(K, i, 4, 4, 1).unwrap();
+        }
+        let (mut a, ctx) = level_canvas(p);
+        a.single_layer = false;
+        a.select_all();
+        assert_eq!(a.selection_group.as_ref().unwrap()["elementCount"], 2);
+        a.copy_selection(&ctx, false);
+        let before = a.project.as_ref().unwrap().json.clone();
+        a.run_layer_action(&ctx, K, 1, visibility::LayerAction::Lock);
+        assert!(a.selection_group.is_none());
+        a.start_paste();
+        assert!(a.stamp.is_none());
+        a.paste_at([7, 7]);
+        assert_eq!(a.project.as_ref().unwrap().json, before);
+        assert!(!a.dirty && !a.history.can_undo());
+        a.capture_selection([4, 4, 1, 1]);
+        assert_eq!(a.selection_group.as_ref().unwrap()["elementCount"], 1);
+        a.select_all();
+        assert_eq!(a.selection_group.as_ref().unwrap()["elementCount"], 1);
+        a.delete_selection();
+        let p = a.project.as_ref().unwrap();
+        assert_eq!(p.layer(K, 0).unwrap()["intGridCsv"][68], 0);
+        assert_eq!(p.layer(K, 1).unwrap()["intGridCsv"][68], 1);
+    }
+
+    #[test]
+    fn canvas_menu_empty_space_paste_keeps_locked_destination_intact() {
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        p.add_layer("Front", "IntGrid", 16).unwrap();
+        p.paint_int_grid(K, 0, 1, 1, 1).unwrap();
+        p.paint_int_grid(K, 1, 4, 4, 1).unwrap();
+        let (mut a, ctx) = level_canvas(p);
+        a.single_layer = false;
+        a.settings.value["emptySpaceSelection"] = true.into();
+        a.capture_selection([1, 1, 2, 2]);
+        a.copy_selection(&ctx, false);
+        let group = a.clipboard.as_ref().unwrap();
+        assert_eq!(group["emptySpace"], true);
+        assert_eq!(group["layers"].as_array().unwrap().len(), 2);
+        let locked = a.project.as_ref().unwrap().layer(K, 1).unwrap().clone();
+        a.run_layer_action(&ctx, K, 1, visibility::LayerAction::Lock);
+        a.start_paste();
+        assert!(a.stamp.is_some());
+        a.paste_at([4, 4]);
+        let p = a.project.as_ref().unwrap();
+        assert_eq!(p.layer(K, 0).unwrap()["intGridCsv"][68], 1);
+        assert_eq!(p.layer(K, 1).unwrap(), &locked);
+    }
+
+    #[test]
+    fn canvas_menu_find_all_navigates_to_locked_instances_without_selecting_them() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let uid = p.add_entity_def("Mob", 16, 16).unwrap();
+        p.update_entity_definition(uid, &json!({"pivotX":0.,"pivotY":0.}))
+            .unwrap();
+        let cave = p.add_level(None, "Cave", 256, 256).unwrap();
+        for (key, x) in [(K, 64), (cave, 160)] {
+            p.add_entity(key, 0, uid, x, 64).unwrap();
+        }
+        let (mut a, ctx) = level_canvas(p);
+        a.run_layer_action(&ctx, cave, 0, visibility::LayerAction::Lock);
+        let out = alt_right(&mut a, &ctx, egui::pos2(344., 244.));
+        let menu = submenu(&mut a, &ctx, &out, "FIND SIMILAR");
+        click(&mut a, &ctx, label_center(&menu, "All Mob instances"));
+        let none = egui::Modifiers::NONE;
+        let out = frame(&mut a, &ctx, vec![], none);
+        label_center(&out, "Find similar · Mob  (2)");
+        click(&mut a, &ctx, label_center(&out, "Cave"));
+        assert_eq!(a.selected, Some(cave));
+        assert_eq!(a.viewport.center, [160., 64.]);
+        assert!(a.entity_index.is_none() && a.selection_group.is_none());
+        assert_ne!(a.panel, Some(Panel::Entity));
+        a.delete_selection();
+        assert!(!a.dirty && !a.history.can_undo());
+    }
+
+    #[test]
     fn canvas_menu_cross_level_links_follow_both_ways_without_editing() {
         let mut p = Project::new();
         p.add_layer("Actors", "Entities", 16).unwrap();

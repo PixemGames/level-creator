@@ -1935,6 +1935,20 @@ mod tests {
         assert!(app.layer_visible(key, 1));
         assert_eq!(app.layer, 0);
 
+        for (name, upper_visible, locked) in [
+            ("SHOW ONLY THIS LAYER", false, false),
+            ("SHOW ALL LAYERS", true, false),
+            ("LOCK LAYER", true, true),
+            ("UNLOCK LAYER", true, false),
+        ] {
+            let menu = open_menu(&mut app, lower);
+            click(&mut app, &ctx, label(&menu, name).center());
+            assert_eq!(app.layer_visible(key, 0), upper_visible);
+            assert!(app.layer_visible(key, 1));
+            assert_eq!(app.layer_locked(key, 1), locked);
+            assert_eq!(app.layer, 0);
+        }
+
         let menu = open_menu(&mut app, lower);
         click(
             &mut app,

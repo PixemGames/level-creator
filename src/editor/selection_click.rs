@@ -237,7 +237,8 @@ impl EditorApp {
             let Some(def) = project.layer_def(uid) else {
                 return false;
             };
-            !(layer["visible"] == false
+            !(self.layer_locked(key, index)
+                || layer["visible"] == false
                 || self.hidden.contains(&uid)
                 || (index != self.layer
                     && (def["canSelectWhenInactive"] == false
