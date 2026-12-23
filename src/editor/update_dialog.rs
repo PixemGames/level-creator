@@ -2,13 +2,50 @@ use super::chrome::ActionTooltip as _;
 use super::panels::source_controls;
 use super::*;
 use crate::updater::{self, State, Updater};
+use app_log::Level;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Default)]
 struct Dialog {
     updater: Updater,
+    settings: Option<PathBuf>,
     open: bool,
+}
+
+impl Dialog {
+    fn log(&self, level: Level, message: &str) {
+        app_log::event(self.settings.as_deref(), level, message);
+    }
+
+    fn poll(&mut self) {
+        let phase = match self.updater.state {
+            State::Checking => "check",
+            State::Downloading { .. } => "download",
+            State::Installing => "installation",
+            _ => return self.updater.poll(),
+        };
+        self.updater.poll();
+        match &self.updater.state {
+            State::Current(version) => {
+                self.log(Level::Info, &format!("Update check: v{version} is current"))
+            }
+            State::Available(release) => self.log(
+                Level::Info,
+                &format!("Update available: v{}", release.version),
+            ),
+            State::Ready(version) => self.log(
+                Level::Info,
+                &format!("Update v{version} downloaded and verified"),
+            ),
+            State::Restarting => self.log(Level::Info, "Update installer ready, restarting editor"),
+            State::Cancelled => self.log(Level::Warning, &format!("Update {phase} cancelled")),
+            State::Failed(error) => {
+                self.log(Level::Error, &format!("Update {phase} failed: {error}"))
+            }
+            _ => {}
+        }
+    }
 }
 
 fn id() -> egui::Id {
@@ -53,10 +90,14 @@ pub(super) fn is_open(ctx: &egui::Context) -> bool {
 fn check(dialog: &mut Dialog, ctx: &egui::Context) {
     let ctx = ctx.clone();
     dialog.updater.check(move || ctx.request_repaint());
+    dialog.log(Level::Info, "Checking for updates");
 }
 fn download(dialog: &mut Dialog, ctx: &egui::Context) {
     let ctx = ctx.clone();
     dialog.updater.download(move || ctx.request_repaint());
+    if let State::Downloading { version, .. } = &dialog.updater.state {
+        dialog.log(Level::Info, &format!("Downloading update v{version}"));
+    }
 }
 
 impl EditorApp {
@@ -76,7 +117,12 @@ impl EditorApp {
         }
         let state = state(ctx);
         let mut dialog = state.lock().unwrap_or_else(|e| e.into_inner());
+        dialog.settings = self.settings.path.clone();
         if let Some(error) = updater::prior_install_failure() {
+            dialog.log(
+                Level::Error,
+                &format!("Previous update installation failed: {error}"),
+            );
             dialog.updater.state = State::Failed(error);
             dialog.open = true;
         } else {
@@ -115,6 +161,9 @@ impl EditorApp {
         dialog
             .updater
             .install(reopen, move || wake.request_repaint());
+        if matches!(dialog.updater.state, State::Installing) {
+            dialog.log(Level::Info, "Starting update installation");
+        }
     }
     pub(super) fn update_dialog(&mut self, ctx: &egui::Context) {
         if MAC_APP_STORE {
@@ -122,7 +171,7 @@ impl EditorApp {
         }
         let state = state(ctx);
         let mut dialog = state.lock().unwrap_or_else(|e| e.into_inner());
-        dialog.updater.poll();
+        dialog.poll();
         if self.settings.bool("autoInstallUpdates")
             && matches!(dialog.updater.state, State::Available(_))
         {

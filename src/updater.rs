@@ -597,13 +597,27 @@ fn send_ready() -> Result<()> {
         .map_err(|e| e.to_string())
 }
 /// Called only after the new editor has completed its first successful UI frame.
-pub fn mark_started() {
+pub fn mark_started(settings: Option<&Path>) {
+    use crate::app::app_log::{self, Level};
     if std::env::var_os("LDTK_UPDATE_READY_ADDR").is_none() || STARTED.swap(true, Ordering::Relaxed)
     {
         return;
     }
-    std::thread::spawn(|| {
-        if send_ready().is_ok() {
+    let settings = settings.map(Path::to_owned);
+    std::thread::spawn(move || {
+        let result = send_ready();
+        if let Err(error) = result {
+            app_log::event(
+                settings.as_deref(),
+                Level::Error,
+                &format!("Update restart acknowledgement failed: {error}"),
+            );
+        } else {
+            app_log::event(
+                settings.as_deref(),
+                Level::Info,
+                "Update restart acknowledged",
+            );
             // The helper writes cleanup-pending after observing our ACK. On Windows
             // its own EXE remains locked until it exits, so retry from the new app.
             for _ in 0..20 {

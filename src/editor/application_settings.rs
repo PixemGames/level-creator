@@ -201,7 +201,9 @@ impl EditorApp {
                         });
                 });
             });
-        if close || modal.should_close() {
+        if log_viewer::is_open(ctx) {
+            log_viewer::show(ctx, modal.response.layer_id);
+        } else if close || modal.should_close() {
             self.show_panel(None);
         }
     }
@@ -329,7 +331,10 @@ impl EditorApp {
                         let path_width = (ui.available_width()-2.*(FORM_ICON_SIZE+ui.spacing().item_spacing.x)).max(40.);
                         let mut display = path.display().to_string();
                         ui.add_sized([path_width,30.], source_controls::form_text_box(&mut display).interactive(false));
-                        text_editor::log_editor(ui,&path);
+                        if form_icon_button(ui, egui::include_image!("../../assets/icons/edit.svg"), "View logs", true)
+                            .action_tooltip(locale::tr(ui, "View logs")).clicked() {
+                            log_viewer::open(ui.ctx(), path.clone());
+                        }
                         if form_icon_button(ui, egui::include_image!("../../assets/icons/locate.svg"), "Locate log file", true)
                             .action_tooltip(locale::tr(ui, "Locate log file")).clicked()
                             && let Err(error)=home_files::locate(&path,true) { self.status=error.to_string(); self.status_error=true; }

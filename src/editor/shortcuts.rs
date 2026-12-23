@@ -844,6 +844,7 @@ impl EditorApp {
             return;
         }
         if update_dialog::is_open(ctx)
+            || log_viewer::is_open(ctx)
             || self.layer_dialog.is_some()
             || !self.atlas_remaps.is_empty()
         {

@@ -626,31 +626,6 @@ pub(super) fn external_file_editor(ui: &mut egui::Ui, path: &Path, clicked: bool
     }
 }
 
-pub(super) fn log_editor(ui: &mut egui::Ui, path: &Path) {
-    let owner = ui.make_persistent_id("app-log-viewer");
-    let clicked = panels::source_controls::form_icon_button(
-        ui,
-        egui::include_image!("../../assets/icons/edit.svg"),
-        "View logs",
-        true,
-    )
-    .action_tooltip(locale::tr(ui, "View logs"))
-    .clicked();
-    if clicked {
-        app_log::flush();
-        let contents = std::fs::read_to_string(path).unwrap_or_default();
-        open(
-            ui.ctx(),
-            owner,
-            &contents,
-            locale::tr(ui, "LDtk logs"),
-            "LangLog",
-            true,
-        );
-    }
-    let _ = show(ui, owner);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

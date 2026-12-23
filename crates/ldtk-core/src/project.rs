@@ -2933,6 +2933,11 @@ fn backup_timestamp() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    local_timestamp(secs)
+}
+
+/// Format Unix seconds in local time for filenames, falling back to UTC.
+pub fn local_timestamp(secs: u64) -> String {
     #[cfg(any(unix, windows))]
     if let Some(local) = recovery::local_backup_timestamp(secs) {
         return local;

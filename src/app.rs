@@ -1,5 +1,5 @@
 #[path = "editor/app_log.rs"]
-mod app_log;
+pub(crate) mod app_log;
 #[path = "editor/bake_dialog.rs"]
 mod bake_dialog;
 #[path = "editor/bleep.rs"]
@@ -47,6 +47,8 @@ mod level_resize;
 mod library;
 #[path = "editor/locale.rs"]
 mod locale;
+#[path = "editor/log_viewer.rs"]
+mod log_viewer;
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
 #[path = "editor/macos_store.rs"]
 mod macos_store;
@@ -453,6 +455,11 @@ impl EditorApp {
         window_placement: settings::WindowPlacement,
     ) -> Self {
         let mut app = Self::with_settings(settings, window_placement);
+        app_log::event(
+            app.settings.path.as_deref(),
+            app_log::Level::Info,
+            concat!("Level Editor v", env!("CARGO_PKG_VERSION"), " started"),
+        );
         if app.window_placement.maximized || app.settings.bool("startFullScreen") {
             app.startup_window = Some(StartupWindow::NotYetMapped);
         }
@@ -1765,7 +1772,7 @@ impl EditorApp {
             .map(|s| s * 1000.0)
             .unwrap_or(started.elapsed().as_secs_f32() * 1000.0);
         if !MAC_APP_STORE {
-            crate::updater::mark_started();
+            crate::updater::mark_started(self.settings.path.as_deref());
         }
     }
 }
