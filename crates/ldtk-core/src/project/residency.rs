@@ -54,6 +54,14 @@ pub struct WorldLayer {
     raw: [Arc<RawValue>; 3],
 }
 
+impl WorldLayer {
+    /// Authored tiles retain flip and opacity, which the overview omits.
+    /// Decode only this layer, leaving the cell grid and auto tiles packed.
+    pub fn authored_tiles(&self) -> Value {
+        serde_json::from_str(self.raw[1].get()).expect("validated gridTiles")
+    }
+}
+
 #[derive(Debug)]
 pub struct WorldTile {
     pub px: [i32; 2],

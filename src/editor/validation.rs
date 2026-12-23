@@ -1,6 +1,7 @@
 //! External project checks use a local command, never a command supplied by the project.
 //! The child owns no UI. A private, single-use result file avoids stale reports.
 use super::*;
+use ldtk_core::WorldLayer;
 use std::io;
 use std::sync::Arc;
 
@@ -18,11 +19,16 @@ fn fields(item: &Value) -> Value {
 
 // Hash authored visual values in drawing order. Keep the change report small
 // and ignore auto-generated tiles and editor-only cell metadata.
-fn artwork_fingerprint(level: &Value) -> String {
+fn artwork_fingerprint(level: &Value, packed: &[WorldLayer]) -> String {
     use sha2::{Digest, Sha256};
     let mut art = Sha256::new();
     serde_json::to_writer(&mut art, &level["bgRelPath"]).expect("hash background");
-    for layer in level["layerInstances"].as_array().into_iter().flatten() {
+    for (index, layer) in level["layerInstances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         if layer["__type"] != "Tiles" && layer["__tilesetDefUid"].is_null() {
             continue;
         }
@@ -38,7 +44,12 @@ fn artwork_fingerprint(level: &Value) -> String {
             ),
         )
         .expect("hash tile layer");
-        for tile in layer["gridTiles"].as_array().into_iter().flatten() {
+        let manual = packed
+            .get(index)
+            .filter(|p| !p.manual.is_empty())
+            .map(WorldLayer::authored_tiles);
+        let tiles = manual.as_ref().unwrap_or(&layer["gridTiles"]);
+        for tile in tiles.as_array().into_iter().flatten() {
             serde_json::to_writer(&mut art, &(&tile["px"], &tile["t"], &tile["f"], &tile["a"]))
                 .expect("hash tile");
         }
@@ -46,18 +57,31 @@ fn artwork_fingerprint(level: &Value) -> String {
     format!("{:x}", art.finalize())
 }
 
-fn snapshot<T: std::borrow::Borrow<Value>>(levels: impl IntoIterator<Item = T>) -> Value {
+fn snapshot_layers<'a>(levels: impl IntoIterator<Item = (&'a Value, &'a [WorldLayer])>) -> Value {
     use sha2::{Digest, Sha256};
     let mut result = serde_json::Map::new();
-    for level in levels {
-        let level = level.borrow();
+    for (level, packed) in levels {
         let Some(id) = level["iid"].as_str() else {
             continue;
         };
         let mut entities = serde_json::Map::new();
         let mut grid = Sha256::new();
-        for layer in level["layerInstances"].as_array().into_iter().flatten() {
-            if let Some(cells) = layer["intGridCsv"].as_array().filter(|v| !v.is_empty()) {
+        for (index, layer) in level["layerInstances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            // Hash the same values before and after a cold level is edited.
+            // Avoid expanding the entire external level into nested JSON.
+            if let Some(buffer) = packed.get(index) {
+                if !buffer.cells.is_empty() {
+                    grid.update(layer["iid"].as_str().unwrap_or_default());
+                    for &cell in &buffer.cells {
+                        grid.update(i64::from(cell).to_le_bytes());
+                    }
+                }
+            } else if let Some(cells) = layer["intGridCsv"].as_array().filter(|v| !v.is_empty()) {
                 grid.update(layer["iid"].as_str().unwrap_or_default());
                 for cell in cells {
                     grid.update(cell.as_i64().unwrap_or_default().to_le_bytes());
@@ -83,7 +107,7 @@ fn snapshot<T: std::borrow::Borrow<Value>>(levels: impl IntoIterator<Item = T>) 
                 "world": [level["worldX"],level["worldY"],level["worldDepth"],level["pxWid"],level["pxHei"]],
                 "fields": fields(level),
                 "entities": entities,
-                "art": artwork_fingerprint(level),
+                "art": artwork_fingerprint(level, packed),
                 "grid": format!("{:x}",grid.finalize())
             }),
         );
@@ -92,11 +116,12 @@ fn snapshot<T: std::borrow::Borrow<Value>>(levels: impl IntoIterator<Item = T>) 
 }
 
 fn project_snapshot(project: &Project) -> Value {
-    snapshot(
-        project
-            .iter_level_keys()
-            .filter_map(|key| project.authored_level(key)),
-    )
+    snapshot_layers(project.iter_level_keys().filter_map(|key| {
+        Some((
+            project.level_summary(key)?,
+            project.world_layers(key).unwrap_or_default(),
+        ))
+    }))
 }
 
 impl Playtest {
@@ -222,6 +247,25 @@ pub(super) struct Job {
     changes: Option<(Arc<Value>, Value)>,
 }
 
+// Stop encoding large worlds at the sidecar limit, before allocating a
+// complete second copy of the two snapshots.
+#[derive(Default)]
+struct ChangeBuffer(Vec<u8>);
+
+impl io::Write for ChangeBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_BYTES - self.0.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Job {
     fn new(path: &Path, profile: &Profile) -> Result<Self, &'static str> {
         let temp =
@@ -244,15 +288,21 @@ impl Job {
                 before: &'a Value,
                 after: &'a Value,
             }
-            let bytes = serde_json::to_vec(&Changes {
-                version: 1,
-                before: &before,
-                after: &after,
-            })?;
-            let data: &[u8] = if bytes.len() <= MAX_BYTES {
-                &bytes
-            } else {
-                br#"{"version":1,"tooLarge":true}"#
+            let mut bytes = ChangeBuffer::default();
+            let result = serde_json::to_writer(
+                &mut bytes,
+                &Changes {
+                    version: 1,
+                    before: &before,
+                    after: &after,
+                },
+            );
+            let data: &[u8] = match result {
+                Ok(()) => &bytes.0,
+                Err(e) if e.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => {
+                    br#"{"version":1,"tooLarge":true}"#
+                }
+                Err(e) => return Err(e.into()),
             };
             std::fs::write(self.temp.path().join("report.changes.json"), data)?;
         }
@@ -412,24 +462,27 @@ impl EditorApp {
             Ok(result) => result,
         };
         if self.playtest_path().as_ref() == Some(path) {
-            let issues =
-                if *superseded || !path.is_file() || !self.changed_document_files().is_empty() {
-                    vec![Issue::error(
-                        locale::tr_ctx(
-                            ctx,
-                            "The project changed during the check. Run the check again.",
-                        )
-                        .to_owned(),
-                    )]
-                } else {
-                    result.unwrap_or_else(|error| {
-                        vec![Issue::error(locale::format_ctx(
-                            ctx,
-                            "Project check failed ({error})",
-                            &[("error", locale::tr_ctx(ctx, &error.to_string()))],
-                        ))]
-                    })
-                };
+            let issues = if *superseded
+                || self.dirty
+                || !path.is_file()
+                || !self.changed_document_files().is_empty()
+            {
+                vec![Issue::error(
+                    locale::tr_ctx(
+                        ctx,
+                        "The project changed during the check. Run the check again.",
+                    )
+                    .to_owned(),
+                )]
+            } else {
+                result.unwrap_or_else(|error| {
+                    vec![Issue::error(locale::format_ctx(
+                        ctx,
+                        "Project check failed ({error})",
+                        &[("error", locale::tr_ctx(ctx, &error.to_string()))],
+                    ))]
+                })
+            };
             self.playtest.validation.expanded = false;
             self.playtest.validation.results = Some((path.clone(), issues));
         }
@@ -643,8 +696,21 @@ impl EditorApp {
 mod tests {
     use super::*;
 
+    fn snapshot<'a>(levels: impl IntoIterator<Item = &'a Value>) -> Value {
+        snapshot_layers(levels.into_iter().map(|level| (level, &[][..])))
+    }
+
     #[test]
     fn saving_again_invalidates_a_pending_success() {
+        check_edited_during_validation(true);
+    }
+
+    #[test]
+    fn unsaved_edits_invalidate_a_pending_success() {
+        check_edited_during_validation(false);
+    }
+
+    fn check_edited_during_validation(save_again: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("demo.ldtk");
         let mut project = Project::new();
@@ -661,7 +727,9 @@ mod tests {
         });
         app.project.as_mut().unwrap().json["levels"][0]["identifier"] = "After".into();
         app.dirty = true;
-        app.save(false);
+        if save_again {
+            app.save(false);
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.is_busy() {
             assert!(Instant::now() < deadline);
@@ -669,7 +737,7 @@ mod tests {
             app.poll_hooks(&ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!app.dirty);
+        assert_eq!(app.dirty, !save_again);
         tx.send(Ok(Vec::new())).unwrap();
         app.poll_validation(&ctx);
         let (_, issues) = app.playtest.validation.results.as_ref().unwrap();
@@ -719,12 +787,32 @@ mod tests {
         project.set_external_levels(true).unwrap();
         project.save(&path).unwrap();
         let mut project = Project::load(&path).unwrap();
+        assert!(project.world_layers(key).is_some());
         let before = project_snapshot(&project);
         assert_eq!(project.external_levels.release_unused(), 0);
         assert_eq!(project.external_levels.release_unused(), 0);
         assert_eq!(before, snapshot(project.external_levels.values()));
         project.paint_int_grid(key, 0, 1, 1, 0).unwrap();
         assert_ne!(before, project_snapshot(&project));
+    }
+
+    #[test]
+    fn packed_art_matches_expanded_tiles_including_flip_and_opacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiles.ldtk");
+        let mut project = Project::new();
+        project.add_layer("Tiles", "Tiles", 16).unwrap();
+        let key = project.iter_level_keys().next().unwrap();
+        project.layer_mut(key, 0).unwrap()["gridTiles"] =
+            serde_json::json!([{"px":[16,0],"src":[32,0],"t":2,"f":1,"d":[1],"a":0.25}]);
+        let original = project_snapshot(&project);
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let mut project = Project::load(&path).unwrap();
+        assert_eq!(project.world_layers(key).unwrap()[0].manual.len(), 1);
+        assert_eq!(original, project_snapshot(&project));
+        project.layer_mut(key, 0).unwrap()["gridTiles"][0]["f"] = 0.into();
+        assert_ne!(original, project_snapshot(&project));
     }
 
     #[test]
@@ -832,7 +920,9 @@ mod tests {
             dir.path().join("check.sh"),
             r#"set -e
 sidecar="${1%.json}.changes.json"
-if [ "$2" = changed ]; then
+if [ "$2" = oversized ]; then
+    test "$(cat "$sidecar")" = '{"version":1,"tooLarge":true}'
+elif [ "$2" = changed ]; then
     grep -q '"before":{"a"' "$sidecar"
     grep -q '"after":{}' "$sidecar"
 else
@@ -841,7 +931,7 @@ fi
 echo '{"version":1,"issues":[]}' > "$1""#,
         )
         .unwrap();
-        for label in ["unchanged", "changed"] {
+        for label in ["unchanged", "changed", "oversized"] {
             let profile = Profile {
                 program: "/bin/sh".into(),
                 arguments: format!("check.sh {{report}} {label}"),
@@ -849,10 +939,10 @@ echo '{"version":1,"issues":[]}' > "$1""#,
             };
             let mut job = Job::new(&path, &profile).unwrap();
             let before = serde_json::json!({"a":{"id":"Cave"}});
-            let after = if label == "changed" {
-                serde_json::json!({})
-            } else {
-                before.clone()
+            let after = match label {
+                "changed" => serde_json::json!({}),
+                "oversized" => serde_json::json!({"blob":"x".repeat(MAX_BYTES)}),
+                _ => before.clone(),
             };
             job.changes = Some((Arc::new(before), after));
             let temp = job.temp.path().to_owned();
