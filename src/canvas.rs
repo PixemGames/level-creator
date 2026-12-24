@@ -55,6 +55,56 @@ use ldtk_core::{LevelKey, Project};
 use serde_json::Value;
 use std::{collections::HashSet, path::PathBuf};
 
+// Labels have a screen-space size, independent of the zoomed tile grid.
+// The editor uses two fixed bitmap atlases. Offset the inverse DPI scaling
+// so a label keeps its logical size on both standard and Retina displays.
+const LABEL_SIZE: f32 = 16.;
+
+fn label_scale(ctx: &egui::Context, ui_scale: f32) -> f32 {
+    let dpi = ctx.pixels_per_point();
+    LABEL_SIZE * ui_scale * dpi.max(1.) / if dpi <= 1. { 12. } else { 19. }
+}
+
+pub(crate) fn label_backing(color: Color32) -> Color32 {
+    theme::DARK.lerp_to_gamma(color, 0.14)
+}
+
+pub(crate) fn hover_label(
+    painter: &Painter,
+    anchor: Pos2,
+    label: &str,
+    color: Color32,
+    ui_scale: f32,
+) {
+    caption(painter, label, color, ui_scale, anchor, 1., true);
+}
+
+fn caption(
+    painter: &Painter,
+    label: &str,
+    color: Color32,
+    scale: f32,
+    anchor: Pos2,
+    align_y: f32,
+    keep_visible: bool,
+) -> f32 {
+    let text = painter.layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(LABEL_SIZE * scale),
+        lighten(color, 0.7),
+    );
+    let pad = egui::vec2(6., 2.) * scale;
+    let size = text.size() + pad * 2.;
+    let mut min = anchor - egui::vec2(size.x * 0.5, size.y * align_y);
+    if keep_visible {
+        let clip = painter.clip_rect();
+        min = min.max(clip.min).min((clip.max - size).max(clip.min));
+    }
+    painter.rect_filled(Rect::from_min_size(min, size), 2., label_backing(color));
+    painter.galley(min + pad, text, Color32::WHITE);
+    size.y
+}
+
 pub(crate) fn entity_display_order(layer: &Value, def: &Value) -> Vec<usize> {
     entity_order(values(&layer["entityInstances"]), def)
 }
@@ -734,6 +784,11 @@ impl Scene<'_> {
             .into()
     }
 
+    fn level_title_gap(&self) -> f32 {
+        // Reserve a screen-space row for zone captions along the top edge.
+        (36. * self.options.ui_scale / self.view.zoom).max(12.)
+    }
+
     fn level_identifier(
         &mut self,
         painter: &Painter,
@@ -774,13 +829,28 @@ impl Scene<'_> {
             .and_then(|i| self.project.json["worlds"].get(i))
             .unwrap_or(&self.project.json);
         let layout = text(world, "worldLayout", "Free");
-        let text_size = bitmap_font::measure(self.ctx, &label, 1., f32::INFINITY);
-        let scale = if matches!(layout, "Free" | "GridVania") {
-            (rect.width() / (text_size.x + 12.)).min(1.)
+        let ui_scale = self.options.ui_scale;
+        let foreground = if error.is_some() {
+            theme::FIELD_ERROR
         } else {
-            1.
+            lighten(color, 0.76)
         };
-        let size = (text_size + egui::vec2(12., 0.)) * scale;
+        let layout_title = |scale| {
+            painter.layout_no_wrap(
+                label.to_string(),
+                egui::FontId::proportional(LABEL_SIZE * ui_scale * scale),
+                foreground,
+            )
+        };
+        let mut title = layout_title(1.);
+        let mut pad = egui::vec2(7., 2.) * ui_scale;
+        let width = title.size().x + 2. * pad.x;
+        if matches!(layout, "Free" | "GridVania") && width > rect.width() {
+            let fit = rect.width() / width;
+            pad *= fit;
+            title = layout_title(fit);
+        }
+        let size = title.size() + pad * 2.;
         let min = if self.options.world {
             let [x, y] = origin;
             let width = number(level, "pxWid", 256.);
@@ -797,7 +867,7 @@ impl Scene<'_> {
             let y = number(level, "worldY", 0.);
             self.level_annotation_point([
                 (x - size.x * 0.5 / self.view.zoom).trunc(),
-                (y - size.y / self.view.zoom - 12.).trunc(),
+                (y - size.y / self.view.zoom - self.level_title_gap()).trunc(),
             ])
         };
         let mut painter = painter.clone();
@@ -821,28 +891,15 @@ impl Scene<'_> {
                 min + rotate(size),
                 min + rotate(egui::vec2(0., size.y)),
             ],
-            darken(color, 0.3).gamma_multiply(if level["useAutoIdentifier"] == true {
-                0.4
+            darken(color, 0.62).gamma_multiply(if level["useAutoIdentifier"] == true {
+                0.86
             } else {
                 1.
             }),
             Stroke::NONE,
         ));
-        bitmap_font::paint_rotated(
-            self.ctx,
-            &painter,
-            self.assets,
-            min + rotate(egui::vec2(6., -2.) * scale),
-            &label,
-            if error.is_some() {
-                Color32::RED
-            } else {
-                lighten(color, 0.5)
-            },
-            scale,
-            f32::INFINITY,
-            false,
-            angle,
+        painter.add(
+            egui::epaint::TextShape::new(min + rotate(pad), title, foreground).with_angle(angle),
         );
         size.y
     }
@@ -1933,9 +1990,22 @@ pub fn draw(
                         .and_then(|preview| preview.layers.get(&uid))
                         .and_then(|preview| preview.old_entities.as_deref())
                         .unwrap_or_else(|| values(&layer["entityInstances"]));
+                    // Draw the layer's labels above all its outlines. A later
+                    // overlapping zone must not draw a line through a caption.
+                    let mut annotations = Vec::new();
                     for index in entity_order(entities, def) {
                         let entity = &entities[index];
-                        scene.entity(painter, entity, def, transform, draw_alpha, active, key);
+                        if let Some((definition, color)) =
+                            scene.entity_body(painter, entity, def, transform, draw_alpha, active)
+                        {
+                            annotations.push((entity, definition, color));
+                        }
+                    }
+                    for (entity, definition, color) in annotations {
+                        scene.entity_fields(
+                            painter, entity, definition, def, transform, color, key, draw_alpha,
+                            active,
+                        );
                     }
                 } else {
                     // LayerRender anchors the mask at the layer root before applying tile offsets.

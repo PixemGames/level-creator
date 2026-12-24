@@ -2436,6 +2436,39 @@ fn source_ruler_hides_only_the_bottom_label_for_a_displayed_beneath_field() {
 }
 
 #[test]
+fn canvas_caption_keeps_its_size_and_backing_at_screen_edges() {
+    let clip = Rect::from_min_size(Pos2::ZERO, egui::vec2(300., 200.));
+    for dpi in [1., 2.] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(dpi);
+        let color = Color32::from_rgb(12, 40, 70);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(clip),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                hover_label(&painter, clip.min, "Ground · #1", color, 1.);
+            },
+        );
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Ground · #1" => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("hover text");
+        assert!(label.height() >= 16.);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.fill == label_backing(color) && r.rect.contains_rect(label) && clip.contains_rect(r.rect))));
+    }
+}
+
+#[test]
 fn source_level_annotation_position_uses_the_world_origin_at_fractional_zoom() {
     let mut project = Project::new();
     let key = project.level_keys()[0];
@@ -2479,26 +2512,33 @@ fn source_level_annotation_position_uses_the_world_origin_at_fractional_zoom() {
             );
         },
     );
-    let mut annotation_y = out
+    let title = out
         .shapes
         .iter()
-        .filter_map(|shape| {
-            let egui::Shape::Mesh(mesh) = &shape.shape else {
-                return None;
-            };
-            let bounds = mesh.calc_bounds();
-            (mesh.texture_id != egui::TextureId::default()
-                && (500. ..650.).contains(&bounds.center().x)
-                && (70. ..135.).contains(&bounds.top()))
-            .then_some(bounds.top())
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(text)
+                if text.galley.text()
+                    == project.level(key).unwrap()["identifier"].as_str().unwrap() =>
+            {
+                Some(text)
+            }
+            _ => None,
         })
-        .collect::<Vec<_>>();
-    annotation_y.sort_by(f32::total_cmp);
-    // Runtime oracle at this camera position: the field flow starts at 86.39
-    // and the name plate at 113.43. The bitmap glyphs add their own offsets.
-    assert_eq!(annotation_y.len(), 2, "{annotation_y:?}");
-    assert!((86. ..91.).contains(&annotation_y[0]), "{annotation_y:?}");
-    assert!((114. ..117.).contains(&annotation_y[1]), "{annotation_y:?}");
+        .expect("level title");
+    let bounds = Rect::from_min_size(title.pos, title.galley.size());
+    assert!(bounds.height() >= 16. && (bounds.center().x - rect.center().x).abs() < view.zoom);
+    // The label is still anchored 12 world pixels above the level. Its
+    // expanded height pushes the field up without moving the Level itself.
+    let edge = rect.center().y - (63.5 + 12.) * view.zoom;
+    assert!((bounds.bottom() + 2. - edge).abs() < view.zoom);
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Mesh(mesh)
+        if mesh.texture_id != egui::TextureId::default()
+        && (mesh.calc_bounds().center().x - rect.center().x).abs() < 10.
+        && (8. ..11.).contains(&(bounds.top() - mesh.calc_bounds().bottom()))))
+    );
 }
 
 #[test]

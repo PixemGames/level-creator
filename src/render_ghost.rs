@@ -84,29 +84,12 @@ impl Scene<'_> {
 
         let label = text(def, "identifier", "");
         let color = self.smart_color(entity, def);
-        let pad = egui::vec2(3., 1.) * (ui_scale / self.ctx.pixels_per_point());
-        let size = bitmap_font::measure_flow(self.ctx, label, ui_scale, f32::INFINITY) + pad * 2.;
-        let pivot = pair(&entity["px"], [0.; 2]);
-        let zoom = self.view.zoom;
-        let offset =
-            bounds.center_top() - Pos2::from(pivot) - egui::vec2(size.x * 0.5, size.y) / zoom;
-        let min = self.point(transform.point(pivot))
-            + egui::vec2(offset.x.trunc(), offset.y.trunc()) * zoom;
-        painter.rect_filled(
-            Rect::from_min_size(min, size),
-            0.,
-            color.lerp_to_gamma(Color32::BLACK, 0.5),
-        );
-        bitmap_font::paint(
-            self.ctx,
+        hover_label(
             painter,
-            self.assets,
-            min + pad,
+            rect.center_top() - egui::vec2(0., bevel + 2.),
             label,
-            color.lerp_to_gamma(Color32::WHITE, 0.5),
+            color,
             ui_scale,
-            f32::INFINITY,
-            false,
         );
     }
 

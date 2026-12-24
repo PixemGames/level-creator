@@ -327,16 +327,18 @@ impl EditorApp {
                     .and_then(|entry| entry["identifier"].as_str())
                     .map_or_else(|| format!("#{value}"), str::to_owned);
                 paint_pick_grid(&painter, grid_rect, grid_scale, color, false);
-                paint_pick_label(
-                    ctx,
+                let layer_name = text(layer, "__identifier", "");
+                let label = if layer_name.is_empty() {
+                    label
+                } else {
+                    format!("{layer_name} · {label}")
+                };
+                canvas::hover_label(
                     &painter,
-                    &mut self.assets,
-                    screen,
-                    grid,
-                    self.viewport.zoom,
-                    ui_scale,
+                    grid_rect.center_top() - egui::vec2(0., grid_scale + 2.),
                     &label,
                     color,
+                    ui_scale,
                 );
                 return;
             }
@@ -394,16 +396,12 @@ impl EditorApp {
             &mut self.assets,
         );
         if let Some(label) = label {
-            paint_pick_label(
-                ctx,
+            canvas::hover_label(
                 &painter,
-                &mut self.assets,
-                screen,
-                grid,
-                self.viewport.zoom,
-                ui_scale,
+                grid_rect.center_top() - egui::vec2(0., 2.),
                 &label,
                 Color32::WHITE,
+                ui_scale,
             );
         }
     }
@@ -431,56 +429,6 @@ pub(super) fn paint_pick_grid(
         let mut outline = egui::Mesh::default();
         path.stroke_closed(0., &Stroke::new(2. * scale, stroke).into(), &mut outline);
         painter.add(egui::Shape::mesh(outline));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_pick_label(
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    assets: &mut Assets,
-    screen: egui::Pos2,
-    grid: f32,
-    zoom: f32,
-    scale: f32,
-    label: &str,
-    color: Color32,
-) {
-    let foreground = color.lerp_to_gamma(Color32::WHITE, 0.5);
-    let background = color.lerp_to_gamma(Color32::BLACK, 0.5);
-    let pad = egui::vec2(3., 1.) * (scale / ctx.pixels_per_point());
-    let fallback = (!label.is_ascii()).then(|| {
-        painter.layout_no_wrap(
-            label.to_owned(),
-            FontId::proportional(12. * scale),
-            foreground,
-        )
-    });
-    let extent = fallback.as_ref().map_or_else(
-        || canvas::bitmap_font::measure_flow(ctx, label, scale, f32::INFINITY),
-        |galley| galley.size(),
-    );
-    let size = extent + pad * 2.;
-    let min = screen
-        + egui::vec2(
-            (grid * 0.5 - size.x / (2. * zoom)).trunc(),
-            (-size.y / zoom).trunc(),
-        ) * zoom;
-    painter.rect_filled(Rect::from_min_size(min, size), 0., background);
-    if let Some(galley) = fallback {
-        painter.galley(min + pad, galley, foreground);
-    } else {
-        canvas::bitmap_font::paint(
-            ctx,
-            painter,
-            assets,
-            min + pad,
-            label,
-            foreground,
-            scale,
-            f32::INFINITY,
-            false,
-        );
     }
 }
 
@@ -549,8 +497,11 @@ mod tests {
             grid.shapes
                 .iter()
                 .any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-            if rect.fill == grid_color.lerp_to_gamma(Color32::BLACK, 0.5)))
+            if rect.fill == canvas::label_backing(grid_color)))
         );
+        assert!(grid.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Ground · #1")
+        ));
         assert_eq!(app.layer, 0);
         app.layer = 1;
         let entity = frame(&mut app, egui::pos2(80., 88.));
@@ -560,7 +511,7 @@ mod tests {
                 .shapes
                 .iter()
                 .any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-            if rect.fill == entity_color.lerp_to_gamma(Color32::BLACK, 0.5)))
+            if rect.fill == canvas::label_backing(entity_color)))
         );
         let point = frame(&mut app, egui::pos2(168., 136.));
         assert_eq!(point.platform_output.cursor_icon, egui::CursorIcon::Grab);
@@ -612,9 +563,9 @@ mod tests {
         assert!(
             hovered.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Rect(rect)
-                if rect.fill == Color32::from_gray(128) && rect.rect.width() == 53.)
+                if rect.fill == canvas::label_backing(Color32::WHITE) && rect.rect.width() > 53. && rect.rect.height() >= 18.)
             }),
-            "draws the source-sized bitmap label for Tiles 0, 1"
+            "draws a readable backing for the tile stack"
         );
         assert_eq!(
             frame(&mut app, egui::pos2(90., 104.))
@@ -659,7 +610,7 @@ mod tests {
         };
         let has_label = |output: &egui::FullOutput| {
             output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(110, 33, 40))
+                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == canvas::label_backing(Color32::from_rgb(220, 66, 79)))
             })
         };
         let hovered = egui::pos2(150., 145.);

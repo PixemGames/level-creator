@@ -136,6 +136,7 @@ enum Part {
     Color(Color32),
 }
 struct Row {
+    has_text: bool,
     label: String,
     parts: Vec<Part>,
     color: Color32,
@@ -387,11 +388,17 @@ impl Scene<'_> {
         if parts.is_empty() && error.is_none() {
             None
         } else {
+            let has_text = !label.is_empty()
+                || error.is_some()
+                || parts
+                    .iter()
+                    .any(|p| matches!(p, Part::Text(s) if !s.is_empty()));
             Some(Row {
                 label,
                 parts,
                 color,
                 scale: number(fd, "editorDisplayScale", 1.) * self.options.ui_scale,
+                has_text,
                 vertical,
                 wrap: array && kind.contains("Point"),
                 error,
@@ -515,10 +522,18 @@ impl Scene<'_> {
         if gpu_outline {
             unfiltered.set_opacity(1.);
         }
-        let painter = &unfiltered;
         let max_width = max_width / self.options.ui_scale.max(0.001);
         let (size, label_width, sizes) = self.rows_size(rows, max_width);
         let min = anchor - vec2(size.x * 0.5, size.y * align_y);
+        if !self.options.fields_table && rows.iter().any(|row| row.has_text) {
+            let pad = vec2(5., 2.) * self.options.ui_scale;
+            painter.rect_filled(
+                Rect::from_min_size(min - pad, size + pad * 2.),
+                2.,
+                super::label_backing(base_color),
+            );
+        }
+        let painter = &unfiltered;
         if self.options.fields_table && !rows.is_empty() {
             let background = |percent: u16| {
                 let channel = |value: u8| ((u16::from(value) * percent + 50) / 100) as u8;
@@ -734,37 +749,15 @@ impl Scene<'_> {
                 .chars()
                 .take(16)
                 .collect::<String>();
-            let size = bitmap_font::measure(self.ctx, &name, 1., f32::INFINITY);
-            name_height = size.y;
-            let gpu_outline = !self.options.fields_table && super::outline::available();
-            let mut name_painter = text_painter.clone();
-            if gpu_outline {
-                name_painter.set_opacity(1.);
-            }
-            let first = super::blur::begin(&name_painter);
-            let name_color = self.smart_color_bright(entity, def, true);
-            let name_origin = rect.center_top() - vec2(size.x * 0.5, size.y);
-            bitmap_font::paint(
-                self.ctx,
-                &name_painter,
-                self.assets,
-                name_origin,
+            name_height = super::caption(
+                &text_painter,
                 &name,
-                name_color,
+                self.smart_color_bright(entity, def, true),
+                self.options.ui_scale,
+                rect.center_top() - vec2(0., 2. * self.options.ui_scale),
                 1.,
-                f32::INFINITY,
-                !self.options.fields_table && !gpu_outline,
+                false,
             );
-            if gpu_outline {
-                super::outline::finish(
-                    &name_painter,
-                    first,
-                    darken(name_color, 0.66),
-                    text_painter.opacity(),
-                    name_origin,
-                    1.,
-                );
-            }
         }
         let fields = values(&def["fieldDefs"]);
         if rect
@@ -784,15 +777,43 @@ impl Scene<'_> {
                 } else {
                     color
                 };
-                let rows = group
+                let mut rows = group
                     .into_iter()
                     .filter_map(|fd| self.row(entity, fd, color))
                     .collect::<Vec<_>>();
+                let gap = vec2(0., 5. * self.options.ui_scale);
                 let (anchor, align) = match pos {
-                    "Above" => (rect.center_top() - vec2(0., name_height), 1.),
+                    "Above" => (rect.center_top() - vec2(0., name_height) - gap, 1.),
                     "Center" => (rect.center(), 0.5),
-                    _ => (rect.center_bottom(), 0.),
+                    _ => (rect.center_bottom() + gap, 0.),
                 };
+                // Most zones have a single enum value. Render it directly
+                // at native DPI, retaining the flow layout for rich fields.
+                if !self.options.fields_table
+                    && let [row] = rows.as_slice()
+                    && row.label.is_empty()
+                    && row.error.is_none()
+                    && let [Part::Text(value)] = row.parts.as_slice()
+                    && !value.is_empty()
+                    && !value.contains('\n')
+                    && value.chars().count() <= 24
+                {
+                    super::caption(
+                        &text_painter,
+                        value,
+                        full_brightness(row.color),
+                        row.scale,
+                        anchor,
+                        align,
+                        false,
+                    );
+                    continue;
+                }
+                for row in &mut rows {
+                    if row.has_text {
+                        row.scale = super::label_scale(self.ctx, row.scale);
+                    }
+                }
                 self.paint_rows(
                     &text_painter,
                     &rows,
@@ -973,7 +994,8 @@ impl Scene<'_> {
             let zoom = self.view.zoom;
             let center = (number(level, "worldX", 0.) + number(level, "pxWid", 256.) * 0.5).round();
             let left = (center - size.x * 0.5 / zoom).trunc();
-            let top = (number(level, "worldY", 0.) - 12. - size.y / zoom).trunc()
+            let top = (number(level, "worldY", 0.) - self.level_title_gap() - size.y / zoom)
+                .trunc()
                 - title_height / zoom
                 - 3. * self.options.ui_scale;
             (

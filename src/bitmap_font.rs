@@ -228,22 +228,6 @@ pub(crate) fn measure_flow(ctx: &egui::Context, text: &str, scale: f32, max_widt
     size * scale
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint(
-    ctx: &egui::Context,
-    painter: &Painter,
-    assets: &mut Assets,
-    pos: Pos2,
-    text: &str,
-    color: Color32,
-    scale: f32,
-    max_width: f32,
-    outline: bool,
-) -> Vec2 {
-    paint_rotated(
-        ctx, painter, assets, pos, text, color, scale, max_width, outline, 0.,
-    )
-}
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_rotated(
     ctx: &egui::Context,
     painter: &Painter,

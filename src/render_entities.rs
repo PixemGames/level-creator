@@ -68,7 +68,7 @@ pub(crate) fn entity_field_tile(project: &Project, entity: &Value, def: &Value) 
     None
 }
 
-impl Scene<'_> {
+impl<'a> Scene<'a> {
     pub(super) fn smart_tile(&self, entity: &Value, def: &Value) -> Option<Value> {
         if let Some(tile) = entity_field_tile(self.project, entity, def) {
             return Some(tile);
@@ -98,6 +98,32 @@ impl Scene<'_> {
         active: bool,
         key: LevelKey,
     ) {
+        if let Some((def, color)) =
+            self.entity_body(painter, entity, layer_def, transform, layer_alpha, active)
+        {
+            self.entity_fields(
+                painter,
+                entity,
+                def,
+                layer_def,
+                transform,
+                color,
+                key,
+                layer_alpha,
+                active,
+            );
+        }
+    }
+
+    pub(super) fn entity_body(
+        &mut self,
+        painter: &Painter,
+        entity: &Value,
+        layer_def: &Value,
+        transform: Transform,
+        layer_alpha: f32,
+        active: bool,
+    ) -> Option<(&'a Value, Color32)> {
         let def = self.project.json["defs"]["entities"]
             .as_array()
             .and_then(|a| a.iter().find(|d| d["uid"] == entity["defUid"]))
@@ -126,7 +152,7 @@ impl Scene<'_> {
                     )
             })
         {
-            return;
+            return None;
         }
         let image_tile = values(&def["fieldDefs"]).iter().find_map(|field| {
             if field["__type"] != "FilePath"
@@ -282,19 +308,8 @@ impl Scene<'_> {
             }
             painter.add(egui::Shape::mesh(mesh));
         }
-        if self.options.details && (active || layer_def["hideFieldsWhenInactive"] != true) {
-            self.entity_fields(
-                painter,
-                entity,
-                def,
-                layer_def,
-                transform,
-                color,
-                key,
-                layer_alpha,
-                active,
-            );
-        }
+        (self.options.details && (active || layer_def["hideFieldsWhenInactive"] != true))
+            .then_some((def, color))
     }
 }
 fn number_at(v: &Value, index: usize) -> f32 {
