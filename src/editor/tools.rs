@@ -118,6 +118,7 @@ pub(super) enum Gesture {
         world_end: [f32; 2],
     },
     SelectionMove {
+        pick_on_click: bool,
         region: [i32; 4],
         press: egui::Pos2,
         start: [i32; 2],
@@ -1093,7 +1094,9 @@ impl EditorApp {
         } else {
             None
         };
-        let selection_press = press.is_some() && self.active_tool() == EditTool::Select;
+        let selection_press = press.is_some_and(|(_, keys)| {
+            self.active_tool() == EditTool::Select || keys == egui::Modifiers::ALT
+        });
         if !self.stroke
             && (response.hovered() || selection_press)
             && ctx.input(|i| i.pointer.any_pressed())
@@ -1107,7 +1110,21 @@ impl EditorApp {
         }
         if ctx.input(|i| i.pointer.any_released()) {
             let enter_level = self.world_click_enters_level(ctx);
+            // A press on an existing selection can still start a drag. Only
+            // resolve the nested pick on a stationary, real primary release.
+            let repeat = match self.gesture {
+                Some(Gesture::SelectionMove {
+                    pick_on_click: true,
+                    moved: false,
+                    world_start,
+                    ..
+                }) if ctx.input(|i| i.pointer.primary_released()) => Some(world_start),
+                _ => None,
+            };
             self.finish_gesture_with_release(true);
+            if let Some(world) = repeat {
+                self.repeat_stamp_pick(world);
+            }
             if enter_level {
                 self.set_world_view(false);
             }
@@ -1186,6 +1203,7 @@ impl EditorApp {
         self.last_chance = None;
         self.stroke = true;
         self.gesture = Some(Gesture::SelectionMove {
+            pick_on_click: false,
             region,
             press,
             start: cell,
@@ -1745,7 +1763,7 @@ impl EditorApp {
         }
         // A quick click can arrive together with its release and modifier changes.
         let (pointer, modifiers, primary) = match press {
-            Some((pos, keys)) if selecting => (pos, keys, true),
+            Some((pos, keys)) if selecting || keys == egui::Modifiers::ALT => (pos, keys, true),
             _ => (pointer, modifiers, primary),
         };
         let Some(key) = self.selected else {
@@ -1922,6 +1940,15 @@ impl EditorApp {
             && let Some(region) = self.selection
         {
             self.begin_selection_move(key, region, cell, local_world, pointer, copy);
+            if kind == "Tiles"
+                && let Some(Gesture::SelectionMove { pick_on_click, .. }) = &mut self.gesture
+            {
+                *pick_on_click = if selecting {
+                    modifiers.is_none()
+                } else {
+                    modifiers == egui::Modifiers::ALT
+                };
+            }
             return;
         }
         if pressed && primary && pick && !modifiers.shift {

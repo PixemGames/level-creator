@@ -231,7 +231,14 @@ fn sidebar_guide(ui: &mut egui::Ui, kind: &str, empty: bool, tool: EditTool, alt
             "IntGrid" | "Tiles" => ("SHIFT", "Rect", "Draw a rectangle on a tile or grid layer"),
             _ => return,
         };
-        &[primary, (alt, "Pick", "Pick an element while painting")]
+        &[
+            primary,
+            (
+                alt,
+                "Pick",
+                "Pick an element. On a stamp, pick again for one tile.",
+            ),
+        ]
     };
     let right = if tool == EditTool::Select {
         ("", "Menu/Pan", "Menu on click, pan on drag")
@@ -1830,9 +1837,9 @@ impl EditorApp {
                 if !self.world {
                     for (tool, icon, tip, key) in [
                         (EditTool::Select, egui::include_image!("../../assets/icons/select.svg"),
-                         "**Selection mode** Click to select on the active layer first. Drag a selection to move it, or drag empty space to box select. Right-click for the menu or right-drag to pan.", "V"),
+                         "**Selection mode** Click to select on the active layer first. Click a selected stamp again to pick one tile. Drag a selection to move it, or drag empty space to box select. Right-click for the menu or right-drag to pan.", "V"),
                         (EditTool::Brush, egui::include_image!("../../assets/icons/brush.svg"),
-                         "**Brush mode** Left-click to paint, right-click to erase. Esc returns to selection.", "B"),
+                         "**Brush mode** Left-click to paint, right-click to erase. Hold Alt (Option on Mac) and click to pick a stamp. Click again with the same key for one tile. Esc returns to selection.", "B"),
                     ] {
                         if canvas_option(ui, icon, self.active_tool() == tool, true, false, tip, &[key]).clicked() {
                             self.set_edit_tool(tool);

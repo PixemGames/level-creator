@@ -888,6 +888,7 @@ mod tests {
         let (mut app, _) = fixture();
         app.select_all();
         app.gesture = Some(tools::Gesture::SelectionMove {
+            pick_on_click: false,
             region: [0, 0, 16, 16],
             press: egui::Pos2::ZERO,
             start: [0, 0],

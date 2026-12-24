@@ -870,6 +870,7 @@ mod tests {
         assert_eq!(app.selection_group.as_ref().unwrap()["elementCount"], 2);
         assert_eq!(app.selection_world_delta([32., 32.], [51., 35.]), [19., 3.]);
         app.gesture = Some(tools::Gesture::SelectionMove {
+            pick_on_click: false,
             region: [0, 0, 6, 6],
             press: egui::Pos2::ZERO,
             start: [0, 0],

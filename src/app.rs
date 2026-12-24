@@ -5170,6 +5170,7 @@ mod tests {
         app.capture_selection([0, 0, 4, 2]);
         assert_eq!(app.selection_group.as_ref().unwrap()["elementCount"], 2);
         app.gesture = Some(tools::Gesture::SelectionMove {
+            pick_on_click: false,
             region: [0, 0, 4, 2],
             press: egui::Pos2::ZERO,
             start: [0, 0],

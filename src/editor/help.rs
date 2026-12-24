@@ -519,7 +519,7 @@ impl EditorApp {
                     &[
                         (
                             "V → mouseleft",
-                            "Pick active layer first. Drag to move selection.",
+                            "Pick a stamp, click again for one tile. Drag to move.",
                         ),
                         ("V → mouseleft (held)", "Box select from empty space"),
                         ("V → mouseright", "Menu on click, pan on drag"),
@@ -602,7 +602,10 @@ impl EditorApp {
                             "V → ALT mouseleft",
                             "Cycle through overlaps at the same spot",
                         ),
-                        ("B → ALT mouseleft", "Pick an element while painting"),
+                        (
+                            "B → ALT mouseleft",
+                            "Pick an element. On a stamp, pick again for one tile.",
+                        ),
                         (
                             "SHIFT ALT mouseleft",
                             "Select all elements in a rectangle area",

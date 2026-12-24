@@ -1,6 +1,14 @@
-//! Source single-element picking and selection, shared by Alt-click and tiny rectangles.
+//! Canvas picking for individual elements and saved tile stamps.
 use super::*;
 use serde_json::json;
+use std::collections::HashMap;
+
+#[derive(PartialEq)]
+enum Pick {
+    Replace,
+    Append,
+    Repeat,
+}
 
 pub(super) fn entity_is_over(project: &Project, entity: &Value, local: [f32; 2]) -> bool {
     entity_hit(project, entity, local) == EntityHit::Direct
@@ -260,6 +268,24 @@ impl EditorApp {
         order
     }
 
+    fn selection_bounds(
+        &self,
+        project: &Project,
+        key: LevelKey,
+        layer_index: usize,
+        local_min: [f32; 2],
+        local_max: [f32; 2],
+    ) -> [i32; 4] {
+        let a = canvas::layer_to_world(project, key, layer_index, &self.viewport, local_min);
+        let b = canvas::layer_to_world(project, key, layer_index, &self.viewport, local_max);
+        [
+            a[0].floor() as i32,
+            a[1].floor() as i32,
+            (b[0] - a[0]).ceil().max(1.) as i32,
+            (b[1] - a[1]).ceil().max(1.) as i32,
+        ]
+    }
+
     pub(super) fn element_selection_group(
         &self,
         project: &Project,
@@ -294,14 +320,7 @@ impl EditorApp {
             ];
             local_max = [local_min[0] + w, local_min[1] + h];
         }
-        let a = canvas::layer_to_world(project, key, layer_index, &self.viewport, local_min);
-        let b = canvas::layer_to_world(project, key, layer_index, &self.viewport, local_max);
-        let bounds = [
-            a[0].floor() as i32,
-            a[1].floor() as i32,
-            (b[0] - a[0]).ceil().max(1.) as i32,
-            (b[1] - a[1]).ceil().max(1.) as i32,
-        ];
+        let bounds = self.selection_bounds(project, key, layer_index, local_min, local_max);
         let geometries = self.selection_geometries(key);
         let regions = json!([{"layerIndex":layer_index,"rect":[capture_cell[0],capture_cell[1],1,1],"geometry":geometries[layer_index]}]);
         project
@@ -346,13 +365,131 @@ impl EditorApp {
             })
     }
 
+    // Map the saved atlas offsets back from the clicked tile. Inspect only
+    // the captured rectangle and never select unrelated tiles in stamp holes.
+    fn stamp_group(
+        &self,
+        key: LevelKey,
+        index: usize,
+        cell: [i32; 2],
+    ) -> Option<(Value, Vec<i32>)> {
+        let project = self.project.as_ref()?;
+        let layer = project.layer(key, index)?;
+        if layer["__type"] != "Tiles" {
+            return None;
+        }
+        let atlas = project.tileset(layer["__tilesetDefUid"].as_i64()?)?;
+        if canvas::values(&atlas["savedSelections"]).is_empty() {
+            return None;
+        }
+        let tile = tiles_at_cell(layer, cell).last()?;
+        let anchor = i32::try_from(tile["t"].as_i64()?).ok()?;
+        let saved = library::saved_selection_for(atlas, anchor)?;
+        if saved["mode"] != "Stamp" {
+            return None;
+        }
+        let ids = library::saved_selection_ids(saved);
+        let columns = i32::try_from(atlas["__cWid"].as_i64()?).ok()?;
+        let rows = i32::try_from(atlas["__cHei"].as_i64()?).ok()?;
+        if ids.len() < 2 || columns <= 0 || ids.iter().any(|&id| id < 0 || id / columns >= rows) {
+            return None;
+        }
+        let grid = layer["__gridSize"].as_i64()?.max(1);
+        let scale = (number(atlas, "tileGridSize", 16.) / grid as f32)
+            .round()
+            .max(1.) as i32;
+        let flips = tile["f"].as_i64().unwrap_or(0);
+        let mut expected = HashMap::with_capacity(ids.len());
+        let (mut first, mut last) = (cell, cell);
+        for &id in &ids {
+            let offset = [
+                id % columns - anchor % columns,
+                id / columns - anchor / columns,
+            ];
+            let mut pos = cell;
+            for axis in 0..2 {
+                let step = if flips & (1 << axis) == 0 {
+                    scale
+                } else {
+                    -scale
+                };
+                pos[axis] = pos[axis].checked_add(offset[axis].checked_mul(step)?)?;
+                first[axis] = first[axis].min(pos[axis]);
+                last[axis] = last[axis].max(pos[axis]);
+            }
+            expected.insert(pos, (id, false));
+        }
+        if first[0] < 0
+            || first[1] < 0
+            || i64::from(last[0]) >= layer["__cWid"].as_i64()?
+            || i64::from(last[1]) >= layer["__cHei"].as_i64()?
+            || expected.len() != ids.len()
+        {
+            return None;
+        }
+        let rect = tools::region(first, last);
+        let bounds = self.selection_bounds(
+            project,
+            key,
+            index,
+            first.map(|v| v as f32 * grid as f32),
+            last.map(|v| (v as f32 + 1.) * grid as f32),
+        );
+        let geometries = self.selection_geometries(key);
+        let regions = json!([{"layerIndex":index,"rect":rect,"geometry":geometries[index]}]);
+        let mut group = project
+            .copy_selection_group_from_regions(key, &regions, bounds)
+            .ok()?;
+        let entry = &mut group["layers"][0];
+        let tiles = entry["clipboard"]["gridTiles"].as_array_mut()?;
+        // Whole-cell operations also move every tile underneath. Reject stacks,
+        // partial stamps and mismatched flips instead of taking extra artwork.
+        let filtered = tiles.len() != ids.len();
+        let mut matched = Vec::with_capacity(ids.len());
+        for t in tiles.drain(..) {
+            let x = t["px"][0].as_i64()?;
+            let y = t["px"][1].as_i64()?;
+            let pos = [first[0] + (x / grid) as i32, first[1] + (y / grid) as i32];
+            let Some((id, seen)) = expected.get_mut(&pos) else {
+                continue;
+            };
+            if *seen
+                || t["t"] != *id
+                || t["f"].as_i64().unwrap_or(0) != flips
+                || number(&t, "a", 1.) <= 0.
+                || x % grid != 0
+                || y % grid != 0
+            {
+                return None;
+            }
+            *seen = true;
+            matched.push(t);
+        }
+        if matched.len() != ids.len() {
+            return None;
+        }
+        *tiles = matched;
+        group["originalRects"] = json!([]);
+        group["emptySpace"] = false.into();
+        if filtered {
+            group = project
+                .refresh_selection_group_geometry(key, &group, &geometries)
+                .ok()?;
+        }
+        Some((group, ids))
+    }
+
+    pub(super) fn repeat_stamp_pick(&mut self, world: [f32; 2]) {
+        self.select_element_with_options(world, false, None, Pick::Repeat);
+    }
+
     pub(super) fn select_element_at(
         &mut self,
         world: [f32; 2],
         copy: bool,
         press: Option<egui::Pos2>,
     ) -> bool {
-        self.select_element_with_options(world, copy, press, false)
+        self.select_element_with_options(world, copy, press, Pick::Replace)
     }
 
     pub(super) fn sample_map_brush(&mut self, world: [f32; 2]) -> bool {
@@ -371,7 +508,7 @@ impl EditorApp {
     }
 
     pub(super) fn append_element_at(&mut self, world: [f32; 2]) {
-        self.select_element_with_options(world, false, None, true);
+        self.select_element_with_options(world, false, None, Pick::Append);
     }
 
     fn select_element_with_options(
@@ -379,16 +516,16 @@ impl EditorApp {
         world: [f32; 2],
         copy: bool,
         press: Option<egui::Pos2>,
-        append: bool,
+        pick: Pick,
     ) -> bool {
         let (Some(key), Some(project)) = (self.selected, &self.project) else {
             return false;
         };
-        let Some((layer_index, cell, element)) = self.generic_element_at(
-            world,
-            self.single_layer && (!append || self.active_tool() == EditTool::Select),
-        ) else {
-            if append && self.active_tool() == EditTool::Select {
+        let append = pick == Pick::Append;
+        let active_only = pick == Pick::Repeat
+            || self.single_layer && (!append || self.active_tool() == EditTool::Select);
+        let Some(mut hit) = self.generic_element_at(world, active_only) else {
+            if pick == Pick::Repeat || append && self.active_tool() == EditTool::Select {
                 return false;
             }
             self.selection = None;
@@ -400,22 +537,70 @@ impl EditorApp {
             }
             return false;
         };
-        let result = self
-            .element_selection_group(project, key, layer_index, cell, element)
-            .and_then(|group| {
-                if append
-                    && let Some(previous) = self.selection_group.as_ref()
-                    && previous["elementCount"].as_u64().is_some_and(|n| n > 0)
+        // Brush picking normally hits the frontmost layer. Prefer a complete
+        // stamp on the working layer even under a foreground tile or entity.
+        let mut stamp = if copy {
+            None
+        } else if pick == Pick::Replace
+            && self.active_tool() == EditTool::Brush
+            && hit.0 != self.layer
+            && project
+                .layer(key, self.layer)
+                .is_some_and(|l| l["__type"] == "Tiles")
+            && let Some(active) = self.generic_element_at(world, true)
+            && let Some(group) = self.stamp_group(key, active.0, active.1)
+        {
+            hit = active;
+            Some(group)
+        } else if hit.2 == Element::Grid {
+            self.stamp_group(key, hit.0, hit.1)
+        } else {
+            None
+        };
+        let (layer_index, cell, element) = hit;
+        if pick == Pick::Repeat {
+            let (Some((full, _)), Some(current)) = (&stamp, &self.selection_group) else {
+                return false;
+            };
+            let entries = canvas::values(&current["layers"]);
+            if layer_index != self.layer
+                || entries.len() != 1
+                || entries[0]["layerDefUid"] != full["layers"][0]["layerDefUid"]
+                || !canvas::values(&current["originalRects"]).is_empty()
+            {
+                return false;
+            }
+            if current["elementCount"] != 1 {
+                if entries[0]["rect"] != full["layers"][0]["rect"]
+                    || entries[0]["clipboard"]["gridTiles"]
+                        != full["layers"][0]["clipboard"]["gridTiles"]
                 {
-                    return project.append_selection_group(
-                        key,
-                        previous,
-                        group,
-                        &self.selection_geometries(key),
-                    );
+                    return false;
                 }
-                Ok(group)
-            });
+                stamp = None;
+            }
+        }
+        let (result, stamp_ids) = match stamp {
+            Some((group, ids)) => (Ok(group), Some(ids)),
+            None => (
+                self.element_selection_group(project, key, layer_index, cell, element),
+                None,
+            ),
+        };
+        let result = result.and_then(|group| {
+            if append
+                && let Some(previous) = self.selection_group.as_ref()
+                && previous["elementCount"].as_u64().is_some_and(|n| n > 0)
+            {
+                return project.append_selection_group(
+                    key,
+                    previous,
+                    group,
+                    &self.selection_geometries(key),
+                );
+            }
+            Ok(group)
+        });
         let group = match result {
             Ok(group) => group,
             Err(e) => {
@@ -424,18 +609,24 @@ impl EditorApp {
                 return true;
             }
         };
-        if group["elementCount"].as_u64().is_some_and(|n| n > 1) {
+        if append && group["elementCount"].as_u64().is_some_and(|n| n > 1) {
             self.chain_entity = None;
             self.set_selection_group(group);
             return true;
         }
-        self.apply_element_pick(key, layer_index, cell, element, true);
+        self.apply_pick(key, layer_index, cell, element, true, stamp_ids);
         self.set_selection_group(group);
         if let Some(press) = press {
             let region = self.selection.unwrap_or([cell[0], cell[1], 1, 1]);
             self.begin_selection_move(key, region, cell, world, press, copy);
         }
-        self.bleep_selected_element(key, layer_index, cell, element);
+        if self
+            .selection_group
+            .as_ref()
+            .is_some_and(|g| g["elementCount"] == 1)
+        {
+            self.bleep_selected_element(key, layer_index, cell, element);
+        }
         true
     }
 
@@ -513,6 +704,18 @@ impl EditorApp {
         element: Element,
         select_instance: bool,
     ) -> bool {
+        self.apply_pick(key, layer_index, cell, element, select_instance, None)
+    }
+
+    fn apply_pick(
+        &mut self,
+        key: LevelKey,
+        layer_index: usize,
+        cell: [i32; 2],
+        element: Element,
+        select_instance: bool,
+        stamp_ids: Option<Vec<i32>>,
+    ) -> bool {
         let layer = self
             .project
             .as_ref()
@@ -540,19 +743,20 @@ impl EditorApp {
                     if let Some(ctx) = &ctx {
                         self.restore_canvas_atlas_memory(ctx, uid);
                     }
-                    let current = self.selected_tile_ids_for(uid);
-                    let saved =
-                        self.project
-                            .as_ref()
-                            .filter(|_| select_instance)
-                            .and_then(|project| {
-                                let saved =
-                                    library::saved_selection_for(project.tileset(uid)?, id)?;
-                                let ids = library::saved_selection_ids(saved);
-                                (!ids.iter().any(|id| current.contains(id)))
-                                    .then_some((ids, saved["mode"] == "Random"))
-                            });
-                    let (ids, random) = saved.unwrap_or_else(|| (vec![id], self.random_tiles));
+                    let saved_random = || {
+                        let atlas = self.project.as_ref()?.tileset(uid)?;
+                        let saved = library::saved_selection_for(atlas, id)?;
+                        if !select_instance || saved["mode"] != "Random" {
+                            return None;
+                        }
+                        let current = self.selected_tile_ids_for(uid);
+                        let ids = library::saved_selection_ids(saved);
+                        (!ids.iter().any(|id| current.contains(id))).then_some((ids, true))
+                    };
+                    let (ids, random) = stamp_ids
+                        .map(|ids| (ids, false))
+                        .or_else(saved_random)
+                        .unwrap_or_else(|| (vec![id], self.random_tiles));
                     if !self.set_atlas_selection(uid, ids) {
                         return false;
                     }
@@ -955,6 +1159,189 @@ mod tests {
                     button: egui::PointerButton::Primary,
                     modifiers: egui::Modifiers::NONE,
                 }],
+            );
+        }
+    }
+
+    fn sparse_stamp(flips: i32) -> (EditorApp, i64) {
+        let mut project = Project::new();
+        let layer = project.add_layer("Art", "Tiles", 16).unwrap();
+        let ts = project
+            .add_tileset(Path::new("art.png"), 16, 64, 32)
+            .unwrap();
+        project.assign_tileset(layer, ts).unwrap();
+        project.json["defs"]["tilesets"][0]["savedSelections"] =
+            json!([{"ids":[1,2,5],"mode":"Stamp"}]);
+        for ([x, y], [u, v]) in tools::stamp_cells([1, 1], [1, 0, 2, 2], 1, flips) {
+            let id = u + v * 4;
+            // The fourth cell belongs to a different object.
+            let id = if id == 6 { 7 } else { id };
+            project
+                .paint_tile(K, 0, x, y, id, [id % 4 * 16, id / 4 * 16], flips, false)
+                .unwrap();
+        }
+        let mut app = app(project);
+        app.layer = 0;
+        app.viewport.center = [0., 0.];
+        app.viewport.zoom = 1.;
+        app.set_atlas_selection(ts, vec![1, 2, 5]);
+        (app, ts)
+    }
+
+    fn press(pos: egui::Pos2, pressed: bool, alt: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers {
+                alt,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn stamp_click_then_member_click_uses_canvas_selection_in_both_tools() {
+        for alt in [false, true] {
+            let (mut app, ts) = sparse_stamp(0);
+            let ctx = egui::Context::default();
+            app.repaint = Some(ctx.clone());
+            if alt {
+                app.set_edit_tool(EditTool::Brush);
+            }
+            let a = egui::pos2(280., 280.);
+            let b = egui::pos2(280., 296.);
+            let original = app.project.as_ref().unwrap().level(K).unwrap().clone();
+            for (pos, count, ids) in [
+                (a, 3, vec![1, 2, 5]),
+                (b, 1, vec![5]),
+                (b, 3, vec![1, 2, 5]),
+            ] {
+                map_input(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+                map_input(&mut app, &ctx, vec![press(pos, true, alt)]);
+                map_input(&mut app, &ctx, vec![press(pos, false, alt)]);
+                assert_eq!(
+                    app.selection_group.as_ref().unwrap()["elementCount"],
+                    count,
+                    "alt={alt}"
+                );
+                assert_eq!(app.selected_tile_ids_for(ts), ids);
+                assert!(!app.selection_contains_world([40., 40.]));
+                assert!(!app.dirty);
+                assert_eq!(*app.project.as_ref().unwrap().level(K).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn brush_picks_a_complete_active_stamp_under_an_overlay_but_not_its_holes() {
+        let (mut app, ts) = sparse_stamp(0);
+        let p = app.project.as_mut().unwrap();
+        p.add_layer("Overlay", "IntGrid", 16).unwrap();
+        for (x, y) in [(1, 1), (2, 1), (2, 2)] {
+            p.paint_int_grid(K, 0, x, y, 1).unwrap();
+        }
+        app.layer = 1;
+        app.set_edit_tool(EditTool::Brush);
+        let ctx = egui::Context::default();
+        for (x, y, expected_layer, count) in [(1, 1, 1, 3), (2, 1, 1, 1), (2, 2, 0, 1)] {
+            let pos = egui::pos2((264 + 16 * x) as f32, (264 + 16 * y) as f32);
+            map_input(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+            map_input(
+                &mut app,
+                &ctx,
+                vec![press(pos, true, true), press(pos, false, true)],
+            );
+            assert_eq!(app.layer, expected_layer);
+            assert_eq!(app.selection_group.as_ref().unwrap()["elementCount"], count);
+            if x == 2 && y == 1 {
+                assert_eq!(app.selected_tile_ids_for(ts), [2]);
+            }
+            assert!(!app.dirty);
+        }
+    }
+
+    #[test]
+    fn stamp_drag_preserves_holes_and_flips_in_both_tools() {
+        for alt in [false, true] {
+            for flips in 0..4 {
+                let (mut app, ts) = sparse_stamp(flips);
+                if alt {
+                    app.set_edit_tool(EditTool::Brush);
+                }
+                let ctx = egui::Context::default();
+                let pos = egui::pos2(
+                    280. + 16. * (flips & 1) as f32,
+                    280. + 16. * (flips >> 1) as f32,
+                );
+                let end = pos + egui::vec2(48., 0.);
+                map_input(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+                map_input(
+                    &mut app,
+                    &ctx,
+                    vec![press(pos, true, alt), press(pos, false, alt)],
+                );
+                assert_eq!(app.selected_tile_ids_for(ts), [1, 2, 5]);
+                map_input(
+                    &mut app,
+                    &ctx,
+                    vec![
+                        press(pos, true, alt),
+                        egui::Event::PointerMoved(end),
+                        press(end, false, alt),
+                    ],
+                );
+                let group = app.selection_group.as_ref().unwrap();
+                assert_eq!(group["elementCount"], 3);
+                let layer = app.project.as_ref().unwrap().layer(K, 0).unwrap();
+                for tile in layer["gridTiles"].as_array().unwrap() {
+                    assert_eq!(tile["f"], flips);
+                    assert_eq!(tile["px"][0].as_i64().unwrap() >= 64, tile["t"] != 7);
+                }
+                assert_eq!(layer["gridTiles"].as_array().unwrap().len(), 4);
+                map_input(
+                    &mut app,
+                    &ctx,
+                    vec![press(end, true, alt), press(end, false, alt)],
+                );
+                assert_eq!(
+                    app.selection_group.as_ref().unwrap()["elementCount"],
+                    1,
+                    "narrow the moved stamp"
+                );
+                assert_eq!(app.selected_tile_ids_for(ts), [1]);
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_mixed_and_stacked_stamps_fall_back_to_one_cell() {
+        for case in 0..4 {
+            let (mut app, ts) = sparse_stamp(0);
+            app.set_atlas_selection(ts, vec![7]);
+            let p = app.project.as_mut().unwrap();
+            match case {
+                0 => {
+                    p.paint_tile(K, 0, 2, 1, 2, [32, 0], 0, true).unwrap();
+                }
+                1 => {
+                    p.paint_tile(K, 0, 2, 1, 2, [32, 0], 1, false).unwrap();
+                }
+                2 => {
+                    p.paint_tile(K, 0, 2, 1, 3, [48, 0], 0, false).unwrap();
+                    p.paint_tile_stacked(K, 0, 2, 1, 2, [32, 0], 0, false, true)
+                        .unwrap();
+                }
+                _ => {
+                    p.paint_tile(K, 0, 2, 1, 3, [48, 0], 0, false).unwrap();
+                }
+            }
+            assert!(app.select_element_at([24., 24.], false, None));
+            assert_eq!(app.selected_tile_ids_for(ts), [1]);
+            assert_eq!(
+                app.selection_group.as_ref().unwrap()["elementCount"],
+                1,
+                "case {case}"
             );
         }
     }
