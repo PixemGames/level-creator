@@ -223,7 +223,7 @@ fn sidebar_guide(ui: &mut egui::Ui, kind: &str, empty: bool, tool: EditTool, alt
     } else if tool == EditTool::Select {
         &[
             ("SHIFT", "Add", "Add an element or box to the selection"),
-            (alt, "Cycle", "Cycle through overlapping elements"),
+            (alt, "Cycle", "Cycle through overlaps at the same spot"),
         ]
     } else {
         let primary = match kind {
@@ -1830,7 +1830,7 @@ impl EditorApp {
                 if !self.world {
                     for (tool, icon, tip, key) in [
                         (EditTool::Select, egui::include_image!("../../assets/icons/select.svg"),
-                         "**Selection mode** Click to select. Drag a selection to move it, or drag empty space to box select. Right-click for the menu or right-drag to pan.", "V"),
+                         "**Selection mode** Click to select on the active layer first. Drag a selection to move it, or drag empty space to box select. Right-click for the menu or right-drag to pan.", "V"),
                         (EditTool::Brush, egui::include_image!("../../assets/icons/brush.svg"),
                          "**Brush mode** Left-click to paint, right-click to erase. Esc returns to selection.", "B"),
                     ] {

@@ -411,6 +411,7 @@ pub struct EditorApp {
     reference_pick: Option<field_tools::FieldPick>,
     chain_entity: Option<String>,
     selection_group: Option<Value>,
+    pick_cycle: Option<canvas_context::PickCycle>,
     crash: Option<(String, Option<PathBuf>)>,
     last_chance: Option<(String, Instant)>,
     resource_missing: Vec<(PathBuf, Vec<i64>, String)>,
@@ -670,6 +671,7 @@ impl EditorApp {
             reference_pick: None,
             chain_entity: None,
             selection_group: None,
+            pick_cycle: None,
             crash: None,
             last_chance: None,
             resource_missing: Vec::new(),
@@ -856,6 +858,7 @@ impl EditorApp {
         self.reference_pick = None;
         self.chain_entity = None;
         self.selection_group = None;
+        self.pick_cycle = None;
         self.last_chance = None;
         self.atlas_selection = None;
         self.preview_tile = None;
@@ -872,7 +875,7 @@ impl EditorApp {
             self.settings.remember(path, uid);
         }
         self.set_operation_status(
-            "Project opened. Left: draw · Right: erase · Space + drag: pan · Wheel: zoom",
+            "Project opened. Select (V) · Brush (B) · Pan (Space + drag) · Zoom (wheel)",
         );
         if closing_settings {
             self.finish_settings_dialog(&self.repaint.clone().unwrap_or_default());
@@ -2424,11 +2427,13 @@ mod tests {
     }
 
     #[test]
-    fn accepted_camera_pan_continues_over_a_panel_until_mouse_release() {
-        for (button, world, density, expected) in [
-            (egui::PointerButton::Middle, true, 1., [428., 198.]),
-            (egui::PointerButton::Primary, true, 1., [428., 198.]),
-            (egui::PointerButton::Middle, false, 2., [481., 456.]),
+    fn accepted_camera_pan_ends_on_mouse_or_space_release_even_over_a_panel() {
+        use egui::PointerButton::{Middle, Primary};
+        for (button, world, density, space_first, expected) in [
+            (Middle, true, 1., false, [428., 198.]),
+            (Primary, true, 1., false, [428., 198.]),
+            (Primary, true, 1., true, [258., 168.]),
+            (Middle, false, 2., false, [481., 456.]),
         ] {
             let mut app = editor();
             app.world = world;
@@ -2478,16 +2483,17 @@ mod tests {
                 update(&mut app, vec![egui::Event::PointerMoved(inside)]);
                 update(&mut app, vec![pointer(over_panel, false)]);
             } else {
-                update(
-                    &mut app,
-                    vec![
-                        space(true),
-                        pointer(start, true),
-                        egui::Event::PointerMoved(inside),
-                        space(false),
-                        pointer(over_panel, false),
-                    ],
-                );
+                let mut events = vec![
+                    space(true),
+                    pointer(start, true),
+                    egui::Event::PointerMoved(inside),
+                ];
+                if space_first {
+                    events.extend([space(false), pointer(over_panel, false)]);
+                } else {
+                    events.extend([pointer(over_panel, false), space(false)]);
+                }
+                update(&mut app, events);
             }
 
             assert_eq!(app.viewport.center, expected, "{button:?}, DPR {density}");

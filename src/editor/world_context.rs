@@ -1711,6 +1711,419 @@ mod tests {
     }
 
     #[test]
+    fn selection_prefers_the_active_layer_and_cycles_back_to_it() {
+        let mut p = Project::new();
+        let bottom = p.add_layer("Bottom", "IntGrid", 16).unwrap();
+        p.update_layer_properties(bottom, &json!({"canSelectWhenInactive":false}))
+            .unwrap();
+        p.add_layer("Middle", "IntGrid", 16).unwrap();
+        p.add_layer("Top", "IntGrid", 16).unwrap();
+        for layer in 0..3 {
+            for x in [4, 5] {
+                p.paint_int_grid(K, layer, x, 4, 1).unwrap();
+            }
+        }
+        let (mut app, ctx) = level_canvas(p);
+        app.switch_layer(2);
+        let pos = egui::pos2(344., 244.);
+        assert_eq!(app.generic_element_at([72., 72.], false).unwrap().0, 2);
+        click(&mut app, &ctx, pos);
+        assert_eq!(app.layer, 2);
+        let cycle = |app: &mut EditorApp, pos| {
+            let left = egui::PointerButton::Primary;
+            let alt = egui::Modifiers::ALT;
+            frame(
+                app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    button(pos, left, true, alt),
+                    button(pos, left, false, alt),
+                ],
+                alt,
+            );
+        };
+        for expected in [0, 1, 2, 0] {
+            cycle(&mut app, pos);
+            assert_eq!(app.layer, expected);
+        }
+        // The initial layer is only eligible at the original spot.
+        for _ in 0..4 {
+            cycle(&mut app, pos + egui::vec2(16., 0.));
+            assert_ne!(app.layer, 2);
+        }
+        // Switching layers keeps the old selection, but a new click must
+        // reach an overlapping element on the newly activated layer.
+        click(&mut app, &ctx, pos);
+        assert_ne!(app.layer, 2);
+        app.switch_layer(2);
+        click(&mut app, &ctx, pos);
+        assert_eq!(
+            app.selection_group.as_ref().unwrap()["layers"][0]["layerDefUid"],
+            bottom
+        );
+        app.clear_canvas_target();
+        cycle(&mut app, pos);
+        assert_eq!(app.layer, 2);
+        cycle(&mut app, pos);
+        app.hidden.insert(bottom);
+        for _ in 0..3 {
+            cycle(&mut app, pos);
+            assert_ne!(app.layer, 2);
+        }
+        assert!(!app.dirty && !app.history.can_undo());
+    }
+
+    fn canvas_key(app: &mut EditorApp, ctx: &egui::Context, key: Key) {
+        let none = egui::Modifiers::NONE;
+        for pressed in [true, false] {
+            frame(
+                app,
+                ctx,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: none,
+                }],
+                none,
+            );
+        }
+    }
+
+    fn grid_cell(app: &EditorApp, index: usize, x: usize) -> i64 {
+        let layer = app.project.as_ref().unwrap().layer(K, index).unwrap();
+        layer["intGridCsv"][4 * layer["__cWid"].as_u64().unwrap() as usize + x]
+            .as_i64()
+            .unwrap()
+    }
+
+    #[test]
+    fn marquee_release_before_entering_sidebar_replaces_the_old_delete_target() {
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        for x in [4, 7] {
+            p.paint_int_grid(K, 0, x, 4, 1).unwrap();
+        }
+        let (mut app, ctx) = level_canvas(p);
+        let none = egui::Modifiers::NONE;
+        let left = egui::PointerButton::Primary;
+        let start = egui::pos2(328., 228.);
+        let end = egui::pos2(360., 260.);
+        let outside = egui::pos2(805., 260.);
+        click(&mut app, &ctx, egui::pos2(392., 244.));
+        // The reverse path belongs to the sidebar and must not select anything.
+        let before = app.selection_group.clone();
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(outside),
+                button(outside, left, true, none),
+                egui::Event::PointerMoved(end),
+                button(end, left, false, none),
+            ],
+            none,
+        );
+        assert_eq!(app.selection_group, before);
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(start),
+                button(start, left, true, none),
+                egui::Event::PointerMoved(end),
+                button(end, left, false, none),
+                egui::Event::PointerMoved(outside),
+            ],
+            none,
+        );
+        canvas_key(&mut app, &ctx, Key::Delete);
+        assert_eq!([grid_cell(&app, 0, 4), grid_cell(&app, 0, 7)], [0, 1]);
+        app.undo_action(false);
+        assert_eq!([grid_cell(&app, 0, 4), grid_cell(&app, 0, 7)], [1, 1]);
+    }
+
+    #[test]
+    fn single_layer_switch_drops_the_old_drag_and_delete_target() {
+        let mut p = Project::new();
+        p.add_layer("Empty", "IntGrid", 16).unwrap();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
+        let (mut app, ctx) = level_canvas(p);
+        app.set_single_layer_mode(true);
+        app.settings.value["emptySpaceSelection"] = true.into();
+        let start = egui::pos2(344., 244.);
+        let end = start + egui::vec2(32., 0.);
+        click(&mut app, &ctx, start);
+        assert!(app.selection_group.is_some());
+        canvas_key(&mut app, &ctx, Key::F2);
+        assert_eq!(app.layer, 1);
+        assert!(app.selection_group.is_none() && app.selection.is_none());
+        let none = egui::Modifiers::NONE;
+        let left = egui::PointerButton::Primary;
+        for event in [
+            button(start, left, true, none),
+            egui::Event::PointerMoved(end),
+            button(end, left, false, none),
+        ] {
+            frame(&mut app, &ctx, vec![event], none);
+        }
+        assert_eq!(app.selection_group.as_ref().unwrap()["elementCount"], 0);
+        let status = app.status.clone();
+        canvas_key(&mut app, &ctx, Key::Delete);
+        assert_eq!(app.status, status);
+        assert!(app.selection_group.is_none());
+        assert_eq!([grid_cell(&app, 0, 4), grid_cell(&app, 0, 6)], [1, 0]);
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn cutting_an_actor_never_retargets_delete_to_its_neighbor() {
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        for x in [72, 136] {
+            p.add_entity(K, 0, actor, x, 72).unwrap();
+        }
+        let (mut app, ctx) = level_canvas(p);
+        click(&mut app, &ctx, egui::pos2(344., 244.));
+        assert_eq!(app.entity_index, Some(0));
+        let neighbor =
+            app.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"][1].clone();
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Cut],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.cut_pending);
+        canvas_key(&mut app, &ctx, Key::Delete);
+        let layer = app.project.as_ref().unwrap().layer(K, 0).unwrap();
+        assert_eq!(layer["entityInstances"].as_array().unwrap().len(), 1);
+        assert_eq!(layer["entityInstances"][0], neighbor);
+        assert!(app.entity_index.is_none() && app.panel != Some(Panel::Entity));
+        app.undo_action(false);
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn switching_layers_only_retains_a_visible_selection() {
+        for opacity in [0., 0.5] {
+            let mut p = Project::new();
+            p.add_layer("Empty", "IntGrid", 16).unwrap();
+            let ground = p.add_layer("Ground", "IntGrid", 16).unwrap();
+            p.update_layer_properties(ground, &json!({"inactiveOpacity":opacity}))
+                .unwrap();
+            p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
+            let (mut app, ctx) = level_canvas(p);
+            click(&mut app, &ctx, egui::pos2(344., 244.));
+            assert!(app.selection_group.is_some());
+            canvas_key(&mut app, &ctx, Key::F2);
+            assert_eq!(app.layer, 1);
+            let retained = app.can_drag_selection_at([72., 72.]);
+            canvas_key(&mut app, &ctx, Key::Delete);
+            assert_eq!(grid_cell(&app, 0, 4), i64::from(opacity == 0.));
+            assert_eq!(retained, opacity > 0.);
+        }
+    }
+
+    #[test]
+    fn mixed_selection_clears_as_a_unit_only_when_selected_contents_disappear() {
+        for (opacity, filled) in [(0., true), (0., false), (0.5, true)] {
+            let mut p = Project::new();
+            p.add_layer("Other", "IntGrid", 16).unwrap();
+            let ground = p.add_layer("Ground", "IntGrid", 16).unwrap();
+            p.update_layer_properties(ground, &json!({"inactiveOpacity":opacity}))
+                .unwrap();
+            if filled {
+                p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
+            }
+            p.paint_int_grid(K, 1, 5, 4, 1).unwrap();
+            let (mut app, ctx) = level_canvas(p);
+            app.capture_selection_rectangle([3, 3, 4, 3], false);
+            assert_eq!(
+                app.selection_group.as_ref().unwrap()["elementCount"],
+                1 + usize::from(filled)
+            );
+            canvas_key(&mut app, &ctx, Key::F2);
+            let cleared = filled && opacity == 0.;
+            assert_eq!(app.selection_group.is_none(), cleared);
+            assert_eq!(app.selection.is_none(), cleared);
+            assert!(!app.history.can_undo());
+            canvas_key(&mut app, &ctx, Key::Delete);
+            assert_eq!(
+                [grid_cell(&app, 0, 4), grid_cell(&app, 1, 5)],
+                if cleared { [1, 1] } else { [0, 0] }
+            );
+            assert_eq!(app.history.can_undo(), !cleared);
+        }
+    }
+
+    #[test]
+    fn hidden_entity_is_no_longer_a_delete_target() {
+        for solo in [false, true] {
+            let mut p = Project::new();
+            p.add_layer("Ground", "IntGrid", 16).unwrap();
+            p.add_layer("Actors", "Entities", 16).unwrap();
+            let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+            p.add_entity(K, 0, actor, 72, 72).unwrap();
+            let (mut app, ctx) = level_canvas(p);
+            click(&mut app, &ctx, egui::pos2(344., 244.));
+            assert_eq!(app.entity_index, Some(0));
+            app.toggle_layer_visibility(K, usize::from(solo), solo);
+            assert!(!app.layer_visible(K, 0));
+            canvas_key(&mut app, &ctx, Key::Delete);
+            let layer = app.project.as_ref().unwrap().layer(K, 0).unwrap();
+            assert_eq!(layer["entityInstances"].as_array().unwrap().len(), 1);
+            assert!(app.entity_index.is_none() && app.panel != Some(Panel::Entity));
+            app.undo_action(false);
+            assert!(app.layer_visible(K, 0));
+        }
+    }
+
+    #[test]
+    fn transparent_layers_are_excluded_from_marquee_and_clicks() {
+        for property in ["inactiveOpacity", "displayOpacity"] {
+            let mut p = Project::new();
+            let uid = p.add_layer("Other", "IntGrid", 16).unwrap();
+            p.update_layer_properties(uid, &json!({(property):0.}))
+                .unwrap();
+            p.add_layer("Ground", "IntGrid", 16).unwrap();
+            for layer in [0, 1] {
+                p.paint_int_grid(K, layer, 4, 4, 1).unwrap();
+            }
+            let (mut app, ctx) = level_canvas(p);
+            assert_eq!(app.pick_layers(K, false), vec![0]);
+            app.capture_selection_rectangle([3, 3, 3, 3], false);
+            canvas_key(&mut app, &ctx, Key::Delete);
+            assert_eq!([grid_cell(&app, 0, 4), grid_cell(&app, 1, 4)], [0, 1]);
+            app.switch_layer(1);
+            assert_eq!(
+                app.generic_element_at([72., 72.], false).is_some(),
+                property == "inactiveOpacity"
+            );
+        }
+    }
+
+    #[test]
+    fn quick_drag_of_selection_replays_only_motion_while_pressed() {
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
+        let none = egui::Modifiers::NONE;
+        let left = egui::PointerButton::Primary;
+        let start = egui::pos2(344., 244.);
+        let end = start + egui::vec2(32., 0.);
+        let away = start + egui::vec2(80., 0.);
+        for (split, motion) in [(false, true), (true, true), (false, false)] {
+            let (mut app, ctx) = level_canvas(p.clone());
+            click(&mut app, &ctx, start);
+            let mut events = vec![
+                egui::Event::PointerMoved(away),
+                egui::Event::PointerMoved(start),
+                button(start, left, true, none),
+            ];
+            if motion {
+                events.push(egui::Event::PointerMoved(end));
+            }
+            if split {
+                frame(&mut app, &ctx, std::mem::take(&mut events), none);
+            }
+            events.extend([
+                button(end, left, false, none),
+                egui::Event::PointerMoved(away),
+            ]);
+            frame(&mut app, &ctx, events, none);
+            let cells = [grid_cell(&app, 0, 4), grid_cell(&app, 0, 6)];
+            assert_eq!(cells, if motion { [0, 1] } else { [1, 0] });
+            assert_eq!(app.history.can_undo(), motion);
+            assert!(app.gesture.is_none() && !app.stroke);
+            if motion {
+                app.undo_action(false);
+                assert_eq!([grid_cell(&app, 0, 4), grid_cell(&app, 0, 6)], [1, 0]);
+                assert!(!app.history.can_undo());
+            }
+        }
+    }
+
+    #[test]
+    fn selection_box_uses_release_position_even_in_one_frame() {
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        for x in [3, 4, 7] {
+            p.paint_int_grid(K, 0, x, 4, 1).unwrap();
+        }
+        for (modifiers, expected) in [(egui::Modifiers::NONE, 2), (egui::Modifiers::SHIFT, 3)] {
+            let (mut app, ctx) = level_canvas(p.clone());
+            let start = egui::pos2(312., 228.);
+            let end = egui::pos2(344., 244.);
+            let other = egui::pos2(392., 244.);
+            click(&mut app, &ctx, other);
+            let left = egui::PointerButton::Primary;
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    button(start, left, true, modifiers),
+                    egui::Event::PointerMoved(end),
+                    button(end, left, false, modifiers),
+                    egui::Event::PointerMoved(other),
+                ],
+                egui::Modifiers::NONE,
+            );
+            assert_eq!(
+                app.selection_group.as_ref().unwrap()["elementCount"],
+                expected
+            );
+            assert!(!app.dirty && !app.history.can_undo() && app.gesture.is_none());
+        }
+    }
+
+    #[test]
+    fn releasing_space_first_stops_navigation_without_starting_a_stroke() {
+        for (tool, mouse_button) in [
+            (EditTool::Select, egui::PointerButton::Primary),
+            (EditTool::Brush, egui::PointerButton::Primary),
+            (EditTool::Brush, egui::PointerButton::Secondary),
+        ] {
+            let mut p = Project::new();
+            p.add_layer("Ground", "IntGrid", 16).unwrap();
+            let (mut app, ctx) = level_canvas(p);
+            app.set_edit_tool(tool);
+            let none = egui::Modifiers::NONE;
+            let space = |pressed| egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: none,
+            };
+            let start = egui::pos2(312., 228.);
+            let end = egui::pos2(344., 244.);
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start)], none);
+            let mouse = |pos, pressed| button(pos, mouse_button, pressed, none);
+            frame(&mut app, &ctx, vec![space(true), mouse(start, true)], none);
+            assert!(app.camera_drag.is_some());
+            let out = frame(
+                &mut app,
+                &ctx,
+                vec![space(false), egui::Event::PointerMoved(end)],
+                none,
+            );
+            assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Default);
+            assert!(app.camera_drag.is_none());
+            frame(&mut app, &ctx, vec![mouse(end, false)], none);
+            assert_eq!(app.viewport.center, [128.; 2]);
+            assert_eq!(app.viewport.zoom, 1.);
+            assert!(!app.dirty && !app.history.can_undo() && !app.world_context.menu_open());
+            assert!(!app.camera_motion.is_active());
+        }
+    }
+
+    #[test]
     fn selection_drags_empty_space_to_box_select_and_shift_adds() {
         let mut p = Project::new();
         p.add_layer("Ground", "IntGrid", 16).unwrap();

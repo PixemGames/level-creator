@@ -355,11 +355,15 @@ impl EditorApp {
         self.quick_notification = Some(notifications::layer_notification(layer));
         self.finish_gesture();
         self.finish_stroke();
+        // Keep mixed selections intact or clear them as a unit.
+        if self.single_layer || self.selection_fades_on_layer_switch() {
+            self.clear_canvas_target();
+        }
         // Preserve a directly selected entity when its inspector closes.
         let group = self.selection_group.take().or_else(|| {
             let (project, key, entity) =
                 (self.project.as_ref()?, self.selected?, self.entity_index?);
-            if self.layer_locked(key, self.layer) {
+            if !self.layer_editable(key, self.layer) {
                 return None;
             }
             project.layer(key, self.layer)?["entityInstances"].get(entity)?;

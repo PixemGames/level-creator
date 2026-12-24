@@ -87,6 +87,15 @@ pub fn text<'a>(value: &'a Value, field: &str, fallback: &'a str) -> &'a str {
     value[field].as_str().unwrap_or(fallback)
 }
 
+pub(crate) fn layer_opacity(layer: &Value, def: &Value, active: bool) -> f32 {
+    let base = number(def, "displayOpacity", number(layer, "__opacity", 1.));
+    if active {
+        base
+    } else {
+        base * number(def, "inactiveOpacity", 1.)
+    }
+}
+
 pub(crate) fn layer_visible_in_tiles_only(kind: &str, def: &Value) -> bool {
     matches!(kind, "Tiles" | "AutoLayer") || kind == "IntGrid" && !def["tilesetDefUid"].is_null()
 }
@@ -864,16 +873,11 @@ impl Scene<'_> {
         layer_transform_for(level, layer, def, origin, self.view, self.options.parallax)
     }
     fn layer_alpha(&self, layer: &Value, def: &Value, active: bool) -> f32 {
-        let base = number(def, "displayOpacity", number(layer, "__opacity", 1.));
-        base * if active {
-            1.
+        let opacity = layer_opacity(layer, def, active);
+        if !active && self.options.single_layer {
+            opacity * (0.8 - 0.75 * self.options.single_layer_intensity.clamp(0., 1.))
         } else {
-            number(def, "inactiveOpacity", 1.)
-                * if self.options.single_layer {
-                    0.8 - 0.75 * self.options.single_layer_intensity.clamp(0., 1.)
-                } else {
-                    1.
-                }
+            opacity
         }
     }
     fn tile_base_tint(&self, inactive: bool) -> Color32 {

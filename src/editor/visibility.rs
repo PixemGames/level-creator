@@ -274,6 +274,12 @@ impl EditorApp {
         if changes.is_empty() {
             return;
         }
+        // An inspector can own a deletion target even with no marquee. This
+        // also covers soloing another layer and dragging across several eyes.
+        if self.selected == Some(key) && changes.contains(&(self.layer, false)) {
+            self.cancel_field_pick();
+            self.clear_canvas_target();
+        }
         let Some(project) = &mut self.project else {
             return;
         };

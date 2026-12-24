@@ -249,7 +249,7 @@ impl EditorApp {
 
     fn draw_pick_preview(&mut self, ui: &egui::Ui, rect: Rect, world: [f32; 2]) {
         let ctx = ui.ctx();
-        if !self.picking_map_brush && self.selection_contains_world(world) {
+        if !self.picking_map_brush && self.can_drag_selection_at(world) {
             ctx.set_cursor_icon(egui::CursorIcon::Grab);
             return;
         }

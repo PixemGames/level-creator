@@ -96,6 +96,20 @@ pub(super) fn tile_stack_label(ctx: &egui::Context, layer: &Value, cell: [i32; 2
     locale::format_ctx(ctx, format, &[(key, &tiles.join(", "))])
 }
 
+pub(super) fn cell_at(
+    project: &Project,
+    key: LevelKey,
+    index: usize,
+    viewport: &Viewport,
+    point: [f32; 2],
+) -> ([f32; 2], [i32; 2]) {
+    let pos = canvas::pointer_to_layer(project, key, index, viewport, point);
+    let grid = project
+        .layer(key, index)
+        .map_or(16., |l| number(l, "__gridSize", 16.).max(1.));
+    (pos, pos.map(|p| (p / grid).floor() as i32))
+}
+
 pub(super) fn layer_hit(
     project: &Project,
     layer: &Value,
@@ -196,19 +210,21 @@ impl EditorApp {
             .into_iter()
             .find_map(|index| {
                 let layer = project.layer(key, index)?;
-                let local = canvas::pointer_to_layer(
-                    project,
-                    key,
-                    index,
-                    &self.viewport,
-                    world.map(f32::round),
-                );
-                let grid = number(layer, "__gridSize", 16.).max(1.);
-                let cell = local.map(|v| (v / grid).floor() as i32);
+                let (local, cell) =
+                    cell_at(project, key, index, &self.viewport, world.map(f32::round));
                 layer_hit(project, layer, local, cell).map(|element| (index, cell, element))
             })
     }
     pub(super) fn pick_layers(&self, key: LevelKey, active_only: bool) -> Vec<usize> {
+        self.pick_layers_from(key, active_only, self.layer)
+    }
+
+    pub(super) fn pick_layers_from(
+        &self,
+        key: LevelKey,
+        active_only: bool,
+        origin: usize,
+    ) -> Vec<usize> {
         let Some(project) = self.project.as_ref() else {
             return vec![];
         };
@@ -223,8 +239,8 @@ impl EditorApp {
             .filter_map(|d| layers.iter().position(|l| l["layerDefUid"] == d["uid"]))
             .filter(|index| !active_only || *index == self.layer)
             .collect::<Vec<_>>();
-        if self.single_layer
-            && let Some(pos) = order.iter().position(|i| *i == self.layer)
+        if (self.single_layer || self.active_tool() == EditTool::Select)
+            && let Some(pos) = order.iter().position(|i| *i == origin)
         {
             let active = order.remove(pos);
             order.insert(0, active);
@@ -237,14 +253,9 @@ impl EditorApp {
             let Some(def) = project.layer_def(uid) else {
                 return false;
             };
-            !(self.layer_locked(key, index)
-                || layer["visible"] == false
-                || self.hidden.contains(&uid)
-                || (index != self.layer
-                    && (def["canSelectWhenInactive"] == false
-                        || number(def, "inactiveOpacity", 1.) <= 0.))
-                || (!self.details
-                    && !canvas::layer_visible_in_tiles_only(text(layer, "__type", ""), def)))
+            self.layer_editable(key, index)
+                && (index == origin || def["canSelectWhenInactive"] != false)
+                && canvas::layer_opacity(layer, def, index == self.layer) > 0.
         });
         order
     }
@@ -633,6 +644,7 @@ mod tests {
         p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
         p.paint_int_grid(K, 1, 0, 0, 1).unwrap();
         let mut a = app(p);
+        a.set_edit_tool(EditTool::Brush);
         a.layer = 1;
         assert!(a.select_element_at([4., 4.], false, Some(egui::Pos2::ZERO)));
         assert_eq!(a.layer, 0);

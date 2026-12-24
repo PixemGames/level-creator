@@ -12,31 +12,43 @@ pub(super) fn group_entity_ids(group: &Value) -> HashSet<&str> {
 // Marquees contain records for empty layers too. Only actual contents
 // identify destination layers, including for the blank cells around them.
 pub(super) fn group_writes_layer(group: &Value, layer: &Value) -> bool {
-    canvas::values(&group["layers"]).iter().any(|entry| {
-        entry["layerDefUid"] == layer["layerDefUid"]
-            && [
-                &entry["cellMask"],
-                &entry["points"],
-                &entry["clipboard"]["gridTiles"],
-                &entry["clipboard"]["entityInstances"],
-            ]
-            .into_iter()
-            .any(|items| !canvas::values(items).is_empty())
-    })
+    canvas::values(&group["layers"])
+        .iter()
+        .any(|entry| entry["layerDefUid"] == layer["layerDefUid"] && entry_has_contents(entry))
+}
+
+// Selection groups record the occupied IntGrid cells in cellMask. Checking
+// its length avoids scanning every empty cell on each drag preview frame.
+fn entry_has_contents(entry: &Value) -> bool {
+    [
+        &entry["cellMask"],
+        &entry["points"],
+        &entry["clipboard"]["gridTiles"],
+        &entry["clipboard"]["entityInstances"],
+    ]
+    .into_iter()
+    .any(|items| !canvas::values(items).is_empty())
 }
 
 pub(super) fn selection_drag_started(ctx: &egui::Context, press: egui::Pos2) -> bool {
     let page = |point: egui::Pos2| egui::pos2(point.x.trunc(), point.y.trunc());
     let press = page(press);
     ctx.input(|input| {
+        // Ignore hover motion both before a batched press and after release.
+        let mut down = !input.pointer.primary_pressed();
         for event in &input.events {
             match event {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => down = true,
                 egui::Event::PointerButton {
                     button: egui::PointerButton::Primary,
                     pressed: false,
                     ..
                 } => break,
-                egui::Event::PointerMoved(point) if press.distance(page(*point)) >= 10. => {
+                egui::Event::PointerMoved(point) if down && press.distance(page(*point)) >= 10. => {
                     return true;
                 }
                 _ => {}
@@ -77,16 +89,7 @@ impl EditorApp {
         group["layers"]
             .as_array()?
             .iter()
-            .filter(|entry| {
-                ["entityInstances", "gridTiles"].iter().any(|name| {
-                    entry["clipboard"][*name]
-                        .as_array()
-                        .is_some_and(|v| !v.is_empty())
-                }) || entry["points"].as_array().is_some_and(|v| !v.is_empty())
-                    || entry["clipboard"]["intGridCsv"]
-                        .as_array()
-                        .is_some_and(|v| v.iter().any(|v| v.as_i64().is_some_and(|v| v != 0)))
-            })
+            .filter(|entry| entry_has_contents(entry))
             .filter_map(|entry| {
                 let index = project.level(key)?["layerInstances"]
                     .as_array()?
@@ -146,6 +149,49 @@ impl EditorApp {
             p.map(|v| ((v / grid).floor() + 0.5) * grid),
         )
     }
+
+    // Only the outgoing layer can fade out when the active layer changes.
+    // Ignore empty layer records so a marquee over blank cells stays usable.
+    pub(super) fn selection_fades_on_layer_switch(&self) -> bool {
+        let (Some(project), Some(key)) = (&self.project, self.selected) else {
+            return false;
+        };
+        let Some(layer) = project.layer(key, self.layer) else {
+            return false;
+        };
+        if self.entity_index.is_none()
+            && !self
+                .selection_group
+                .as_ref()
+                .is_some_and(|group| group_writes_layer(group, layer))
+        {
+            return false;
+        }
+        layer["layerDefUid"]
+            .as_i64()
+            .and_then(|uid| project.layer_def(uid))
+            .is_some_and(|def| canvas::layer_opacity(layer, def, false) <= 0.)
+    }
+
+    pub(super) fn can_drag_selection_at(&self, world: [f32; 2]) -> bool {
+        if !self.selection_contains_world(world) {
+            return false;
+        }
+        // A layer switch retains the previous pick. Let a fresh hit on the
+        // active layer win over that single pick, but keep group drags intact.
+        if self.active_tool() == EditTool::Select
+            && let Some(group) = &self.selection_group
+            && group["elementCount"] == 1
+            && let Some(layer) = self
+                .selected
+                .and_then(|k| self.project.as_ref()?.layer(k, self.layer))
+            && !group_writes_layer(group, layer)
+        {
+            return self.generic_element_at(world, true).is_none();
+        }
+        true
+    }
+
     pub(super) fn selection_contains_world(&self, world: [f32; 2]) -> bool {
         let (Some(project), Some(key)) = (&self.project, self.selected) else {
             return false;
@@ -263,6 +309,7 @@ impl EditorApp {
     }
 
     pub(super) fn set_selection_group(&mut self, group: Value) {
+        self.pick_cycle = None;
         if self
             .selected
             .is_some_and(|key| self.group_touches_locked_layer(key, &group))
@@ -399,10 +446,12 @@ impl EditorApp {
         ];
         let geometries = self.selection_geometries(key);
         let regions = json!(
-            self.selectable_layers()
-                .iter()
-                .filter(|&&index| geometries[index]["visible"] == true)
-                .map(|&index| {
+            self.pick_layers(key, self.single_layer)
+                .into_iter()
+                .filter(|&index| project
+                    .layer(key, index)
+                    .is_some_and(|l| l["__type"] != "AutoLayer"))
+                .map(|index| {
                     let layer = project.layer(key, index).unwrap();
                     let grid = number(layer, "__gridSize", 16.0);
                     let left = canvas::pointer_to_layer(project, key, index, &self.viewport, a);
@@ -559,8 +608,8 @@ impl EditorApp {
             ctx.copy_text(value.to_string());
             self.clipboard = Some(value);
             if cut {
-                self.selection = None;
-                self.selection_group = None;
+                // Removing an instance can shift its neighbor into the same index.
+                self.clear_canvas_target();
             }
         }
     }
@@ -662,18 +711,22 @@ impl EditorApp {
         {
             self.capture_selection(region);
         }
-        let removed = if let Some(group) = self.selection_group.clone() {
+        let clear_selection = if let Some(group) = self.selection_group.clone() {
             if self.group_touches_locked_layer(key, &group) {
                 return;
             }
-            self.edit_level_marked("Selection deleted", key, |p, history| {
-                bleep::mark_group(history, p, key, &group, true);
-                p.delete_selection_group(key, &group)
-            })
-            .is_some()
+            // An empty marquee only needs deselecting. Avoid a document edit
+            // and a misleading deletion notice when no contents were picked.
+            group["elementCount"] == 0
+                || self
+                    .edit_level_marked("Selection deleted", key, |p, history| {
+                        bleep::mark_group(history, p, key, &group, true);
+                        p.delete_selection_group(key, &group)
+                    })
+                    .is_some()
         } else if let Some(index) = self.entity_index {
             let layer = self.layer;
-            if self.layer_locked(key, layer) {
+            if !self.layer_editable(key, layer) {
                 return;
             }
             self.edit_level_marked("Entity deleted", key, |p, history| {
@@ -688,7 +741,8 @@ impl EditorApp {
         } else {
             false
         };
-        if removed {
+        if clear_selection {
+            self.pick_cycle = None;
             self.selection = None;
             self.selection_group = None;
             self.entity_index = None;

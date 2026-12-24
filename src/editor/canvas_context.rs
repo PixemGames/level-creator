@@ -1,7 +1,7 @@
 //! Level canvas menus. Resolve the click once, before the pointer moves into the popup.
 use super::{
     context_menu::{Menu, Outcome, Row},
-    selection_click::Element,
+    selection_click::{Element, cell_at},
     *,
 };
 use serde_json::json;
@@ -9,6 +9,12 @@ use serde_json::json;
 mod areas;
 #[path = "canvas_references.rs"]
 mod references;
+
+// Store only the starting layer and cell, never cached hits or entity indices.
+pub(super) struct PickCycle {
+    layer_iid: String,
+    cell: [i32; 2],
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Hit {
@@ -282,20 +288,6 @@ fn label(ctx: &egui::Context, text: &str) -> String {
     locale::tr_ctx(ctx, text).to_uppercase()
 }
 
-fn cell_at(
-    project: &Project,
-    key: LevelKey,
-    index: usize,
-    viewport: &Viewport,
-    point: [f32; 2],
-) -> ([f32; 2], [i32; 2]) {
-    let pos = canvas::pointer_to_layer(project, key, index, viewport, point);
-    let grid = project
-        .layer(key, index)
-        .map_or(16., |l| number(l, "__gridSize", 16.).max(1.));
-    (pos, pos.map(|p| (p / grid).floor() as i32))
-}
-
 impl EditorApp {
     // Both the context menu and click-through use rendered order within
     // each layer. Keep hollow interiors behind all direct hits.
@@ -328,10 +320,33 @@ impl EditorApp {
     }
 
     pub(super) fn cycle_canvas_pick(&mut self, key: LevelKey, local: [f32; 2]) {
-        // The active layer changes as we pick. Always traverse in display
-        // order, unlike the menu which prefers actions on the active layer.
-        let layers = self.pick_layers(key, self.single_layer);
-        let (mut hits, interiors) = self.canvas_hits(key, local.map(f32::round), &layers);
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        let local = local.map(f32::round);
+        let cell = |index| cell_at(project, key, index, &self.viewport, local).1;
+        // The last pick became active. Keep the layer that started this cycle
+        // eligible at this spot, even if it forbids new picks while inactive.
+        let origin = self
+            .pick_cycle
+            .as_ref()
+            .filter(|_| self.selection_group.is_some() && !self.single_layer)
+            .and_then(|cycle| {
+                let layers = project.level(key)?["layerInstances"].as_array()?;
+                layers
+                    .iter()
+                    .position(|layer| layer["iid"] == cycle.layer_iid)
+                    .filter(|&index| cell(index) == cycle.cell)
+            })
+            .unwrap_or(self.layer);
+        let cycle = project.layer(key, origin).and_then(|layer| {
+            Some(PickCycle {
+                layer_iid: layer["iid"].as_str()?.to_owned(),
+                cell: cell(origin),
+            })
+        });
+        let layers = self.pick_layers_from(key, self.single_layer, origin);
+        let (mut hits, interiors) = self.canvas_hits(key, local, &layers);
         hits.extend(interiors);
         if hits.is_empty() {
             self.clear_canvas_target();
@@ -350,7 +365,9 @@ impl EditorApp {
                 })
             })
             .map_or(0, |i| (i + 1) % hits.len());
-        self.context_pick(key, hits[next], true);
+        if self.context_pick(key, hits[next], true) {
+            self.pick_cycle = cycle;
+        }
     }
 
     pub(super) fn canvas_menu(
@@ -746,6 +763,7 @@ impl EditorApp {
     pub(super) fn clear_canvas_target(&mut self) {
         self.selection = None;
         self.selection_group = None;
+        self.pick_cycle = None;
         self.entity_index = None;
         self.chain_entity = None;
         self.picking_map_brush = false;

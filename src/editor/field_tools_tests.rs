@@ -1333,8 +1333,13 @@ fn point_picker_does_not_consume_a_primary_press_on_the_level_ruler() {
 
 #[test]
 fn point_picker_routes_primary_press_to_selection_only_when_started_over_an_entity() {
-    for starts_on_entity in [true, false] {
+    for (starts_on_entity, tool) in [
+        (false, EditTool::Select),
+        (true, EditTool::Select),
+        (true, EditTool::Brush),
+    ] {
         let mut f = fixture(false);
+        f.app.set_edit_tool(tool);
         let ctx = egui::Context::default();
         let project = f.app.project.as_mut().unwrap();
         let actor = project.json["defs"]["entities"][0]["uid"].as_i64().unwrap();
@@ -1392,6 +1397,24 @@ fn point_picker_routes_primary_press_to_selection_only_when_started_over_an_enti
         );
         if starts_on_entity {
             assert_eq!(f.app.entity_index, Some(1));
+            if tool == EditTool::Select {
+                frame(&mut f, &ctx, vec![button(end, false, primary)], false);
+                let actors =
+                    &f.app.project.as_ref().unwrap().layer(f.source, 0).unwrap()["entityInstances"];
+                assert_eq!(actors[1]["px"], json!([96, 96]));
+                assert_eq!(f.app.entity_index, Some(1));
+                assert!(!f.app.history.can_undo());
+                frame(
+                    &mut f,
+                    &ctx,
+                    vec![
+                        egui::Event::PointerMoved(start),
+                        button(start, true, primary),
+                    ],
+                    false,
+                );
+                frame(&mut f, &ctx, vec![egui::Event::PointerMoved(end)], false);
+            }
             assert!(matches!(
                 f.app.gesture,
                 Some(tools::Gesture::SelectionMove { .. })

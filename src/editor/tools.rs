@@ -48,6 +48,48 @@ pub(super) fn context_press(input: &egui::InputState) -> Option<(egui::Pos2, egu
     None
 }
 
+fn level_primary_press(
+    ctx: &egui::Context,
+    response: &egui::Response,
+) -> Option<(egui::Pos2, egui::Modifiers)> {
+    let (pos, modifiers) = ctx.input(|input| {
+        if !input.pointer.primary_pressed() {
+            return None;
+        }
+        input.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            } if !(cfg!(target_os = "macos") && modifiers.ctrl) => Some((*pos, *modifiers)),
+            _ => None,
+        })
+    })?;
+    if !response.interact_rect.contains(pos) {
+        return None;
+    }
+    // At the current pointer, the response knows about just-closed popups.
+    // After further motion, hit-test the original press, even across panels.
+    let over_canvas = response.hovered() && ctx.pointer_hover_pos() == Some(pos)
+        || ctx
+            .layer_id_at(pos)
+            .is_none_or(|layer| layer == response.layer_id);
+    over_canvas.then_some((pos, modifiers))
+}
+
+fn primary_release_position(input: &egui::InputState) -> Option<egui::Pos2> {
+    input.events.iter().find_map(|event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            ..
+        } => Some(*pos),
+        _ => None,
+    })
+}
+
 pub(super) enum Gesture {
     WorldGroupMove {
         anchor: LevelKey,
@@ -118,6 +160,18 @@ pub(super) enum Gesture {
 }
 
 impl Gesture {
+    fn update_selection(&mut self, ctx: &egui::Context, world: [f32; 2], cell: [i32; 2]) {
+        if let Self::SelectionMove { press, moved, .. } = self {
+            *moved = *moved || selection_tools::selection_drag_started(ctx, *press);
+        }
+        if let Self::Rectangle { end, world_end, .. } | Self::SelectionMove { end, world_end, .. } =
+            self
+        {
+            *end = cell;
+            *world_end = world;
+        }
+    }
+
     fn selection_box(cell: [i32; 2], world: [f32; 2]) -> Self {
         Self::Rectangle {
             start: cell,
@@ -465,22 +519,22 @@ impl EditorApp {
                     self.finish_stroke();
                     return;
                 }
-                if let Some(group) = self.selection_group.clone() {
+                if let Some(group) = self.selection_group.as_ref() {
                     let delta = self.selection_world_delta(world_start, world_end);
                     if delta == [0.0; 2] {
                         self.finish_stroke();
                         return;
                     }
-                    let geometries = self.destination_geometries(key, &group);
+                    let geometries = self.destination_geometries(key, group);
                     let free_entities =
-                        !self.grid && ldtk_core::selection_group_is_entity_only(&group);
+                        !self.grid && ldtk_core::selection_group_is_entity_only(group);
                     let now = self
                         .repaint
                         .as_ref()
                         .filter(|_| pointer_release)
                         .map(|ctx| ctx.input(|i| i.time));
                     let snapshots = now
-                        .map(|_| self.capture_selection_render(key, &group))
+                        .map(|_| self.capture_selection_render(key, group))
                         .unwrap_or_default();
                     let Some(project) = self.project.as_mut() else {
                         return;
@@ -492,12 +546,12 @@ impl EditorApp {
                     }
                     self.history.begin(project, key);
                     self.stroke_was_dirty = self.dirty;
-                    bleep::mark_group(&mut self.history, project, key, &group, false);
-                    bleep::mark_moved_group(&mut self.history, project, key, &group, delta);
+                    bleep::mark_group(&mut self.history, project, key, group, false);
+                    bleep::mark_moved_group(&mut self.history, project, key, group, delta);
                     let mut rules = ldtk_core::DeferredAutoLayers::default();
                     match project.drag_selection_group_with_report(
                         key,
-                        &group,
+                        group,
                         delta,
                         &geometries,
                         copy,
@@ -542,7 +596,7 @@ impl EditorApp {
                                     level: key,
                                     deadline: now + brush::ASYNC_RENDER_DELAY,
                                     rules,
-                                    prior_selection: Some(group),
+                                    prior_selection: self.selection_group.take(),
                                 });
                                 self.dirty = true;
                             } else {
@@ -873,7 +927,17 @@ impl EditorApp {
                     key: Key::Space,
                     pressed,
                     ..
-                } => space = pressed,
+                } => {
+                    space = pressed;
+                    // Middle and unmodified secondary pans are independent of Space.
+                    if !space
+                        && self.camera_drag.is_some_and(|drag| {
+                            drag.button == egui::PointerButton::Primary || drag.zoom
+                        })
+                    {
+                        self.camera_drag = None;
+                    }
+                }
                 egui::Event::PointerButton {
                     pos,
                     button,
@@ -1024,22 +1088,55 @@ impl EditorApp {
             return;
         }
         self.neighbor_level_press &= ctx.input(|input| input.pointer.primary_down());
-        let released = ctx.input(|i| i.pointer.any_released());
+        let press = if !self.world && self.gesture.is_none() && !self.stroke {
+            level_primary_press(ctx, response)
+        } else {
+            None
+        };
+        let selection_press = press.is_some() && self.active_tool() == EditTool::Select;
         if !self.stroke
-            && response.hovered()
+            && (response.hovered() || selection_press)
             && ctx.input(|i| i.pointer.any_pressed())
             && !self.settle_deferred_auto_paint()
         {
             return;
         }
-        self.canvas_controls_frame(ctx, rect, response);
-        if released {
+        self.canvas_controls_frame(ctx, rect, response, press);
+        if selection_press {
+            self.advance_new_selection(ctx, rect);
+        }
+        if ctx.input(|i| i.pointer.any_released()) {
             let enter_level = self.world_click_enters_level(ctx);
             self.finish_gesture_with_release(true);
             if enter_level {
                 self.set_world_view(false);
             }
             self.release_stroke();
+        }
+    }
+
+    // A gesture created this frame hasn't seen any of the motion after the
+    // press yet. Replay it before committing a possible same-frame release.
+    fn advance_new_selection(&mut self, ctx: &egui::Context, rect: Rect) {
+        if !matches!(
+            self.gesture,
+            Some(Gesture::Rectangle { select: true, .. } | Gesture::SelectionMove { .. })
+        ) {
+            return;
+        }
+        let Some(pos) =
+            ctx.input(|i| primary_release_position(i).or_else(|| i.pointer.hover_pos()))
+        else {
+            return;
+        };
+        let (Some(project), Some(key)) = (&self.project, self.selected) else {
+            return;
+        };
+        let (world, _) =
+            self.canvas_pointer_pixels(project, key, rect, pos, ctx.pixels_per_point());
+        let (_, cell) = selection_click::cell_at(project, key, self.layer, &self.viewport, world);
+        if let Some(gesture) = &mut self.gesture {
+            gesture.update_selection(ctx, world, cell);
         }
     }
 
@@ -1189,6 +1286,11 @@ impl EditorApp {
         self.cancel_point_pick();
         if button != egui::PointerButton::Primary {
             return true;
+        }
+        // Hand the original press back to the selection tool. It distinguishes
+        // a first pick from moving a selection, including Alt and Shift picks.
+        if self.active_tool() == EditTool::Select {
+            return false;
         }
         let region = self
             .selection
@@ -1388,6 +1490,7 @@ impl EditorApp {
         ctx: &egui::Context,
         rect: Rect,
         response: &egui::Response,
+        press: Option<(egui::Pos2, egui::Modifiers)>,
     ) {
         if self.canvas_input_blocked(ctx) {
             self.camera_drag = None;
@@ -1465,20 +1568,13 @@ impl EditorApp {
         });
         let pointer = if matches!(
             self.gesture,
-            Some(Gesture::EntityMove { .. } | Gesture::SelectionMove { .. })
+            Some(
+                Gesture::EntityMove { .. }
+                    | Gesture::SelectionMove { .. }
+                    | Gesture::Rectangle { select: true, .. }
+            )
         ) {
-            ctx.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        ..
-                    } => Some(*pos),
-                    _ => None,
-                })
-            })
-            .or(pointer)
+            ctx.input(primary_release_position).or(pointer)
         } else {
             pointer
         };
@@ -1486,10 +1582,14 @@ impl EditorApp {
             return;
         };
         let captured_eraser = self.stroke && self.stroke_erase && self.world_context.menu_open();
-        if self.gesture.is_none()
-            && (self.world || !self.picking_point())
-            && (!rect.contains(pointer) || !response.hovered() && !captured_eraser)
+        let selecting = !self.world && self.active_tool() == EditTool::Select;
+        let over_canvas = if selecting && !self.stroke && ctx.input(|i| i.pointer.primary_pressed())
         {
+            press.is_some()
+        } else {
+            rect.contains(pointer) && (response.hovered() || captured_eraser)
+        };
+        if self.gesture.is_none() && (self.world || !self.picking_point()) && !over_canvas {
             self.last_cell = None;
             return;
         }
@@ -1636,27 +1736,6 @@ impl EditorApp {
             }
             return;
         }
-        let press = if self.gesture.is_none() && !self.stroke && pressed {
-            ctx.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers,
-                    } if !(cfg!(target_os = "macos") && modifiers.ctrl) => Some((*pos, *modifiers)),
-                    _ => None,
-                })
-            })
-            .filter(|(pos, _)| {
-                response.interact_rect.contains(*pos)
-                    && ctx
-                        .layer_id_at(*pos)
-                        .is_none_or(|layer| layer == response.layer_id)
-            })
-        } else {
-            None
-        };
         if let Some((pos, _)) = press
             && let Some(neighbor) = self.level_under_pointer(ctx, rect, pos)
         {
@@ -1664,7 +1743,6 @@ impl EditorApp {
             self.navigate_neighbor_level(ctx, neighbor);
             return;
         }
-        let selecting = self.active_tool() == EditTool::Select;
         // A quick click can arrive together with its release and modifier changes.
         let (pointer, modifiers, primary) = match press {
             Some((pos, keys)) if selecting => (pos, keys, true),
@@ -1705,12 +1783,8 @@ impl EditorApp {
             }
             return;
         }
-        let grid = number(layer, "__gridSize", 16.0).max(1.0);
-        let local = canvas::pointer_to_layer(project, key, self.layer, &self.viewport, local_world);
-        let cell = [
-            (local[0] / grid).floor() as i32,
-            (local[1] / grid).floor() as i32,
-        ];
+        let (local, cell) =
+            selection_click::cell_at(project, key, self.layer, &self.viewport, local_world);
         let width = number(layer, "__cWid", 0.0) as i32;
         let height = number(layer, "__cHei", 0.0) as i32;
         let kind = text(layer, "__type", "").to_owned();
@@ -1757,26 +1831,11 @@ impl EditorApp {
             }));
         if let Some(gesture) = &mut self.gesture {
             match gesture {
-                Gesture::Rectangle {
-                    end,
-                    world_end,
-                    entered_level,
-                    ..
-                } => {
-                    *world_end = local_world;
-                    *end = cell;
-                    *entered_level |= rectangle_entered;
-                }
-                Gesture::SelectionMove {
-                    end,
-                    press,
-                    world_end,
-                    moved,
-                    ..
-                } => {
-                    *end = cell;
-                    *world_end = local_world;
-                    *moved = *moved || selection_tools::selection_drag_started(ctx, *press);
+                Gesture::Rectangle { .. } | Gesture::SelectionMove { .. } => {
+                    if let Gesture::Rectangle { entered_level, .. } = gesture {
+                        *entered_level |= rectangle_entered;
+                    }
+                    gesture.update_selection(ctx, local_world, cell);
                 }
                 Gesture::EntityMove {
                     press, end, moved, ..
@@ -1795,7 +1854,8 @@ impl EditorApp {
                     let handle = *handle;
                     for cursor in resize_positions {
                         let geometry = self.project.as_ref().and_then(|p| {
-                            let entity = &p.layer(key, layer)?["entityInstances"][index];
+                            let layer = p.layer(key, layer)?;
+                            let entity = &layer["entityInstances"][index];
                             let def = p.json["defs"]["entities"]
                                 .as_array()?
                                 .iter()
@@ -1813,7 +1873,8 @@ impl EditorApp {
                                 def,
                                 requested,
                                 size,
-                                self.grid.then_some(grid as i32),
+                                self.grid
+                                    .then(|| number(layer, "__gridSize", 16.0).max(1.0) as i32),
                             );
                             let position = resize_tools::resized_entity_origin(
                                 def, origin, size, result, handle,
@@ -1857,7 +1918,7 @@ impl EditorApp {
         if pressed
             && primary
             && !modifiers.shift
-            && self.selection_contains_world(local_world)
+            && self.can_drag_selection_at(local_world)
             && let Some(region) = self.selection
         {
             self.begin_selection_move(key, region, cell, local_world, pointer, copy);

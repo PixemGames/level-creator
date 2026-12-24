@@ -517,7 +517,10 @@ impl EditorApp {
                     ui,
                     "Most important commands",
                     &[
-                        ("V → mouseleft", "Select. Drag a selection to move it."),
+                        (
+                            "V → mouseleft",
+                            "Pick active layer first. Drag to move selection.",
+                        ),
                         ("V → mouseleft (held)", "Box select from empty space"),
                         ("V → mouseright", "Menu on click, pan on drag"),
                         ("B → mouseleft", "Draw"),
@@ -595,7 +598,10 @@ impl EditorApp {
                             "V → SHIFT mouseleft",
                             "Add an element or box to the selection",
                         ),
-                        ("V → ALT mouseleft", "Cycle through overlapping elements"),
+                        (
+                            "V → ALT mouseleft",
+                            "Cycle through overlaps at the same spot",
+                        ),
                         ("B → ALT mouseleft", "Pick an element while painting"),
                         (
                             "SHIFT ALT mouseleft",
@@ -605,7 +611,7 @@ impl EditorApp {
                             &format!("{ctrl} ALT mouseleft"),
                             "Duplicate all selected elements",
                         ),
-                        ("SPACE", "Pan while held, tap to fit"),
+                        ("SPACE", "Hold to pan, release to stop, tap to fit"),
                         (
                             "B → SHIFT mouseleft (held)",
                             "Draw a rectangle on a tile or grid layer",

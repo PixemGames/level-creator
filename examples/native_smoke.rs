@@ -442,6 +442,7 @@ impl eframe::App for Smoke {
 fn shortcut(raw: &str) -> egui::Key {
     match raw {
         "Escape" => egui::Key::Escape,
+        "Delete" => egui::Key::Delete,
         "Space" => egui::Key::Space,
         "A" => egui::Key::A,
         "B" => egui::Key::B,
@@ -452,6 +453,7 @@ fn shortcut(raw: &str) -> egui::Key {
         "E" => egui::Key::E,
         "P" => egui::Key::P,
         "C" => egui::Key::C,
+        "X" => egui::Key::X,
         "L" => egui::Key::L,
         "T" => egui::Key::T,
         "U" => egui::Key::U,
