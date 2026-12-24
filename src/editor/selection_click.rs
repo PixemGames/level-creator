@@ -354,9 +354,7 @@ impl EditorApp {
         if !self.apply_element_pick(key, layer, cell, element, false) {
             return false;
         }
-        self.selection = None;
-        self.selection_group = None;
-        self.stamp = None;
+        self.set_edit_tool(EditTool::Brush);
         self.bleep_selected_element(key, layer, cell, element);
         true
     }
@@ -1008,6 +1006,7 @@ mod tests {
         let original = app.project.as_ref().unwrap().layer(K, 0).unwrap()["gridTiles"].clone();
         tap_key(&mut app, &ctx, Key::I);
         map_click(&mut app, &ctx, pond);
+        assert_eq!(app.active_tool(), EditTool::Brush);
         assert_eq!(app.selected_tile_ids_for(atlas), [pond_tile]);
         assert_eq!(
             app.project.as_ref().unwrap().layer(K, 0).unwrap()["gridTiles"],
@@ -1038,6 +1037,7 @@ mod tests {
         let mut project = Project::new();
         project.add_layer("Grid", "IntGrid", 16).unwrap();
         let mut app = app(project);
+        app.edit_tool = EditTool::Brush;
         let ctx = egui::Context::default();
         app.viewport = Viewport {
             center: [0., 0.],

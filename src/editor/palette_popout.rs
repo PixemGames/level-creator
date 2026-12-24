@@ -1003,6 +1003,7 @@ mod tests {
         let (mut a, ctx, id, texture) = editor();
         frame(&mut a, &ctx, vec![]);
         let output = frame(&mut a, &ctx, vec![]);
+        assert_eq!(a.active_tool(), EditTool::Select);
         let initial = atlas(&output, texture);
         let point = initial.min + egui::vec2(24., 24.);
         frame(&mut a, &ctx, vec![egui::Event::PointerMoved(point)]);
@@ -1034,6 +1035,7 @@ mod tests {
             &ctx,
             vec![egui::Event::PointerMoved(end), press(end, false)],
         );
+        assert_eq!(a.active_tool(), EditTool::Brush);
         assert_eq!(a.selected_tile_ids_for(10), vec![0, 1]);
         frame(
             &mut a,
@@ -1046,6 +1048,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
+        assert_eq!(a.active_tool(), EditTool::Select);
         assert!(!ctx.data(|d| d.get_temp::<PopOut>(id)).unwrap().open);
         frame(&mut a, &ctx, vec![]);
         assert!(!ctx.data(|d| d.get_temp::<PopOut>(id)).unwrap().open);
@@ -1078,6 +1081,7 @@ mod tests {
     #[test]
     fn outside_mask_click_closes_without_starting_or_continuing_a_canvas_stroke() {
         let (mut app, ctx, id, texture) = editor();
+        app.edit_tool = EditTool::Brush;
         app.project
             .as_mut()
             .unwrap()

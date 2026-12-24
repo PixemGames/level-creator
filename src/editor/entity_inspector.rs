@@ -1064,6 +1064,7 @@ mod tests {
     #[test]
     fn canvas_drag_release_over_faded_inspector_still_finishes_entity_move() {
         let mut f = Fixture::new();
+        f.app.edit_tool = EditTool::Brush;
         f.warm();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.));
         let frame = |f: &mut Fixture, events: Vec<egui::Event>| {

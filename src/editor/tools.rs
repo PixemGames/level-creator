@@ -958,6 +958,36 @@ impl EditorApp {
         });
     }
 
+    // Pasting is an explicit, temporary placement even in selection mode.
+    pub(super) fn active_tool(&self) -> EditTool {
+        if self.stamp.is_some() {
+            EditTool::Brush
+        } else {
+            self.edit_tool
+        }
+    }
+
+    pub(super) fn set_edit_tool(&mut self, tool: EditTool) {
+        if self.world
+            || self.gesture.is_some()
+            || self.stroke
+            || self.picking_field()
+            || self.level_resize.is_some()
+        {
+            return;
+        }
+        self.edit_tool = tool;
+        self.entity_eraser_preview = false;
+        if tool == EditTool::Brush {
+            // An old selection must not capture the first brush stroke.
+            self.clear_canvas_target();
+        } else {
+            self.stamp = None;
+            self.picking_map_brush = false;
+            self.chain_entity = None;
+        }
+    }
+
     pub(super) fn canvas_controls(
         &mut self,
         ctx: &egui::Context,
@@ -1609,9 +1639,20 @@ impl EditorApp {
         };
         let (local_world, _) =
             self.canvas_pointer_pixels(project, key, rect, pointer, ctx.pixels_per_point());
+        let selecting = self.active_tool() == EditTool::Select;
+        let pick = modifiers.alt || selecting;
+        let copy = modifiers.alt && modifiers.command;
+        // Only the brush erases. Also guard macOS control-click before
+        // starting a move or resize, while allowing active drags to finish.
+        if selecting
+            && self.gesture.is_none()
+            && (secondary || cfg!(target_os = "macos") && modifiers.ctrl)
+        {
+            return;
+        }
         if !self.layer_editable(key, self.layer) {
-            if pressed && primary && modifiers.alt && !modifiers.shift {
-                self.select_element_at(local_world, modifiers.command, Some(pointer));
+            if pressed && primary && pick && !modifiers.shift {
+                self.select_element_at(local_world, copy, Some(pointer));
             } else {
                 if pressed && self.layer_locked(key, self.layer) {
                     self.report_locked_layer();
@@ -1771,22 +1812,15 @@ impl EditorApp {
             && self.selection_contains_world(local_world)
             && let Some(region) = self.selection
         {
-            self.begin_selection_move(
-                key,
-                region,
-                cell,
-                local_world,
-                pointer,
-                modifiers.command && modifiers.alt,
-            );
+            self.begin_selection_move(key, region, cell, local_world, pointer, copy);
             return;
         }
-        if pressed && primary && modifiers.alt && !modifiers.shift {
-            self.select_element_at(local_world, modifiers.command, Some(pointer));
+        if pressed && primary && pick && !modifiers.shift {
+            self.select_element_at(local_world, copy, Some(pointer));
             return;
         }
         if kind == "AutoLayer"
-            && !(modifiers.alt && modifiers.shift
+            && !(pick && modifiers.shift
                 || primary
                     && self
                         .stamp
@@ -1820,7 +1854,7 @@ impl EditorApp {
             && !erase
             && kind == "Entities"
             && (entity_hit.is_some() || self.selection_contains_world(local_world));
-        let entity_brush = kind == "Entities" && !modifiers.alt && self.stamp.is_none();
+        let entity_brush = kind == "Entities" && !pick && self.stamp.is_none();
         let in_level = entity_tools::placement_in_level(project, key, local_world);
         let entity_placement = entity_brush && pressed && !erase && in_level;
         let grid_tool = matches!(kind.as_str(), "IntGrid" | "Tiles");
@@ -1832,8 +1866,7 @@ impl EditorApp {
             self.last_cell = None;
             return;
         }
-        if !(primary || secondary || (released && self.stroke)) || modifiers.alt && !modifiers.shift
-        {
+        if !(primary || secondary || (released && self.stroke)) || pick && !modifiers.shift {
             return;
         }
         if !self.stroke {
@@ -1846,7 +1879,7 @@ impl EditorApp {
                 self.history.begin_layer(project, key, self.layer);
             }
             self.last_chance = None;
-            if !modifiers.alt && !entity_marquee {
+            if !pick && !entity_marquee {
                 self.selection = None;
                 self.selection_group = None;
                 if kind != "Entities" {
@@ -1862,7 +1895,7 @@ impl EditorApp {
             self.stroke_waiting_for_level = grid_stroke && !paint_rectangle && !in_level;
         }
         if pressed && modifiers.shift && (!entity_brush || entity_marquee) {
-            let select = modifiers.alt || entity_marquee;
+            let select = pick || entity_marquee;
             self.gesture = Some(Gesture::Rectangle {
                 start: cell,
                 end: cell,

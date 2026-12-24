@@ -871,10 +871,12 @@ impl EditorApp {
                 if action == Atlas {
                     self.definition_uid = uid;
                     self.show_panel(Some(Panel::Tilesets));
-                } else if matches!(hit.element, Element::Entity(_))
-                    && self.context_pick(key, hit, false)
-                {
-                    self.preview_duplicate(key);
+                } else if matches!(hit.element, Element::Entity(_)) {
+                    if self.context_pick(key, hit, false) {
+                        self.preview_duplicate(key);
+                    }
+                } else {
+                    self.set_edit_tool(EditTool::Brush);
                 }
             }
             Cut | Copy | Duplicate | Delete | Clear => {

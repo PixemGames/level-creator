@@ -490,6 +490,7 @@ impl EditorApp {
                     let layer = project.layer(key, self.layer).expect("selected layer");
                     let layer_type = text(layer, "__type", "");
                     let mut open_definition = None;
+                    let mut brush_picked = false;
                     let mut has_matches = false;
                     match layer_type {
                         "IntGrid" => {
@@ -616,6 +617,7 @@ impl EditorApp {
                                                 }
                                                 if response.clicked() {
                                                     self.int_value = id;
+                                                    brush_picked = true;
                                                 }
                                             }
                                         });
@@ -724,6 +726,7 @@ impl EditorApp {
                                                 let elided = palette_caption(ui, rect, columns == 1, name, text_color);
                                                 if response.clicked() {
                                                     self.entity_uid = Some(uid);
+                                                    brush_picked = true;
                                                 }
                                                 let doc = text(def, "doc", "");
                                                 if elided && !doc.is_empty() {
@@ -768,6 +771,9 @@ impl EditorApp {
                     }
                     if !search.is_empty() && !has_matches {
                         panels::source_controls::no_search_matches(ui, ui.available_width());
+                    }
+                    if brush_picked {
+                        self.set_edit_tool(EditTool::Brush);
                     }
                     if let Some(uid) = open_definition {
                         self.definition_uid = Some(uid);
@@ -1671,6 +1677,9 @@ impl EditorApp {
                                 modifiers,
                                 self.panel.is_none() && !rule_picker && !wizard,
                             );
+                            if canvas.is_some() && active.button == egui::PointerButton::Primary {
+                                self.set_edit_tool(EditTool::Brush);
+                            }
                         }
                     }
                     drag = None;

@@ -27,11 +27,13 @@ impl EditorApp {
         };
         let (world, _) =
             self.canvas_pointer_pixels(project, key, rect, pointer, ui.ctx().pixels_per_point());
-        if ui.input(|input| {
-            (self.picking_map_brush || input.modifiers.alt) && !input.key_down(Key::Space)
-        }) {
+        let selecting = self.active_tool() == EditTool::Select;
+        let (alt, space) = ui.input(|input| (input.modifiers.alt, input.key_down(Key::Space)));
+        if selecting || (self.picking_map_brush || alt) && !space {
             self.entity_eraser_preview = false;
-            self.draw_pick_preview(ui, rect, world);
+            if !space {
+                self.draw_pick_preview(ui, rect, world);
+            }
             return;
         }
         let Some((project, layer)) = self
@@ -252,7 +254,9 @@ impl EditorApp {
             return;
         }
         let Some((index, cell, element)) = self.generic_element_at(world, self.single_layer) else {
-            ctx.set_cursor_icon(egui::CursorIcon::Help);
+            if self.picking_map_brush || ctx.input(|input| input.modifiers.alt) {
+                ctx.set_cursor_icon(egui::CursorIcon::Help);
+            }
             return;
         };
         let (Some(project), Some(key)) = (&self.project, self.selected) else {
@@ -631,6 +635,7 @@ mod tests {
         project.json["defs"]["entities"][0]["color"] = json!("#DC424F");
         let mut app = EditorApp::empty();
         app.set_project(project);
+        app.edit_tool = EditTool::Brush;
         app.entity_uid = Some(actor);
         app.viewport = Viewport {
             center: [128., 128.],
@@ -697,6 +702,7 @@ mod tests {
         let actor = project.add_entity_def("Actor", 16, 16).unwrap();
         let mut app = EditorApp::empty();
         app.set_project(project);
+        app.edit_tool = EditTool::Brush;
         app.entity_uid = Some(actor);
         app.fit = false;
         app.viewport.center = [128.; 2];

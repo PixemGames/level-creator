@@ -55,6 +55,9 @@ impl EditorApp {
         if self.selected != Some(key) && self.panel == Some(Panel::Level) {
             self.panel = None;
         }
+        if self.selected != Some(key) {
+            self.edit_tool = EditTool::Select;
+        }
         self.clear_level_selection();
         self.selected = Some(key);
         self.active_world = key.world;
@@ -133,6 +136,7 @@ impl EditorApp {
         }
         self.picking_map_brush = false;
         self.world = world;
+        self.edit_tool = EditTool::Select;
         self.level_form_depth_override = None;
         self.world_hover = None;
         self.reset_reference_world_preview();

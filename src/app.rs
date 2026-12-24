@@ -271,6 +271,13 @@ enum StartupWindow {
 
 type OperationProgress = Arc<Mutex<Option<(usize, usize)>>>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum EditTool {
+    #[default]
+    Select,
+    Brush,
+}
+
 pub struct EditorApp {
     project: Option<canvas::tile_groups::EditorProject>,
     history: History,
@@ -304,6 +311,7 @@ pub struct EditorApp {
     stroke_erase: bool,
     stroke_waiting_for_level: bool,
     last_cell: Option<[i32; 2]>,
+    edit_tool: EditTool,
     picking_map_brush: bool,
     brush_preview_waits_for_pointer: bool,
     entity_eraser_preview: bool,
@@ -562,6 +570,7 @@ impl EditorApp {
             stroke_erase: false,
             stroke_waiting_for_level: false,
             last_cell: None,
+            edit_tool: EditTool::default(),
             picking_map_brush: false,
             brush_preview_waits_for_pointer: false,
             entity_eraser_preview: false,
@@ -817,6 +826,7 @@ impl EditorApp {
         self.cut_pending = false;
         self.dirty = false;
         self.clear_stroke_controls();
+        self.edit_tool = EditTool::default();
         self.picking_map_brush = false;
         self.brush_preview_waits_for_pointer = false;
         self.entity_eraser_preview = false;
@@ -2016,6 +2026,12 @@ mod tests {
         app
     }
 
+    fn brush_editor() -> EditorApp {
+        let mut app = editor();
+        app.set_edit_tool(EditTool::Brush);
+        app
+    }
+
     #[test]
     fn passive_mouse_motion_keeps_the_idle_world_zoom_interval() {
         for (inside, resume) in [(false, 7.11), (false, 7.71), (true, 7.11)] {
@@ -2120,7 +2136,7 @@ mod tests {
 
     #[test]
     fn canvas_status_reports_hovered_cell_and_all_three_coordinate_spaces() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let project = app.project.as_mut().unwrap();
         let key = app.selected.unwrap();
         project.level_mut(key).unwrap()["worldX"] = 160.into();
@@ -2220,7 +2236,7 @@ mod tests {
             egui::PointerButton::Middle,
             egui::PointerButton::Secondary,
         ] {
-            let mut app = editor();
+            let mut app = brush_editor();
             app.panel = Some(Panel::Level);
             let key = app.selected.unwrap();
             let project = app.project.as_mut().unwrap();
@@ -2517,7 +2533,7 @@ mod tests {
 
     #[test]
     fn an_unobstructed_canvas_accepts_a_paint_stroke() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let before = app.project.as_ref().unwrap().json.clone();
         press_canvas(&mut app);
         assert!(app.project.as_ref().unwrap().json != before);
@@ -2545,7 +2561,7 @@ mod tests {
 
     #[test]
     fn property_changes_are_undoable_without_losing_the_previous_stroke() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let key = app.selected.unwrap();
         press_canvas(&mut app);
         app.edit("Level renamed", |p| {
@@ -2562,7 +2578,7 @@ mod tests {
 
     #[test]
     fn switching_intgrid_layers_selects_a_value_defined_in_the_target() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let key = app.selected.unwrap();
         let project = app.project.as_mut().unwrap();
         let uid = project.add_layer("Other", "IntGrid", 16).unwrap();
@@ -2585,7 +2601,7 @@ mod tests {
 
     #[test]
     fn a_canvas_edit_saves_and_reopens_through_the_app_save_action() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("World.ldtk");
         app.project.as_mut().unwrap().save(&path).unwrap();
@@ -2908,8 +2924,126 @@ mod tests {
     }
 
     #[test]
-    fn tiles_only_canvas_edits_int_grid_only_when_its_definition_has_an_atlas() {
+    fn canvas_starts_safe_and_brush_shortcuts_control_paint_and_erase() {
         let mut app = editor();
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(72., 72.);
+        let key = app.selected.unwrap();
+        let none = egui::Modifiers::NONE;
+        let press_key = |app: &mut EditorApp, key| {
+            for pressed in [true, false] {
+                let event = egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: none,
+                };
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events: vec![event],
+                        ..Default::default()
+                    },
+                    |ctx| app.shortcuts(ctx),
+                );
+            }
+        };
+        let click = |app: &mut EditorApp, button, modifiers| {
+            canvas_frame(app, &ctx, vec![egui::Event::PointerMoved(pos)], modifiers);
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                };
+                canvas_frame(app, &ctx, vec![event], modifiers);
+            }
+        };
+        let filled = |app: &EditorApp| {
+            app.project.as_ref().unwrap().layer(key, 0).unwrap()["intGridCsv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|cell| cell == 1)
+        };
+        let left = egui::PointerButton::Primary;
+        let right = egui::PointerButton::Secondary;
+        click(&mut app, left, none);
+        click(&mut app, left, egui::Modifiers::SHIFT);
+        assert!(
+            !app.dirty && !filled(&app),
+            "selection cannot paint or flood fill"
+        );
+        press_key(&mut app, Key::B);
+        click(&mut app, left, none);
+        assert!(filled(&app));
+        press_key(&mut app, Key::V);
+        click(&mut app, right, none);
+        assert!(filled(&app), "selection cannot erase");
+        click(&mut app, left, none);
+        assert!(app.selection_group.is_some());
+        press_key(&mut app, Key::B);
+        click(&mut app, right, none);
+        assert!(!filled(&app));
+        press_key(&mut app, Key::Escape);
+        click(&mut app, left, none);
+        assert!(!filled(&app), "Esc restores selection");
+    }
+
+    #[test]
+    fn selection_mode_moves_the_existing_entity_and_never_places_the_palette_default() {
+        let mut project = Project::new();
+        project.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = project.add_entity_def("Actor", 16, 16).unwrap();
+        let key = project.level_keys()[0];
+        project.add_entity(key, 0, actor, 64, 64).unwrap();
+        let original = project.layer(key, 0).unwrap()["entityInstances"].clone();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        app.fit = false;
+        app.viewport = Viewport {
+            center: [128.; 2],
+            zoom: 1.,
+        };
+        let ctx = egui::Context::default();
+        let modifiers = egui::Modifiers::NONE;
+        let drag = |app: &mut EditorApp, start, end| {
+            let click = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            canvas_frame(app, &ctx, vec![egui::Event::PointerMoved(start)], modifiers);
+            canvas_frame(app, &ctx, vec![click(start, true)], modifiers);
+            canvas_frame(
+                app,
+                &ctx,
+                vec![egui::Event::PointerMoved(end), click(end, false)],
+                modifiers,
+            );
+        };
+        let blank = egui::pos2(160., 168.);
+        drag(&mut app, blank, blank);
+        assert!(!app.dirty);
+        drag(&mut app, egui::pos2(68., 68.), egui::pos2(100., 68.));
+        assert_eq!(app.active_tool(), EditTool::Select);
+        drag(&mut app, blank, blank);
+        let entities = &app.project.as_ref().unwrap().layer(key, 0).unwrap()["entityInstances"];
+        assert_eq!(entities.as_array().unwrap().len(), 1);
+        assert_eq!(entities[0]["iid"], original[0]["iid"]);
+        assert_eq!(entities[0]["px"], serde_json::json!([96, 64]));
+        app.undo_action(false);
+        assert_eq!(
+            app.project.as_ref().unwrap().layer(key, 0).unwrap()["entityInstances"],
+            original
+        );
+    }
+
+    #[test]
+    fn tiles_only_canvas_edits_int_grid_only_when_its_definition_has_an_atlas() {
+        let mut app = brush_editor();
         let ctx = egui::Context::default();
         let key = app.selected.unwrap();
         app.details = false;
@@ -3017,7 +3151,7 @@ mod tests {
 
     #[test]
     fn async_intgrid_renders_hints_until_idle_and_undo_clears_them() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let ctx = egui::Context::default();
         app.repaint = Some(ctx.clone());
         app.grid = false;
@@ -3138,7 +3272,7 @@ mod tests {
     fn async_generated_rules_partition_targets_and_keep_history_and_saves_current() {
         use serde_json::json;
         let temp = tempfile::tempdir().unwrap();
-        let mut app = editor();
+        let mut app = brush_editor();
         let key = app.selected.unwrap();
         let project = app.project.as_mut().unwrap();
         let source = project.layer(key, 0).unwrap()["layerDefUid"]
@@ -3509,6 +3643,7 @@ mod tests {
 
         let mut app = EditorApp::empty();
         app.set_project(project);
+        app.edit_tool = EditTool::Brush;
         app.fit = false;
         app.grid = false;
         app.viewport = Viewport {
@@ -3651,7 +3786,7 @@ mod tests {
 
     #[test]
     fn rectangle_commits_the_release_position_even_when_move_and_release_share_a_frame() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let ctx = egui::Context::default();
         let start = egui::pos2(40.0, 40.0);
         let end = egui::pos2(104.0, 104.0);
@@ -3712,7 +3847,7 @@ mod tests {
         let inside = egui::pos2(132., 168.);
         let outside = egui::pos2(120., 168.);
         for (start, end, preview_end) in [(inside, outside, [-1, 2]), (outside, inside, [0, 2])] {
-            let mut app = editor();
+            let mut app = brush_editor();
             let ctx = egui::Context::default();
             let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512., 512.));
             let modifiers = egui::Modifiers {
@@ -3781,7 +3916,7 @@ mod tests {
             (egui::PointerButton::Primary, &[][..], &boundary_cells[..]),
             (egui::PointerButton::Secondary, &boundary_cells[..], &[][..]),
         ] {
-            let mut app = editor();
+            let mut app = brush_editor();
             app.viewport.center[0] = 80.;
             let ctx = egui::Context::default();
             let key = app.selected.unwrap();
@@ -3884,7 +4019,7 @@ mod tests {
 
     #[test]
     fn returning_from_another_window_consumes_the_first_click() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let ctx = egui::Context::default();
         let pos = egui::pos2(40.0, 40.0);
         let modifiers = egui::Modifiers::NONE;
@@ -3957,7 +4092,7 @@ mod tests {
 
     #[test]
     fn ordinary_stroke_includes_release_frame_motion() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let ctx = egui::Context::default();
         let start = egui::pos2(40.0, 40.0);
         let end = egui::pos2(104.0, 40.0);
@@ -4200,6 +4335,7 @@ mod tests {
             .unwrap();
         let mut app = EditorApp::empty();
         app.set_project(p);
+        app.edit_tool = EditTool::Brush;
         app.entity_uid = Some(other);
         app.fit = false;
         app.viewport = Viewport {
@@ -4325,6 +4461,7 @@ mod tests {
                 .unwrap();
             let mut app = EditorApp::empty();
             app.set_project(project);
+            app.edit_tool = EditTool::Brush;
             app.entity_uid = Some(uid);
             app.fit = false;
             app.grid = false;
@@ -4494,6 +4631,7 @@ mod tests {
             .unwrap();
         let mut app = EditorApp::empty();
         app.set_project(project);
+        app.edit_tool = EditTool::Brush;
         app.entity_uid = Some(actor);
         app.fit = false;
         app.viewport = Viewport {
@@ -4582,6 +4720,7 @@ mod tests {
             .unwrap();
             let mut app = EditorApp::empty();
             app.set_project(p);
+            app.edit_tool = EditTool::Brush;
             app.entity_uid = Some(uid);
             app.fit = false;
             app.viewport = Viewport {
@@ -4680,6 +4819,7 @@ mod tests {
         ] {
             let mut app = EditorApp::empty();
             app.set_project(project.clone());
+            app.edit_tool = EditTool::Brush;
             app.fit = false;
             app.grid = false;
             app.viewport.center = [128.; 2];
@@ -4898,6 +5038,7 @@ mod tests {
         ] {
             let mut app = EditorApp::empty();
             app.set_project(project.clone());
+            app.edit_tool = EditTool::Brush;
             app.fit = false;
             app.grid = grid;
             app.entity_uid = Some(actor);
@@ -5128,7 +5269,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn closing_a_failed_before_save_command_continues_the_source_save_workflow() {
-        let mut app = editor();
+        let mut app = brush_editor();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Commands.ldtk");
         app.project.as_mut().unwrap().json["customCommands"] = serde_json::json!([{"when":"BeforeSave","command":"python3 -c \"raise SystemExit(7)\""}]);

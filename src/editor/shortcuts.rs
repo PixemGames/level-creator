@@ -930,6 +930,10 @@ impl EditorApp {
             return;
         }
         if palette_popout::consume_escape(ctx) {
+            // Closing an expanded tile palette must also disarm its brush.
+            if self.active_tool() == EditTool::Brush {
+                self.set_edit_tool(EditTool::Select);
+            }
             return;
         }
         if self.is_busy()
@@ -1096,6 +1100,7 @@ impl EditorApp {
                     });
                 } else {
                     self.cancel_gesture();
+                    self.set_edit_tool(EditTool::Select);
                     self.selection = None;
                     self.selection_group = None;
                     self.stamp = None;
@@ -1276,6 +1281,19 @@ impl EditorApp {
                     ctx.input_mut(|input| input.consume_key(modifiers, Key::Tab));
                     ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
                     self.toggle_zen_mode(ctx);
+                }
+                Key::V | Key::B
+                    if !modifiers.any()
+                        && !self.world
+                        && self.selected.is_some()
+                        && !egui::Popup::is_any_open(ctx)
+                        && ctx.memory(|m| m.top_modal_layer().is_none()) =>
+                {
+                    self.set_edit_tool(if key == Key::V {
+                        EditTool::Select
+                    } else {
+                        EditTool::Brush
+                    });
                 }
                 Key::I
                     if !modifiers.any()

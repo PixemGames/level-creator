@@ -1524,6 +1524,7 @@ mod tests {
         p.add_layer("Terrain", "IntGrid", 16).unwrap();
         p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
         let (mut a, ctx) = level_canvas(p);
+        a.edit_tool = EditTool::Brush;
         locale::set(&ctx, locale::Language::SimplifiedChinese);
         let before = a.project.as_ref().unwrap().json.clone();
         let pos = egui::pos2(344., 244.);
@@ -2285,6 +2286,7 @@ mod tests {
         let next = p.add_level(None, "Cave", 256, 256).unwrap();
         p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
         let (mut a, ctx) = level_canvas(p);
+        a.edit_tool = EditTool::Brush;
         locale::set(&ctx, locale::Language::SimplifiedChinese);
         let before = a.project.as_ref().unwrap().json.clone();
         let pos = egui::pos2(344., 244.);

@@ -216,9 +216,11 @@ fn empty_layer_list(ui: &mut egui::Ui) {
         .galley(center - caption.size() * 0.5, caption, theme::LIGHT);
 }
 
-fn sidebar_guide(ui: &mut egui::Ui, kind: &str, empty: bool) {
+fn sidebar_guide(ui: &mut egui::Ui, kind: &str, empty: bool, tool: EditTool) {
     let hints: &[(&[&str], &str)] = if empty {
         &[(&[], "Need at least 1 layer")]
+    } else if tool == EditTool::Select {
+        &[(&["SHIFT"], "Box select"), (&["ALT"], "Pick")]
     } else {
         match kind {
             "Entities" => &[(&["ALT"], "Pick"), (&["CTRL", "ALT"], "Copy")],
@@ -1588,7 +1590,7 @@ impl EditorApp {
                 .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
                 .map(|layer| text(layer, "__type", "").to_owned())
                 .unwrap_or_default();
-            sidebar_guide(ui, &kind, no_layers);
+            sidebar_guide(ui, &kind, no_layers, self.active_tool());
             self.library_palette(ctx, ui);
         });
     }
@@ -1799,6 +1801,18 @@ impl EditorApp {
                 }
                 ui.add_space(8.);
                 canvas_option_heading(ui, "Editing", Color32::from_rgb(207, 221, 64));
+                if !self.world {
+                    for (tool, icon, tip, key) in [
+                        (EditTool::Select, egui::include_image!("../../assets/icons/select.svg"),
+                         "**Selection mode** Click or drag to select and move. Shift-drag to box select.", "V"),
+                        (EditTool::Brush, egui::include_image!("../../assets/icons/brush.svg"),
+                         "**Brush mode** Left-click to paint, right-click to erase. Esc returns to selection.", "B"),
+                    ] {
+                        if canvas_option(ui, icon, self.active_tool() == tool, true, false, tip, &[key]).clicked() {
+                            self.set_edit_tool(tool);
+                        }
+                    }
+                }
                 let select_empty = self.settings.bool("emptySpaceSelection");
                 if canvas_option(
                     ui,
@@ -3907,6 +3921,7 @@ mod tests {
         let key = project.level_keys()[0];
         let mut app = EditorApp::empty();
         app.set_project(project);
+        app.edit_tool = EditTool::Brush;
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         let pointer = egui::pos2(870., 450.);
@@ -4199,6 +4214,13 @@ mod tests {
                     Stroke::new(1_f32, Color32::from_rgb(78, 187, 146))
                 ));
             }
+
+            // Hovering does not arm the brush, deliberately picking even
+            // the already highlighted default row does.
+            assert_eq!(app.active_tool(), EditTool::Select);
+            app_click(&mut app, &ctx, first_row.center());
+            assert_eq!(app.active_tool(), EditTool::Brush, "{kind}");
+            assert!(!app.dirty);
         }
     }
 

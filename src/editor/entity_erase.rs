@@ -190,6 +190,7 @@ mod tests {
         }
         let mut app = EditorApp::empty();
         app.set_project(p);
+        app.set_edit_tool(EditTool::Brush);
         app.entity_uid = Some(uid);
         app.fit = false;
         app.viewport = Viewport {

@@ -577,6 +577,9 @@ impl EditorApp {
                     ui,
                     "Editing commands",
                     &[
+                        ("V", "Selection mode"),
+                        ("B", "Brush mode"),
+                        ("ESC", "Return to selection mode"),
                         ("I", "Click the map to sample a brush (Esc to cancel)"),
                         ("ALT mouseleft", "Select a single element"),
                         (
@@ -588,10 +591,13 @@ impl EditorApp {
                             "Duplicate all selected elements",
                         ),
                         ("SPACE", "Fit view"),
-                        ("SHIFT mouseleft (held)", "Draw a rectangle."),
+                        (
+                            "SHIFT mouseleft (held)",
+                            "Box select in selection mode, draw a rectangle in brush mode.",
+                        ),
                         (
                             "SHIFT mouseleft (singleclick)",
-                            "Flood-fill the current area with the selected value.",
+                            "Flood-fill the current area in brush mode.",
                         ),
                     ],
                     true,

@@ -1826,6 +1826,7 @@ mod tests {
     fn preview_154_neighbor_hover_and_press_work_in_level_view() {
         let mut app = editor();
         app.world = false;
+        app.edit_tool = EditTool::Brush;
         app.fit = false;
         app.viewport.center = [220., 64.];
         let first = app.selected.unwrap();
@@ -1912,7 +1913,14 @@ mod tests {
             }],
         );
         assert!(!has_hover(&release));
-        assert_eq!(release.platform_output.cursor_icon, egui::CursorIcon::Cell);
+        assert_eq!(app.active_tool(), EditTool::Select);
+        assert_eq!(
+            release.platform_output.cursor_icon,
+            egui::CursorIcon::Default
+        );
+        app.set_edit_tool(EditTool::Brush);
+        let brush = frame(&mut app, vec![]);
+        assert_eq!(brush.platform_output.cursor_icon, egui::CursorIcon::Cell);
         assert_eq!(app.project.as_ref().unwrap().json, project_json);
     }
 

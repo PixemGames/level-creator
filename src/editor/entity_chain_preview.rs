@@ -332,6 +332,7 @@ mod tests {
     #[test]
     fn real_brush_preview_draws_every_link_style_before_selection_early_return() {
         let (mut app, _, field) = editor();
+        app.edit_tool = EditTool::Brush;
         app.selection_group = Some(json!({"type":"SelectionGroup"}));
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512., 512.));
