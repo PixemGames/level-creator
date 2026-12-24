@@ -201,6 +201,8 @@ struct ExternalLevelCache {
 struct ExternalLevelFingerprint {
     length: usize,
     bytes: u64,
+    // The color implied by the project at load/save time can differ from the stored tint.
+    smart_color: [u8; 3],
     // Only share a parsed revision on reload. An editable value can differ from its saved JSON.
     parsed: bool,
     // A write via Arc::make_mut detaches this reference. The cache never owns a level.
@@ -506,6 +508,7 @@ impl Project {
                         ExternalLevelFingerprint {
                             length,
                             bytes: fingerprint,
+                            smart_color: project.level_smart_color(&value.summary, true),
                             parsed: true,
                             level: Arc::downgrade(&value),
                         },
@@ -731,13 +734,24 @@ impl Project {
         let mut paths = BTreeSet::from([path.clone()]);
         let document_dir = base.join(path.file_stem().unwrap_or_default());
         let preserve_identical_levels = current_version && self.path.as_ref() == Some(&path);
+        let previous_tint = |key| {
+            let (base, cache) = source_cache?;
+            let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
+            Some(cache.fingerprints.get(&base.join(rel))?.smart_color)
+        };
         let mut external = Vec::new();
         for key in candidate.level_keys() {
             if current_version && let Some(level) = candidate.level_summary(key) {
                 let color = candidate.exported_level_smart_color(level);
                 if level["__smartColor"] != color {
-                    candidate.level_mut(key).expect("enumerated level")["__smartColor"] =
-                        Value::String(color);
+                    // A shared enum can change the tint without changing the level itself.
+                    let keep_existing = preserve_identical_levels
+                        && level["__smartColor"].is_string()
+                        && previous_tint(key) == Some(candidate.level_smart_color(level, true));
+                    if !keep_existing {
+                        candidate.level_summary_mut(key).expect("enumerated level")["__smartColor"] =
+                            Value::String(color);
+                    }
                 }
             }
             if let Some(rel) = external_path(candidate.level_stub(key).expect("enumerated level"))?
@@ -938,6 +952,7 @@ impl Project {
                         ExternalLevelFingerprint {
                             length,
                             bytes: fingerprint,
+                            smart_color: candidate.level_smart_color(document.summary(), true),
                             parsed,
                             level: revision.map_or_else(Weak::new, Arc::downgrade),
                         },

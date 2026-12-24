@@ -679,6 +679,97 @@ fn preview_154_editing_one_level_field_preserves_other_external_files() {
 }
 
 #[test]
+fn painting_an_external_level_preserves_equivalent_neighbours_and_existing_colors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("map.ldtk");
+    let mut p = Project::new();
+    p.json["jsonStyle"] = json!("Minified");
+    p.add_layer("Terrain", "IntGrid", 16).unwrap();
+    let paint = p.level_keys()[0];
+    let center = p.add_level(None, "Center", 256, 256).unwrap();
+    let east = p.add_level(None, "East", 256, 256).unwrap();
+    p.move_level(center, 256, 0, 0).unwrap();
+    p.move_level(east, 512, 0, 0).unwrap();
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+
+    // An existing team project can have a different neighbour order and an older tint.
+    let mut root: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let paths = [paint, center, east].map(|key| {
+        dir.path().join(
+            root["levels"][key.level]["externalRelPath"]
+                .as_str()
+                .unwrap(),
+        )
+    });
+    for (index, field) in [(1, "__neighbours"), (2, "__smartColor")] {
+        let mut level: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths[index]).unwrap()).unwrap();
+        if index == 1 {
+            let peers = level[field].as_array_mut().unwrap();
+            assert_eq!(peers.len(), 2);
+            peers.reverse();
+        } else {
+            level[field] = json!("#A7DAD7");
+        }
+        root["levels"][index][field] = level[field].clone();
+        fs::write(&paths[index], serde_json::to_vec(&level).unwrap()).unwrap();
+    }
+    fs::write(&path, serde_json::to_vec(&root).unwrap()).unwrap();
+    let read = |file: &std::path::Path| {
+        (
+            fs::read(file).unwrap(),
+            fs::metadata(file).unwrap().modified().unwrap(),
+        )
+    };
+    let before = [&path, &paths[1], &paths[2]].map(|file| read(file));
+    let (mut p, snapshot) = Project::load_with_snapshot(&path).unwrap();
+    p.migrate_to_current().unwrap();
+    assert!(p.paint_int_grid(paint, 0, 0, 0, 1).unwrap());
+    p.save_if_unchanged(&path, &snapshot).unwrap();
+    for (file, original) in [&path, &paths[1], &paths[2]].into_iter().zip(before) {
+        assert!(read(file) == original, "rewrote {}", file.display());
+    }
+    let mut p = Project::load(&path).unwrap();
+    assert_eq!(p.layer(paint, 0).unwrap()["intGridCsv"][0], 1);
+    p.move_level(east, 1024, 0, 0).unwrap();
+    p.save(&path).unwrap();
+    let p = Project::load(path).unwrap();
+    assert_eq!(
+        p.level(center).unwrap()["__neighbours"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(p.level(east).unwrap()["__neighbours"], json!([]));
+}
+
+#[test]
+fn an_enum_recolor_still_updates_external_level_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("map.ldtk");
+    let mut p = Project::new();
+    let key = p.level_keys()[0];
+    p.add_enum_definition("Biome", &["Water"]).unwrap();
+    let field = p
+        .add_field_definition(None, "Region", "LocalEnum.Biome", false)
+        .unwrap();
+    p.update_field_definition(field, &json!({"useForSmartColor": true}))
+        .unwrap();
+    p.set_field_value(key, None, field, json!("Water")).unwrap();
+    p.json["defs"]["enums"][0]["values"][0]["color"] = json!(0x123456);
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+    let mut p = Project::load(&path).unwrap();
+    p.json["defs"]["enums"][0]["values"][0]["color"] = json!(0x59AFFF);
+    p.save(&path).unwrap();
+    let p = Project::load(&path).unwrap();
+    assert_eq!(p.level(key).unwrap()["__smartColor"], "#A4D3FF");
+    assert_eq!(p.json["levels"][0]["__smartColor"], "#A4D3FF");
+}
+
+#[test]
 fn preview_154_save_as_copies_verified_external_bytes_and_rebases_changed_values() {
     let directory = tempfile::tempdir().unwrap();
     let original = directory.path().join("source.ldtk");

@@ -101,14 +101,24 @@ fn neighbours_for(
 
 impl Project {
     fn set_neighbours(&mut self, key: crate::LevelKey, neighbours: Value) -> Result<()> {
-        if self
+        let current = &self
             .level_summary(key)
-            .ok_or_else(|| invalid("level missing"))?["__neighbours"]
-            != neighbours
-        {
-            self.level_summary_mut(key).expect("validated level")["__neighbours"] = neighbours;
-            self.refresh_external_summary(key);
+            .ok_or_else(|| invalid("level missing"))?["__neighbours"];
+        if current == &neighbours {
+            return Ok(());
         }
+        // Keep the order already shared on disk when all neighbours and directions match.
+        if self
+            .level_stub(key)
+            .is_some_and(|stub| stub["externalRelPath"].is_string())
+            && let (Some(old), Some(new)) = (current.as_array(), neighbours.as_array())
+            && old.len() == new.len()
+            && new.iter().all(|entry| old.contains(entry))
+        {
+            return Ok(());
+        }
+        self.level_summary_mut(key).expect("validated level")["__neighbours"] = neighbours;
+        self.refresh_external_summary(key);
         Ok(())
     }
 
