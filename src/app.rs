@@ -3896,6 +3896,38 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_started_outside_only_paints_after_a_pointer_sample_enters_the_level() {
+        let modifiers = egui::Modifiers::SHIFT;
+        let start = egui::pos2(40., 84.);
+        let end = egui::pos2(208., 84.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        for (midpoint, expected) in [(48., 0), (128., 16)] {
+            let mut app = brush_editor();
+            app.viewport.zoom = 0.5;
+            let ctx = egui::Context::default();
+            let mut frame = |events| canvas_frame(&mut app, &ctx, events, modifiers);
+            frame(vec![egui::Event::PointerMoved(start)]);
+            frame(vec![button(start, true)]);
+            // Both ends are outside. Only the intermediate sample can enter the level.
+            frame(vec![
+                egui::Event::PointerMoved(egui::pos2(midpoint, 84.)),
+                egui::Event::PointerMoved(end),
+            ]);
+            frame(vec![button(end, false)]);
+            let project = app.project.as_ref().unwrap();
+            let cells = project.layer(app.selected.unwrap(), 0).unwrap()["intGridCsv"]
+                .as_array()
+                .unwrap();
+            assert_eq!(cells.iter().filter(|&cell| cell == 1).count(), expected);
+        }
+    }
+
+    #[test]
     fn free_brush_enters_from_outside_the_level_and_interpolates_the_boundary_cells() {
         let start = egui::pos2(40., 56.);
         let end = egui::pos2(118., 104.);

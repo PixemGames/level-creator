@@ -1707,7 +1707,7 @@ impl EditorApp {
                         key,
                         rect,
                         *pos,
-                        ctx.pixels_per_point(),
+                        input.pixels_per_point(),
                     );
                     entity_tools::placement_in_level(project, key, pixel)
                 })
