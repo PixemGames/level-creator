@@ -106,6 +106,7 @@ fn snapshot_layers<'a>(levels: impl IntoIterator<Item = (&'a Value, &'a [WorldLa
                 "id": level["identifier"],
                 "world": [level["worldX"],level["worldY"],level["worldDepth"],level["pxWid"],level["pxHei"]],
                 "fields": fields(level),
+                "playtestPosition": Project::playtest_position(level),
                 "entities": entities,
                 "art": artwork_fingerprint(level, packed),
                 "grid": format!("{:x}",grid.finalize())

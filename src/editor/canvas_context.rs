@@ -26,6 +26,7 @@ struct Hit {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Command {
     Play,
+    SetPlaytestPoint,
     Select(usize),
     Follow(usize),
     FindSimilar(Option<usize>),
@@ -675,6 +676,7 @@ impl EditorApp {
                 .icon(egui::include_image!("../../assets/icons/playtest.svg"));
             play.enabled = self.playtest.can_launch();
             rows.push(play);
+            rows.push(row("Set default playtest position", SetPlaytestPoint));
         }
         CanvasMenu {
             key,
@@ -845,6 +847,7 @@ impl EditorApp {
                     | LevelPosition
                     | WorldPosition
                     | Play
+                    | SetPlaytestPoint
                     | Deselect
                     | Level
                     | Rules(_)
@@ -862,6 +865,7 @@ impl EditorApp {
             Fill | SelectLayer | Paste if !self.layer_editable(key, self.layer) => return,
             Place(index, _) if index != self.layer || !self.layer_editable(key, index) => return,
             Play => self.request_playtest_at(ctx, Some(menu.level)),
+            SetPlaytestPoint => self.set_default_playtest_point(key, Some(menu.level)),
             GridPosition => copy_xy(menu.cell),
             LevelPosition => copy_xy(menu.level),
             WorldPosition => copy_xy(menu.world),

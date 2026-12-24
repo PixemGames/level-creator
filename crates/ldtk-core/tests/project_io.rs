@@ -2972,20 +2972,44 @@ fn saving_unrelated_edits_preserves_disjoint_auto_tiles_but_sorts_overlaps() {
     let mut p = Project::new();
     p.add_layer("Walls", "IntGrid", 16).unwrap();
     p.json["defs"]["layers"][0]["autoRuleGroups"] = json!([
-        {"uid": 10, "rules": [{"uid":11}, {"uid":12}]}
+        {"uid": 10, "rules": [
+            {"uid":11,"size":1,"pattern":[1],"tileRectsIds":[[1]]},
+            {"uid":12,"size":1,"pattern":[2],"tileRectsIds":[[2]]}
+        ]}
     ]);
-    p.json["defs"]["tilesets"] = json!([{"uid":31,"tileGridSize":16}]);
+    p.json["defs"]["tilesets"] = json!([{"uid":31,"tileGridSize":16,"pxWid":64,"pxHei":64}]);
+    p.json["defs"]["layers"][0]["tilesetDefUid"] = json!(31);
     let key = p.level_keys()[0];
     let cached = json!([
         {"d":[11,0],"px":[0,0],"t":1,"a":1},
         {"d":[12,1],"px":[16,0],"t":2,"a":1}
     ]);
+    let other = p.add_level(None, "Other", 32, 32).unwrap();
+    p.layer_mut(other, 0).unwrap()["intGridCsv"][0] = json!(1);
     let layer = p.layer_mut(key, 0).unwrap();
     layer["__tilesetDefUid"] = json!(31);
+    layer["intGridCsv"][0] = json!(1);
+    layer["intGridCsv"][1] = json!(2);
     layer["autoLayerTiles"] = cached.clone();
     p.set_external_levels(true).unwrap();
     p.save(&path).unwrap();
     let mut reopened = Project::load(&path).unwrap();
+    // Follow the application open path before changing only level metadata.
+    reopened.migrate_to_current().unwrap();
+    reopened.reconcile_cached_auto_tiles();
+    reopened.set_playtest_position(key, Some([5, 7])).unwrap();
+    reopened.save(&path).unwrap();
+    let mut reopened = Project::load(&path).unwrap();
+    assert_eq!(
+        Project::playtest_position(reopened.level(key).unwrap()),
+        Some([5, 7])
+    );
+    assert_eq!(reopened.layer(key, 0).unwrap()["autoLayerTiles"], cached);
+    // Cutting cells should only re-evaluate the rules for the level being edited.
+    reopened
+        .cut_selection_group(other, &[0], [0, 0, 16, 16])
+        .unwrap();
+    assert_eq!(reopened.layer(other, 0).unwrap()["intGridCsv"][0], 0);
     assert_eq!(reopened.layer(key, 0).unwrap()["autoLayerTiles"], cached);
     reopened.layer_mut(key, 0).unwrap()["autoLayerTiles"][1]["px"] = json!([0, 0]);
     reopened.save(&path).unwrap();

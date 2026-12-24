@@ -428,6 +428,17 @@ impl EditorApp {
             return;
         }
         if self.world || self.panel.is_some_and(|p| p != Panel::Entity) {
+            if matches!(self.panel, None | Some(Panel::World | Panel::Level))
+                && let (Some(project), Some(key)) = (&mut self.project, self.selected)
+                && project
+                    .level_summary(key)
+                    .is_some_and(|level| self.history.next_is_playtest_position(level, redo))
+            {
+                self.dirty |= self
+                    .history
+                    .try_level_change(project, key, redo)
+                    .unwrap_or(false);
+            }
             return;
         }
         let mut feedback = None;
@@ -1168,7 +1179,12 @@ impl EditorApp {
                         if !focus
                             && matches!(
                                 self.panel,
-                                None | Some(Panel::Entity | Panel::TileAnimations | Panel::World)
+                                None | Some(
+                                    Panel::Entity
+                                        | Panel::TileAnimations
+                                        | Panel::World
+                                        | Panel::Level
+                                )
                             ) =>
                     {
                         self.undo_action(modifiers.shift)
@@ -1177,7 +1193,12 @@ impl EditorApp {
                         if !focus
                             && matches!(
                                 self.panel,
-                                None | Some(Panel::Entity | Panel::TileAnimations | Panel::World)
+                                None | Some(
+                                    Panel::Entity
+                                        | Panel::TileAnimations
+                                        | Panel::World
+                                        | Panel::Level
+                                )
                             ) =>
                     {
                         self.undo_action(true)

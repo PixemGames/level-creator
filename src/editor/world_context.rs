@@ -94,6 +94,7 @@ struct WorldMenu {
 enum MenuAction {
     New,
     PlayHere([i32; 2]),
+    SetPlaytestPoint(LevelKey, [i32; 2]),
     Split(LevelKey),
     Merge(LevelKey, LevelKey),
     Duplicate(LevelKey),
@@ -414,6 +415,9 @@ impl EditorApp {
         }
         match outcome.chosen {
             Some(MenuAction::PlayHere(point)) => self.request_playtest_at(ctx, Some(point)),
+            Some(MenuAction::SetPlaytestPoint(key, point)) => {
+                self.set_default_playtest_point(key, Some(point))
+            }
             Some(MenuAction::New) => self.start_level_spot_picker(),
             Some(MenuAction::Split(key)) => self.begin_partition(key, None),
             Some(MenuAction::Merge(key, other)) => self.begin_partition(key, Some(other)),
@@ -456,6 +460,12 @@ impl EditorApp {
                 let mut row = basic("Play from here", MenuAction::PlayHere(point));
                 row.enabled = Some(key) == self.selected && self.playtest.can_launch();
                 rows.push(row);
+                let mut set = basic(
+                    "Set default playtest position",
+                    MenuAction::SetPlaytestPoint(key, point),
+                );
+                set.enabled = Some(key) == self.selected;
+                rows.push(set);
             }
         }
         let world_rows_start = rows.len();
@@ -3245,6 +3255,49 @@ mod tests {
         let menu = a.canvas_menu(&ctx, K, [72., 72.]);
         a.run_canvas_action(&ctx, &menu, canvas_context::Command::CreateArea(0, uid));
         assert!(!a.dirty && !a.history.can_undo());
+    }
+
+    #[test]
+    fn setting_default_point_from_both_menus_is_undoable_and_does_not_paint() {
+        if MAC_APP_STORE {
+            return;
+        }
+        for world in [false, true] {
+            let mut app = editor();
+            let project = app.project.as_mut().unwrap();
+            project.add_layer("Ground", "IntGrid", 16).unwrap();
+            let level = project.level_mut(K).unwrap();
+            level["worldX"] = json!(-400);
+            level["worldY"] = json!(320);
+            let before = level.clone();
+            app.world = world;
+            app.viewport.zoom = 2.;
+            app.viewport.center = if world { [-272., 448.] } else { [128., 128.] };
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let pos = egui::pos2(440., 340.);
+            let output = if world {
+                right_click(&mut app, &ctx, pos)
+            } else {
+                alt_right(&mut app, &ctx, pos)
+            };
+            click(
+                &mut app,
+                &ctx,
+                label_center(&output, "SET DEFAULT PLAYTEST POSITION"),
+            );
+            let level = app.project.as_ref().unwrap().level(K).unwrap();
+            assert_eq!(Project::playtest_position(level), Some([148, 148]));
+            assert_eq!(level["layerInstances"], before["layerInstances"]);
+            assert!(app.dirty && app.history.can_undo());
+            app.undo_action(false);
+            assert_eq!(app.project.as_ref().unwrap().level(K).unwrap(), &before);
+            app.undo_action(true);
+            assert_eq!(
+                Project::playtest_position(app.project.as_ref().unwrap().level(K).unwrap()),
+                Some([148, 148])
+            );
+        }
     }
 
     #[test]

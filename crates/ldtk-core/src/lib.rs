@@ -10,6 +10,7 @@ mod history;
 pub mod imports;
 pub mod ldtk_string;
 mod naming;
+mod playtest;
 mod project;
 mod selection;
 mod selection_group;

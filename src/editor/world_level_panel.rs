@@ -986,6 +986,70 @@ impl EditorApp {
             self.world_selection.clear();
         }
         ui.add_space(if level_open { 8. } else { 2. });
+        if !MAC_APP_STORE {
+            let open = group(ui, "levelPanel_playtest", "PLAYTEST", |ui| {
+                if !enabled {
+                    lock_level_inputs(ui);
+                }
+                let point = Project::playtest_position(&level);
+                let mut next = point;
+                if let Some([x, y]) = point {
+                    let mut edit = json!({});
+                    property_row(ui, "Default point", LEVEL_LABEL_WIDTH, |ui| {
+                        int_input(
+                            ui,
+                            "playtestX",
+                            &json!(x),
+                            0,
+                            level["pxWid"].as_i64().unwrap() - 1,
+                            &mut edit,
+                        );
+                        dimension_separator(ui, ",");
+                        int_input(
+                            ui,
+                            "playtestY",
+                            &json!(y),
+                            0,
+                            level["pxHei"].as_i64().unwrap() - 1,
+                            &mut edit,
+                        );
+                        ui.label(RichText::new("px").font(theme::TextRole::FormValue.font()));
+                        ui.add_space(10.);
+                        let label =
+                            egui::Label::new(RichText::new(locale::tr(ui, "Clear")).size(13.333));
+                        if ui.add(source_controls::underlined_link(label)).clicked() {
+                            next = None;
+                        } else if changed(&edit) {
+                            next = Some([
+                                edit["playtestX"].as_i64().unwrap_or(x.into()) as i32,
+                                edit["playtestY"].as_i64().unwrap_or(y.into()) as i32,
+                            ]);
+                        }
+                    });
+                    if default_grid > 0 {
+                        property_row(ui, "Default grid cell", LEVEL_LABEL_WIDTH, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "({}, {})",
+                                    i64::from(x) / default_grid,
+                                    i64::from(y) / default_grid
+                                ))
+                                .font(theme::TextRole::FormValue.font()),
+                            );
+                        });
+                    }
+                } else {
+                    ui.label(locale::tr(
+                        ui,
+                        "No default point. Right-click the canvas to set one.",
+                    ));
+                }
+                if enabled && next != point {
+                    self.set_default_playtest_point(key, next);
+                }
+            });
+            ui.add_space(if open { 8. } else { 2. });
+        }
         group(ui, "levelPanel_fields", "CUSTOM FIELDS", |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             if level["fieldInstances"].as_array().is_none_or(Vec::is_empty) {
@@ -1535,7 +1599,14 @@ mod tests {
         group_offsets(&mut app, 0.);
         group_offsets(&mut app, 1.);
         let empty = group_offsets(&mut app, 2.);
-        assert_eq!(empty.as_slice(), &[112., 466.]);
+        assert_eq!(
+            empty,
+            if MAC_APP_STORE {
+                vec![112., 466.]
+            } else {
+                vec![112., 466., 536.]
+            }
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("Wide.png");
@@ -1552,7 +1623,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             app.assets.poll(&ctx);
         }
-        assert_eq!(group_offsets(&mut app, 3.).as_slice(), &[112., 516.]);
+        assert_eq!(
+            group_offsets(&mut app, 3.),
+            if MAC_APP_STORE {
+                vec![112., 516.]
+            } else {
+                vec![112., 516., 586.]
+            }
+        );
     }
 
     #[test]
@@ -1681,8 +1759,8 @@ mod tests {
                     if shape.fill == GROUP_BAR && shape.rect.height() == 28.)
                 })
                 .count(),
-            2,
-            "inactive depth retains both full-color section headers"
+            if MAC_APP_STORE { 2 } else { 3 },
+            "inactive depth retains all full-color section headers"
         );
         assert!(
             output.shapes.iter().any(|shape| {

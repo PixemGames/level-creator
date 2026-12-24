@@ -316,6 +316,7 @@ struct Session {
     iid: Option<String>,
     uid: Option<i64>,
     point: Option<[i32; 2]>,
+    default_point: Option<[i32; 2]>,
 }
 
 impl Session {
@@ -387,8 +388,11 @@ impl Session {
             "version": 1, "revision": self.revision, "project": self.project.to_string_lossy(),
             "level": self.level, "levelUid": self.uid, "feedback": true,
         });
-        if let Some(point) = self.point {
+        if let Some(point) = self.point.or(self.default_point) {
             request["position"] = serde_json::json!(point);
+            if self.point.is_none() {
+                request["positionSource"] = "level".into();
+            }
         }
         if self.profile.show_viewport {
             request["viewport"] = self.view.ticket().into();
@@ -585,16 +589,17 @@ impl Profile {
         }
         // The playtest shortcut and the toolbar both reload the running session. A new "Play
         // from here" click replaces its point, including at pixel (0, 0).
+        let default_point = level.and_then(Project::playtest_position);
         let point = point.or_else(|| {
             let last = previous?;
-            if last.matches_level(level?) {
+            if last.matches_level(level?) && last.default_point == default_point {
                 last.point
             } else {
                 None
             }
         });
-        // The normal spawn uses the command-line sentinel and no JSON position.
-        let [x, y] = point.unwrap_or([-1, -1]);
+        // A temporary click survives reloads until the level default changes.
+        let [x, y] = point.or(default_point).unwrap_or([-1, -1]);
         let tokens = [
             ("x", x.to_string().into()),
             ("y", y.to_string().into()),
@@ -708,6 +713,7 @@ impl Profile {
                 iid: level.and_then(|v| v["iid"].as_str()).map(str::to_owned),
                 uid: level.and_then(|v| v["uid"].as_i64()),
                 point,
+                default_point,
             })
         } else {
             None
@@ -791,6 +797,15 @@ impl EditorApp {
             self.status = "Save the project before playtesting.".into();
             self.status_error = true;
         }
+    }
+
+    pub(super) fn set_default_playtest_point(&mut self, key: LevelKey, point: Option<[i32; 2]>) {
+        if MAC_APP_STORE || self.is_busy() || self.selected != Some(key) {
+            return;
+        }
+        self.edit_level("Default playtest position changed", key, |p| {
+            p.set_playtest_position(key, point)
+        });
     }
 
     pub(super) fn request_playtest(&mut self, ctx: &egui::Context) {

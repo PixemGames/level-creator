@@ -463,6 +463,47 @@ fn play_from_here_keeps_the_point_only_for_live_reloads_of_that_level() {
 }
 
 #[test]
+fn saved_playtest_point_is_local_and_reloads_only_keep_a_temporary_override_until_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project.ldtk");
+    let mut level = json!({"identifier":"Room","iid":"r","pxWid":128,"pxHei":96,
+        "worldX":-256,"levelEditor":{"playtestPosition":[0,45]}});
+    let p = profile("client", "--play {file}");
+    let prepare = |target: &Value, previous: Option<&Session>, point| {
+        let live = p
+            .prepare(&path, Some(target), previous, point)
+            .unwrap()
+            .session
+            .unwrap();
+        live.publish().unwrap();
+        let request: Value = serde_json::from_slice(&std::fs::read(live.path()).unwrap()).unwrap();
+        (live, request)
+    };
+    let (live, request) = prepare(&level, None, None);
+    assert_eq!(request["position"], json!([0, 45]));
+    assert_eq!(request["positionSource"], "level");
+    let (temp, request) = prepare(&level, Some(&live), Some([24, 0]));
+    assert_eq!(request["position"], json!([24, 0]));
+    assert!(request.get("positionSource").is_none());
+    let (again, request) = prepare(&level, Some(&temp), None);
+    assert_eq!(request["position"], json!([24, 0]));
+    level["levelEditor"]["playtestPosition"] = json!([6, 8]);
+    let (changed, request) = prepare(&level, Some(&again), None);
+    assert_eq!(request["position"], json!([6, 8]));
+    let direct = profile("client", "{x} {y}")
+        .prepare(&path, Some(&level), None, None)
+        .unwrap();
+    assert_eq!(direct.command.get_args().collect::<Vec<_>>(), ["6", "8"]);
+    level.as_object_mut().unwrap().remove("levelEditor");
+    assert!(
+        prepare(&level, Some(&changed), None)
+            .1
+            .get("position")
+            .is_none()
+    );
+}
+
+#[test]
 fn point_tracks_level_identity_not_an_old_name_or_reused_uid() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("project.ldtk");

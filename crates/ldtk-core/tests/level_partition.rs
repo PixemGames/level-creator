@@ -260,3 +260,29 @@ fn partition_does_not_replay_stale_local_grid_edits() {
     assert!(h.undo_level(&mut p, far));
     assert_eq!(p.layer(far, 0).unwrap()["intGridCsv"][0], 0);
 }
+
+#[test]
+fn playtest_position_follows_content_across_resize_split_merge_and_duplicate() {
+    let mut p = Project::new();
+    p.add_layer("Ground", "IntGrid", 16).unwrap();
+    p.level_mut(FIRST).unwrap()["levelEditor"] = json!({"keep": true});
+    p.set_playtest_position(FIRST, Some([144, 10])).unwrap();
+    assert!(p.set_playtest_position(FIRST, Some([256, 10])).is_err());
+    let position = |p: &Project, key| Project::playtest_position(p.level(key).unwrap());
+    // The point in the larger piece can be outside the retained piece's old bounds.
+    let right = p.split_level(FIRST, true, 64, false, "Right").unwrap();
+    assert_eq!(position(&p, FIRST), None);
+    assert_eq!(position(&p, right), Some([80, 10]));
+    let joined = p.merge_levels(FIRST, right, "Joined").unwrap();
+    assert_eq!(position(&p, joined), Some([144, 10]));
+    p.resize_level(joined, 272, 256, 16, 0).unwrap();
+    assert_eq!(position(&p, joined), Some([160, 10]));
+    let duplicate = p.duplicate_level(joined, "Other").unwrap();
+    p.resize_level(joined, 128, 256, 0, 0).unwrap();
+    assert_eq!(position(&p, joined), None);
+    assert_eq!(
+        p.level(joined).unwrap()["levelEditor"],
+        json!({"keep":true})
+    );
+    assert_eq!(position(&p, duplicate), Some([160, 10]));
+}

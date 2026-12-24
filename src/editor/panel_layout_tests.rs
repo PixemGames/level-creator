@@ -1606,7 +1606,7 @@ fn world_and_level_forms_anchor_controls_and_reserve_the_world_scrollbar() {
                 .collect::<Vec<_>>();
             assert_eq!(
                 headers,
-                [(17., 373.); 3],
+                vec![(17., 373.); if MAC_APP_STORE { 3 } else { 4 }],
                 "World forms reserve the 10 point scrollbar"
             );
         } else {

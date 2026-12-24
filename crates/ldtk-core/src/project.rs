@@ -693,7 +693,7 @@ impl Project {
         let current_version = candidate.json["jsonVersion"] == "1.5.4";
         // Derive the current output dialect only after an explicit migration.
         let compatibility = if current_version {
-            candidate.reconcile_auto_tiles_for_save();
+            candidate.reconcile_cached_auto_tiles();
             candidate.tidy_auto_rules_for_save();
             candidate.refresh_table_of_contents()?;
             Some(OutputCompatibility::new(&candidate.json))

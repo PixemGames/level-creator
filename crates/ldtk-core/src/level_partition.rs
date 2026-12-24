@@ -397,6 +397,19 @@ fn compose(
     out["worldX"] = json!(area.start[0]);
     out["worldY"] = json!(area.start[1]);
     let size = [area.size(0), area.size(1)];
+    // A split keeps the point only on its own side. On merge, prefer the retained level.
+    if let Some((source, point)) = sources
+        .iter()
+        .find_map(|s| Project::playtest_position(s).map(|pt| (s, pt)))
+    {
+        let origin = Bounds::read(source)?.start;
+        crate::playtest::translate(
+            &mut out,
+            point,
+            [origin[0] - area.start[0], origin[1] - area.start[1]],
+            size,
+        )?;
+    }
     out["pxWid"] = json!(size[0]);
     out["pxHei"] = json!(size[1]);
     out["useAutoIdentifier"] = json!(false);

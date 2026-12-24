@@ -3275,6 +3275,7 @@ fn relative_path_patch(project: &Project, patch: &mut Value, key: &str) -> ldtk_
 // The form can edit the project while drawing. Snapshot only the values its controls read.
 fn level_form_values(level: &Value) -> Value {
     [
+        "levelEditor",
         "iid",
         "identifier",
         "useAutoIdentifier",

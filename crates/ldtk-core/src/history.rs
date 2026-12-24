@@ -699,7 +699,7 @@ impl Action {
             // tile arrays are still packed.
             let metadata = match field.as_str() {
                 "worldX" | "worldY" | "worldDepth" | "__neighbours" | "__bgColor"
-                | "identifier" | "fieldInstances" => true,
+                | "identifier" | "fieldInstances" | "levelEditor" => true,
                 "layerInstances" => matches!(
                     rest,
                     [Segment::Item(_, _), Segment::Key(entities), Segment::Item(_, _), Segment::Key(name), ..]
@@ -1431,6 +1431,31 @@ impl History {
     pub fn can_redo_level(&self, p: &Project, key: LevelKey) -> bool {
         let iid = p.level(key).and_then(|level| level["iid"].as_str());
         iid.is_some() && self.redo.iter().any(|a| a.level_iid.as_deref() == iid)
+    }
+    /// Never let an undo from the playtest controls consume a terrain or entity edit.
+    pub fn next_is_playtest_position(&self, level: &Value, redo: bool) -> bool {
+        let stack = if redo { &self.redo } else { &self.undo };
+        let Some(iid) = level["iid"].as_str() else {
+            return false;
+        };
+        stack
+            .iter()
+            .rev()
+            .find(|a| a.level_iid.as_deref() == Some(iid))
+            .is_some_and(|a| {
+                !a.changes.is_empty()
+                    && a.grid_presence.is_empty()
+                    && a.changes.iter().all(|change| {
+                        change.path.windows(3).any(|part| {
+                            matches!(
+                                part,
+                                [Segment::Key(levels), Segment::Item(key, id), Segment::Key(field)]
+                                if levels == "levels" && key == "iid" && id == iid
+                                    && field == "levelEditor"
+                            )
+                        })
+                    })
+            })
     }
     /// A panel-scoped shortcut may only consume a change to its own project field.
     pub fn next_change_only_touches(&self, field: &str, redo: bool) -> bool {

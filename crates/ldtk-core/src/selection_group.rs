@@ -530,7 +530,7 @@ impl Project {
         self.edit_document(|p| {
             let group = p.copy_selection_group(key, layers, rect_px)?;
             delete(p, key, &group, true)?;
-            p.refresh_auto_and_derived()?;
+            refresh_selection_level(p, key)?;
             Ok(group)
         })
     }
@@ -538,7 +538,7 @@ impl Project {
         self.edit_document(|p| {
             let group = p.refresh_selection_group(key, group)?;
             let count = delete(p, key, &group, true)?;
-            p.refresh_auto_and_derived()?;
+            refresh_selection_level(p, key)?;
             Ok(count)
         })
     }
@@ -1025,11 +1025,18 @@ fn apply_deferred(
         }
     }
     if finish {
-        p.refresh_auto_and_derived()?;
+        refresh_selection_level(p, key)?;
     }
     let result = selection_result(p, key, group, &material, target, flips, duplicate, &remaps)?;
     Ok((count, result, out_of_bounds))
 }
+
+// References can cross levels, but a selection only changes tile rules' inputs here.
+fn refresh_selection_level(p: &mut Project, key: LevelKey) -> Result<()> {
+    p.rebuild_auto_layers(key)?;
+    p.refresh_derived_data()
+}
+
 fn element_count(group: &Value) -> usize {
     group["layers"]
         .as_array()
@@ -2178,7 +2185,7 @@ fn apply_geometry(
         entries.push(entry);
     }
     if rebuild_all_rules {
-        p.refresh_auto_and_derived()?;
+        refresh_selection_level(p, key)?;
     } else {
         p.refresh_derived_data()?;
     }

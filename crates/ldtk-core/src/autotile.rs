@@ -842,11 +842,7 @@ fn active_rules<'a>(
 impl Project {
     /// Order the loaded cache as LDtk draws it, keeping the tile's cached opacity.
     pub fn reconcile_cached_auto_tiles(&mut self) {
-        self.order_cached_tiles(false);
-    }
-
-    pub(crate) fn reconcile_auto_tiles_for_save(&mut self) {
-        self.order_cached_tiles(true);
+        self.order_cached_tiles();
     }
 
     // A rule-major sort of a valid, cell-major cache can rewrite every level
@@ -896,7 +892,7 @@ impl Project {
         )
     }
 
-    fn order_cached_tiles(&mut self, preserve_disjoint: bool) {
+    fn order_cached_tiles(&mut self) {
         let validated = self.buffer_definitions_unchanged();
         for key in self.level_keys() {
             if validated && self.deferred_level(key) {
@@ -941,10 +937,7 @@ impl Project {
                         .filter_map(|(index, tile)| Some((sort_key(tile)?, index)))
                         .collect();
                     // Missing or inactive rules must still be filtered.
-                    if preserve_disjoint
-                        && sorted.len() == tiles.len()
-                        && self.disjoint_auto_tiles(layer, tiles)
-                    {
+                    if sorted.len() == tiles.len() && self.disjoint_auto_tiles(layer, tiles) {
                         return None;
                     }
                     sorted.sort_by_key(|(key, _)| *key);

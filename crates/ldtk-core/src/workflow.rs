@@ -560,6 +560,14 @@ impl Project {
             let level = p
                 .level_mut(key)
                 .ok_or_else(|| invalid("level not loaded"))?;
+            if let Some(point) = Project::playtest_position(level) {
+                crate::playtest::translate(
+                    level,
+                    point,
+                    [offset_x.into(), offset_y.into()],
+                    [width.into(), height.into()],
+                )?;
+            }
             level["pxWid"] = json!(width);
             level["pxHei"] = json!(height);
             let mut removed = 0;

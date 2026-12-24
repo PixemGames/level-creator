@@ -499,7 +499,9 @@ impl<A: Copy> Menu<A> {
         let max = (ctx.content_rect().size() - Vec2::splat(34.)).max(Vec2::splat(1.));
         let width = size.x.min(max.x);
         ui.set_width(width);
-        ui.spacing_mut().item_spacing.y = 0.;
+        // SubMenu expands its hit area by half the spacing. A tall popup can
+        // otherwise open the row beside the original click before the mouse moves.
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
         ui.spacing_mut().menu_margin = egui::Margin::ZERO;
         let frame = popup_frame(ui.style());
         ui.visuals_mut().window_fill = frame.fill;
