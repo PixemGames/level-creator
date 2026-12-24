@@ -8,9 +8,61 @@ use serde_json::json;
 #[path = "partition_ui.rs"]
 mod partition_ui;
 
+fn regular_click(modifiers: egui::Modifiers) -> bool {
+    modifiers.is_none() || cfg!(target_os = "macos") && modifiers == egui::Modifiers::CTRL
+}
+
+enum RightGesture {
+    Pending,
+    Click,
+    Pan,
+    Cancel,
+}
+
+// Track the whole path, including a press and release delivered in one frame.
+// Returning to the press point after a pan must not open the menu.
+fn right_gesture(ctx: &egui::Context, anchor: egui::Pos2) -> RightGesture {
+    let tolerance = ctx.options(|o| o.input_options.max_click_dist);
+    ctx.input(|input| {
+        let mut drag = false;
+        for event in &input.events {
+            match event {
+                egui::Event::PointerMoved(pos) => drag |= anchor.distance(*pos) > tolerance,
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    ..
+                } => {
+                    if *pressed {
+                        drag = false;
+                    } else {
+                        drag |= anchor.distance(*pos) > tolerance;
+                        break;
+                    }
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    return RightGesture::Cancel;
+                }
+                _ => {}
+            }
+        }
+        if drag {
+            RightGesture::Pan
+        } else if input.pointer.secondary_released() {
+            RightGesture::Click
+        } else if input.pointer.secondary_down() {
+            RightGesture::Pending
+        } else {
+            RightGesture::Cancel
+        }
+    })
+}
+
 #[derive(Default)]
 pub(super) struct WorldContext {
     menu: Option<WorldMenu>,
+    right_press: Option<egui::Pos2>,
     canvas: Option<canvas_context::CanvasMenu>,
     world_actions: Option<Menu<MenuAction>>,
     partition: Option<partition_ui::Partition>,
@@ -235,21 +287,54 @@ impl EditorApp {
             }
             return true;
         }
-        // Plain right drag is the eraser inside a level. Alt+right opens only the
-        // actions for the clicked point. Never intercept a stroke or field pick.
+        let canvas_ready = !self.world
+            && !self.picking_field()
+            && !self.picking_map_brush
+            && !self.stroke
+            && self.gesture.is_none()
+            && self.level_resize.is_none()
+            && self.camera_drag.is_none();
+        let select = canvas_ready && self.active_tool() == EditTool::Select;
+        let mut trigger = ctx.input(tools::context_press).filter(|(pos, _)| {
+            response.interact_rect.contains(*pos)
+                && ctx
+                    .layer_id_at(*pos)
+                    .is_none_or(|layer| layer == response.layer_id)
+        });
+        // Only a plain right click in selection mode waits for release.
+        if select && !self.world_context.menu_open() {
+            if let Some((pos, mods)) = trigger
+                && regular_click(mods)
+            {
+                self.world_context.right_press = Some(pos);
+                trigger = None;
+            }
+            if let Some(anchor) = self.world_context.right_press.take() {
+                match right_gesture(ctx, anchor) {
+                    RightGesture::Pan => {
+                        self.camera_drag = Some(tools::CameraDrag::right_pan(anchor));
+                        return false;
+                    }
+                    RightGesture::Click => trigger = Some((anchor, egui::Modifiers::NONE)),
+                    RightGesture::Pending => {
+                        self.world_context.right_press = Some(anchor);
+                        return true;
+                    }
+                    RightGesture::Cancel => return false,
+                }
+            }
+        } else {
+            self.world_context.right_press = None;
+        }
         if !busy
             && !covered_by_search
             && response.hovered()
-            && let Some((pointer, modifiers)) = ctx.input(tools::context_press)
+            && let Some((pointer, modifiers)) = trigger
             && rect.contains(pointer)
         {
-            let local_menu = !self.world
-                && !self.picking_field()
-                && !self.stroke
-                && self.gesture.is_none()
-                && modifiers == egui::Modifiers::ALT;
-            let regular = modifiers.is_none()
-                || cfg!(target_os = "macos") && modifiers == egui::Modifiers::CTRL;
+            let regular = regular_click(modifiers);
+            let local_menu =
+                canvas_ready && (modifiers == egui::Modifiers::ALT || select && regular);
             if local_menu || regular {
                 let position = self.context_pointer(ctx, rect, pointer);
                 let hit = if local_menu {
@@ -267,7 +352,12 @@ impl EditorApp {
                 };
                 // World view has a menu everywhere. In level view use the regular
                 // menu outside a level and the canvas menu inside the active one.
-                if self.world || (local_menu && hit.is_some()) || (!local_menu && hit.is_none()) {
+                if self.world
+                    || (local_menu && hit.is_some())
+                    || (regular
+                        && hit.is_none()
+                        && (!local_menu || self.level_at_world(position).is_none()))
+                {
                     if self.world
                         && let Some(key) = hit
                         && self.merge_partner(key).is_none()
@@ -997,7 +1087,9 @@ mod tests {
                 egui::Modifiers::NONE,
             )],
             egui::Modifiers::NONE,
-        )
+        );
+        // V opens on release. Wait for the popup to measure and position its rows.
+        frame(a, ctx, vec![], egui::Modifiers::NONE)
     }
     fn click(a: &mut EditorApp, ctx: &egui::Context, pos: egui::Pos2) {
         frame(
@@ -1375,9 +1467,10 @@ mod tests {
         }
     }
     #[test]
-    fn context_menu_requires_unmodified_world_or_empty_space_and_backup_stays_readonly() {
+    fn brush_context_menu_requires_unmodified_world_or_empty_space_and_backup_stays_readonly() {
         let mut a = editor();
         a.world = false;
+        a.set_edit_tool(EditTool::Brush);
         a.viewport.center = [128., 128.];
         let ctx = egui::Context::default();
         let inside = egui::pos2(400., 300.);
@@ -1516,6 +1609,186 @@ mod tests {
             egui::Modifiers::NONE,
         );
         frame(a, ctx, vec![], egui::Modifiers::NONE)
+    }
+
+    #[test]
+    fn selection_secondary_click_opens_menu_but_drag_only_pans() {
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        p.paint_int_grid(K, 0, 4, 4, 1).unwrap();
+        let (mut app, ctx) = level_canvas(p);
+        let none = egui::Modifiers::NONE;
+        let start = egui::pos2(344., 244.);
+        let end = start + egui::vec2(34., 20.);
+        let right = |pos, pressed| button(pos, egui::PointerButton::Secondary, pressed, none);
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start)], none);
+        frame(&mut app, &ctx, vec![right(start, true)], none);
+        assert!(!app.world_context.menu_open());
+        let out = frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)], none);
+        assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Grabbing);
+        assert_eq!(app.viewport.center, [94., 108.]);
+        frame(&mut app, &ctx, vec![right(end, false)], none);
+        assert!(!app.world_context.menu_open() && app.camera_drag.is_none());
+        assert_eq!(app.viewport.zoom, 1.);
+        // Out and back in a single batch is still a drag.
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                right(end, true),
+                egui::Event::PointerMoved(start),
+                right(end, false),
+            ],
+            none,
+        );
+        assert!(!app.world_context.menu_open());
+        frame(&mut app, &ctx, vec![right(end, true)], none);
+        frame(
+            &mut app,
+            &ctx,
+            vec![right(end + egui::vec2(1., 1.), false)],
+            none,
+        );
+        assert_eq!(app.world_context.menu.unwrap().screen, end);
+        assert!(app.world_context.canvas.is_some());
+        frame(&mut app, &ctx, vec![], none);
+        assert!(app.world_context.menu_open());
+        assert!(!app.dirty && !app.history.can_undo());
+    }
+
+    #[test]
+    fn selection_cycles_visible_hits_and_respects_layer_restrictions() {
+        let mut p = Project::new();
+        for layer in ["Bottom", "Middle", "Top"] {
+            p.add_layer(layer, "IntGrid", 16).unwrap();
+        }
+        for index in 0..3 {
+            p.paint_int_grid(K, index, 4, 4, 1).unwrap();
+        }
+        let middle = p.layer(K, 1).unwrap();
+        let iid = middle["iid"].as_str().unwrap().to_owned();
+        let uid = middle["layerDefUid"].as_i64().unwrap();
+        let (mut app, ctx) = level_canvas(p);
+        let point = egui::pos2(344., 244.);
+        let cycle = |app: &mut EditorApp| {
+            let alt = egui::Modifiers::ALT;
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    &ctx,
+                    vec![button(point, egui::PointerButton::Primary, pressed, alt)],
+                    alt,
+                );
+            }
+        };
+        click(&mut app, &ctx, point);
+        assert_eq!(app.layer, 0);
+        for index in [1, 2, 0] {
+            cycle(&mut app);
+            assert_eq!(app.layer, index);
+        }
+        app.locked_layers.insert(iid);
+        let left = egui::PointerButton::Primary;
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                button(point, left, true, egui::Modifiers::ALT),
+                button(point, left, false, egui::Modifiers::NONE),
+            ],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.layer, 2);
+        app.locked_layers.clear();
+        app.hidden.insert(uid);
+        cycle(&mut app);
+        cycle(&mut app);
+        assert_eq!(app.layer, 2);
+        app.single_layer = true;
+        cycle(&mut app);
+        assert_eq!(app.layer, 2);
+        assert!(!app.dirty && !app.history.can_undo());
+    }
+
+    #[test]
+    fn selection_drags_empty_space_to_box_select_and_shift_adds() {
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        for x in [3, 4, 7] {
+            p.paint_int_grid(K, 0, x, 4, 1).unwrap();
+        }
+        let (mut app, ctx) = level_canvas(p);
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+        let start = egui::pos2(312., 228.);
+        let end = egui::pos2(344., 244.);
+        let extra = egui::pos2(392., 244.);
+        let left = |pos, pressed, m| button(pos, egui::PointerButton::Primary, pressed, m);
+        click(&mut app, &ctx, extra);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(start), left(start, true, none)],
+            none,
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(end), left(end, false, none)],
+            none,
+        );
+        assert_eq!(app.selection_group.as_ref().unwrap()["elementCount"], 2);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(extra), left(extra, true, shift)],
+            shift,
+        );
+        frame(&mut app, &ctx, vec![left(extra, false, shift)], shift);
+        assert_eq!(app.selection_group.as_ref().unwrap()["elementCount"], 3);
+        assert!(!app.dirty && !app.history.can_undo());
+    }
+
+    #[test]
+    fn space_changes_cursor_without_mouse_motion_in_both_tools_and_world() {
+        for (world, tool) in [
+            (false, EditTool::Select),
+            (false, EditTool::Brush),
+            (true, EditTool::Select),
+        ] {
+            let mut p = Project::new();
+            p.add_layer("Terrain", "IntGrid", 16).unwrap();
+            let (mut app, ctx) = level_canvas(p);
+            app.set_edit_tool(tool);
+            app.world = world;
+            let pos = egui::pos2(344., 244.);
+            let none = egui::Modifiers::NONE;
+            let space = |pressed| egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: none,
+            };
+            let mouse = |pressed| button(pos, egui::PointerButton::Primary, pressed, none);
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)], none);
+            let baseline = frame(&mut app, &ctx, vec![], none)
+                .platform_output
+                .cursor_icon;
+            for (event, expected) in [
+                (space(true), egui::CursorIcon::Grab),
+                (mouse(true), egui::CursorIcon::Grabbing),
+                (mouse(false), egui::CursorIcon::Grab),
+                (space(false), baseline),
+            ] {
+                let out = frame(&mut app, &ctx, vec![event], none);
+                assert_eq!(
+                    out.platform_output.cursor_icon, expected,
+                    "{tool:?}, world={world}"
+                );
+            }
+            assert!(!app.dirty && !app.camera_motion.is_active());
+        }
     }
 
     #[test]
@@ -1921,6 +2194,22 @@ mod tests {
         click(&mut a, &ctx, zone);
         assert_eq!(a.entity_index, Some(0));
         assert_eq!(a.panel, Some(Panel::Entity));
+        // The click-through shortcut follows the same object list on a single layer.
+        let alt = egui::Modifiers::ALT;
+        for expected in [1, 0] {
+            for pressed in [true, false] {
+                frame(
+                    &mut a,
+                    &ctx,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        button(pos, egui::PointerButton::Primary, pressed, alt),
+                    ],
+                    alt,
+                );
+            }
+            assert_eq!(a.entity_index, Some(expected));
+        }
         assert!(!a.world_context.menu_open() && !a.dirty);
     }
 

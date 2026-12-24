@@ -373,9 +373,13 @@ impl EditorApp {
         let (Some(key), Some(project)) = (self.selected, &self.project) else {
             return false;
         };
-        let Some((layer_index, cell, element)) =
-            self.generic_element_at(world, self.single_layer && !append)
-        else {
+        let Some((layer_index, cell, element)) = self.generic_element_at(
+            world,
+            self.single_layer && (!append || self.active_tool() == EditTool::Select),
+        ) else {
+            if append && self.active_tool() == EditTool::Select {
+                return false;
+            }
             self.selection = None;
             self.selection_group = None;
             self.entity_index = None;
@@ -424,11 +428,12 @@ impl EditorApp {
         true
     }
 
-    pub(super) fn apply_single_marquee_pick(&mut self, key: LevelKey, group: &Value) {
-        if group["elementCount"] != 1 {
-            return;
-        }
-        let Some((index, cell, element)) = self.project.as_ref().and_then(|project| {
+    pub(super) fn first_selected_element(
+        &self,
+        key: LevelKey,
+        group: &Value,
+    ) -> Option<(usize, [i32; 2], Element)> {
+        self.project.as_ref().and_then(|project| {
             let layers = project.level(key)?["layerInstances"].as_array()?;
             group["layers"].as_array()?.iter().find_map(|entry| {
                 let index = layers
@@ -475,7 +480,14 @@ impl EditorApp {
                 };
                 Some((index, cell, element))
             })
-        }) else {
+        })
+    }
+
+    pub(super) fn apply_single_marquee_pick(&mut self, key: LevelKey, group: &Value) {
+        if group["elementCount"] != 1 {
+            return;
+        }
+        let Some((index, cell, element)) = self.first_selected_element(key, group) else {
             return;
         };
         self.apply_element_pick(key, index, cell, element, true);
@@ -1077,6 +1089,7 @@ mod tests {
         p.add_layer("Grid", "IntGrid", 16).unwrap();
         p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
         let mut a = app(p);
+        a.set_edit_tool(EditTool::Brush);
         a.viewport.center = [0., 0.];
         a.viewport.zoom = 1.;
         let ctx = egui::Context::default();

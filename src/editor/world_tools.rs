@@ -548,6 +548,7 @@ impl EditorApp {
             || !self.world_selection.is_empty()
             || self.gesture.is_some()
             || self.camera_drag.is_some()
+            || ctx.input(|i| i.key_down(Key::Space))
             || self.level_resize.is_some()
             || self.picking_field()
             || self.world_context.picking

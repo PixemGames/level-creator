@@ -297,6 +297,62 @@ fn cell_at(
 }
 
 impl EditorApp {
+    // Both the context menu and click-through use rendered order within
+    // each layer. Keep hollow interiors behind all direct hits.
+    fn canvas_hits(
+        &self,
+        key: LevelKey,
+        local: [f32; 2],
+        layers: &[usize],
+    ) -> (Vec<Hit>, Vec<Hit>) {
+        let project = self.project.as_ref().unwrap();
+        let mut hits = Vec::new();
+        let mut interiors = Vec::new();
+        for &index in layers {
+            let layer = project.layer(key, index).unwrap();
+            let (pos, cell) = cell_at(project, key, index, &self.viewport, local);
+            let start = hits.len();
+            let inner_start = interiors.len();
+            selection_click::visit_hits(project, layer, pos, cell, |element, interior| {
+                let list = if interior { &mut interiors } else { &mut hits };
+                list.push(Hit {
+                    layer: index,
+                    cell,
+                    element,
+                });
+            });
+            hits[start..].reverse();
+            interiors[inner_start..].reverse();
+        }
+        (hits, interiors)
+    }
+
+    pub(super) fn cycle_canvas_pick(&mut self, key: LevelKey, local: [f32; 2]) {
+        // The active layer changes as we pick. Always traverse in display
+        // order, unlike the menu which prefers actions on the active layer.
+        let layers = self.pick_layers(key, self.single_layer);
+        let (mut hits, interiors) = self.canvas_hits(key, local.map(f32::round), &layers);
+        hits.extend(interiors);
+        if hits.is_empty() {
+            self.clear_canvas_target();
+            return;
+        }
+        let current = self
+            .selection_group
+            .as_ref()
+            .and_then(|group| self.first_selected_element(key, group));
+        let next = current
+            .and_then(|(layer, cell, element)| {
+                hits.iter().position(|hit| {
+                    hit.layer == layer
+                        && hit.element == element
+                        && (element != Element::Grid || cell == hit.cell)
+                })
+            })
+            .map_or(0, |i| (i + 1) % hits.len());
+        self.context_pick(key, hits[next], true);
+    }
+
     pub(super) fn canvas_menu(
         &mut self,
         ctx: &egui::Context,
@@ -309,8 +365,6 @@ impl EditorApp {
         let local = [world[0] - origin[0], world[1] - origin[1]];
         let level = local.map(|v| v as i32);
         let cell = cell_at(project, key, self.layer, &self.viewport, local).1;
-        let mut hits = Vec::new();
-        let mut interiors = Vec::new();
         let locked = self.layer_locked(key, self.layer);
         let mut layers = if locked {
             // Only the active, visible entity layer can be inspected through a lock.
@@ -327,22 +381,7 @@ impl EditorApp {
         // Prefer the current layer, then front-to-back display order. Hidden and
         // protected layers stay out of the menu, as they do for Alt-click.
         layers.sort_by_key(|i| *i != self.layer);
-        for &index in &layers {
-            let layer = project.layer(key, index).unwrap();
-            let (pos, cell) = cell_at(project, key, index, &self.viewport, local);
-            let start = hits.len();
-            let inner_start = interiors.len();
-            selection_click::visit_hits(project, layer, pos, cell, |element, interior| {
-                let list = if interior { &mut interiors } else { &mut hits };
-                list.push(Hit {
-                    layer: index,
-                    cell,
-                    element,
-                });
-            });
-            hits[start..].reverse();
-            interiors[inner_start..].reverse();
-        }
+        let (mut hits, interiors) = self.canvas_hits(key, local, &layers);
         let in_selection = self.selection_contains_world(local);
         let selection = !locked
             && in_selection

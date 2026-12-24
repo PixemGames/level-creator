@@ -1132,6 +1132,7 @@ impl EditorApp {
         // In level view the outside right press opens the menu after it
         // starts the brush, so that stroke can still enter the level.
         let erasing_with_menu = !self.world
+            && self.active_tool() == EditTool::Brush
             && self.world_context.outside_level_menu()
             && (self.stroke && self.stroke_erase
                 || !menu_was_open
@@ -2981,6 +2982,8 @@ mod tests {
         press_key(&mut app, Key::V);
         click(&mut app, right, none);
         assert!(filled(&app), "selection cannot erase");
+        assert!(app.world_context.menu_open());
+        press_key(&mut app, Key::Escape);
         click(&mut app, left, none);
         assert!(app.selection_group.is_some());
         press_key(&mut app, Key::B);
@@ -3027,6 +3030,12 @@ mod tests {
         let blank = egui::pos2(160., 168.);
         drag(&mut app, blank, blank);
         assert!(!app.dirty);
+        drag(&mut app, egui::pos2(68., 68.), egui::pos2(100., 68.));
+        assert!(
+            !app.dirty && !app.history.can_undo(),
+            "first press only selects"
+        );
+        assert_eq!(app.entity_index, Some(0));
         drag(&mut app, egui::pos2(68., 68.), egui::pos2(100., 68.));
         assert_eq!(app.active_tool(), EditTool::Select);
         drag(&mut app, blank, blank);
@@ -4265,6 +4274,7 @@ mod tests {
             ([168., 136.], [-24., 136.], "Target", false),
         ] {
             app.set_project(project.clone());
+            app.set_edit_tool(EditTool::Brush);
             app.fit = false;
             app.viewport = Viewport {
                 center: [128.; 2],
@@ -4929,6 +4939,7 @@ mod tests {
         ] {
             let mut app = EditorApp::empty();
             app.set_project(project.clone());
+            app.set_edit_tool(EditTool::Brush);
             app.fit = false;
             app.grid = grid;
             app.viewport.center = [128.; 2];

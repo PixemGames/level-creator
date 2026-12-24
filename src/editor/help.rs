@@ -196,7 +196,14 @@ impl<'a> HelpKey<'a> {
             "mouseright" => egui::include_image!("../../assets/icons/mouseRight.png"),
             "mousemiddle" => egui::include_image!("../../assets/icons/mouseMiddle.png"),
             "mousewheel" => egui::include_image!("../../assets/icons/mouseWheel.png"),
-            "/" | "or" | "to" | "(held)" | "(singleclick)" => return Self::Text(token),
+            "/" | "or" | "to" | "→" | "(held)" | "(singleclick)" => return Self::Text(token),
+            // CTRL can mean the physical Control key (e.g. macOS fullscreen).
+            "ALT" => {
+                return Self::Key(super::chrome::shortcut_label(
+                    token,
+                    cfg!(target_os = "macos"),
+                ));
+            }
             _ => return Self::Key(token),
         };
         Self::Mouse(mouse)
@@ -237,7 +244,7 @@ impl<'a> HelpKey<'a> {
             }
             Self::Key(label) => {
                 let tint = match *label {
-                    "CTRL" | "CMD" | "SHIFT" | "ALT" => Color32::from_rgb(255, 92, 130),
+                    "CTRL" | "CMD" | "SHIFT" | "ALT" | "OPTION" => Color32::from_rgb(255, 92, 130),
                     "ESC" | "DELETE" => Color32::from_rgb(195, 145, 255),
                     name if name
                         .strip_prefix('F')
@@ -510,8 +517,11 @@ impl EditorApp {
                     ui,
                     "Most important commands",
                     &[
-                        ("mouseleft", "Draw"),
-                        ("mouseright", "Erase"),
+                        ("V → mouseleft", "Select. Drag a selection to move it."),
+                        ("V → mouseleft (held)", "Box select from empty space"),
+                        ("V → mouseright", "Menu on click, pan on drag"),
+                        ("B → mouseleft", "Draw"),
+                        ("B → mouseright", "Erase"),
                         ("ALT mouseright", "Canvas context menu"),
                         ("mousemiddle or SPACE mouseleft", "Move the view"),
                         ("mousewheel or SPACE mouseright", "Zoom"),
@@ -581,7 +591,12 @@ impl EditorApp {
                         ("B", "Brush mode"),
                         ("ESC", "Return to selection mode"),
                         ("I", "Click the map to sample a brush (Esc to cancel)"),
-                        ("ALT mouseleft", "Select a single element"),
+                        (
+                            "V → SHIFT mouseleft",
+                            "Add an element or box to the selection",
+                        ),
+                        ("V → ALT mouseleft", "Cycle through overlapping elements"),
+                        ("B → ALT mouseleft", "Pick an element while painting"),
                         (
                             "SHIFT ALT mouseleft",
                             "Select all elements in a rectangle area",
@@ -590,14 +605,14 @@ impl EditorApp {
                             &format!("{ctrl} ALT mouseleft"),
                             "Duplicate all selected elements",
                         ),
-                        ("SPACE", "Fit view"),
+                        ("SPACE", "Pan while held, tap to fit"),
                         (
-                            "SHIFT mouseleft (held)",
-                            "Box select in selection mode, draw a rectangle in brush mode.",
+                            "B → SHIFT mouseleft (held)",
+                            "Draw a rectangle on a tile or grid layer",
                         ),
                         (
-                            "SHIFT mouseleft (singleclick)",
-                            "Flood-fill the current area in brush mode.",
+                            "B → SHIFT mouseleft (singleclick)",
+                            "Fill a connected area on a tile or grid layer",
                         ),
                     ],
                     true,
@@ -872,7 +887,12 @@ mod tests {
                     "{heading} starts at {x} with window width {width}"
                 );
             }
-            for key in ["ESC", "SPACE", "SHIFT", "ALT"] {
+            for key in [
+                "ESC",
+                "SPACE",
+                "SHIFT",
+                super::chrome::shortcut_label("ALT", cfg!(target_os = "macos")),
+            ] {
                 assert!(output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == key)
                 }));

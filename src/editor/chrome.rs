@@ -105,6 +105,7 @@ fn short_world_name(name: &str) -> String {
 pub(super) fn shortcut_label(key: &str, macos: bool) -> &str {
     match key {
         "CTRL" if macos => "CMD",
+        "ALT" if macos => "OPTION",
         _ => key,
     }
 }
@@ -216,17 +217,26 @@ fn empty_layer_list(ui: &mut egui::Ui) {
         .galley(center - caption.size() * 0.5, caption, theme::LIGHT);
 }
 
-fn sidebar_guide(ui: &mut egui::Ui, kind: &str, empty: bool, tool: EditTool) {
-    let hints: &[(&[&str], &str)] = if empty {
-        &[(&[], "Need at least 1 layer")]
+fn sidebar_guide(ui: &mut egui::Ui, kind: &str, empty: bool, tool: EditTool, alt: &str) {
+    let hints: &[(&str, &str, &str)] = if empty {
+        &[("", "Need at least 1 layer", "")]
     } else if tool == EditTool::Select {
-        &[(&["SHIFT"], "Box select"), (&["ALT"], "Pick")]
+        &[
+            ("SHIFT", "Add", "Add an element or box to the selection"),
+            (alt, "Cycle", "Cycle through overlapping elements"),
+        ]
     } else {
-        match kind {
-            "Entities" => &[(&["ALT"], "Pick"), (&["CTRL", "ALT"], "Copy")],
-            "IntGrid" | "Tiles" => &[(&["SHIFT"], "Rectangle"), (&["ALT"], "Pick")],
+        let primary = match kind {
+            "Entities" => ("", "Place", "Draw"),
+            "IntGrid" | "Tiles" => ("SHIFT", "Rect", "Draw a rectangle on a tile or grid layer"),
             _ => return,
-        }
+        };
+        &[primary, (alt, "Pick", "Pick an element while painting")]
+    };
+    let right = if tool == EditTool::Select {
+        ("", "Menu/Pan", "Menu on click, pan on drag")
+    } else {
+        ("", "Erase", "Erase")
     };
     let color = theme::HELP_TEXT;
     let font = FontId::new(13.2, egui::FontFamily::Name("panel-title".into()));
@@ -243,7 +253,11 @@ fn sidebar_guide(ui: &mut egui::Ui, kind: &str, empty: bool, tool: EditTool) {
             ui.spacing_mut().interact_size.y = 0.;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(3., 1.);
-                for (keys, label) in hints {
+                let right = (!empty).then_some(right);
+                for (index, (key, label, description)) in
+                    hints.iter().copied().chain(right).enumerate()
+                {
+                    let is_right = index == hints.len();
                     let caption = egui::WidgetText::from(
                         RichText::new(locale::tr(ui, label))
                             .font(font.clone())
@@ -256,34 +270,40 @@ fn sidebar_guide(ui: &mut egui::Ui, kind: &str, empty: bool, tool: EditTool) {
                         f32::INFINITY,
                         egui::TextStyle::Body,
                     );
-                    let mouse_size = if keys.is_empty() { 0. } else { 17.15625 };
-                    let key_widths = keys
-                        .iter()
-                        .map(|key| (shortcut_width(ui, key) - 4.).max(26.))
-                        .collect::<Vec<_>>();
-                    let keys_width = key_widths.iter().map(|width| width + 1.).sum::<f32>();
-                    let width = 1. + keys_width + mouse_size + caption.size().x + 8.;
-                    let height = if keys.is_empty() { 16.15625 } else { 20.0625 };
-                    let (rect, _) =
+                    let mouse_size = if empty { 0. } else { 17.15625 };
+                    let key_width = if key.is_empty() {
+                        0.
+                    } else {
+                        (shortcut_width(ui, key) - 4.).max(26.) + 1.
+                    };
+                    let width = 1. + key_width + mouse_size + caption.size().x + 4.;
+                    let height = if empty { 16.15625 } else { 20.0625 };
+                    let (rect, hint) =
                         ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+                    if !description.is_empty() {
+                        source_tooltip(&hint, description, &[], false);
+                    }
                     ui.painter().rect_filled(rect, 3., theme::HELP_FILL);
                     let mut x = rect.left() + 1.;
-                    for (key, w) in keys.iter().zip(key_widths) {
-                        let cap =
-                            Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, 20.));
+                    if key_width > 0. {
+                        let cap = Rect::from_min_size(
+                            egui::pos2(x, rect.top()),
+                            egui::vec2(key_width - 1., 20.),
+                        );
                         paint_shortcut(ui, cap.expand(1.), key, false);
-                        x += w + 1.;
+                        x += key_width;
                     }
                     if mouse_size > 0. {
-                        egui::Image::new(egui::include_image!("../../assets/icons/mouseLeft.png"))
-                            .texture_options(egui::TextureOptions::NEAREST)
-                            .paint_at(
-                                ui,
-                                Rect::from_min_size(
-                                    egui::pos2(x, rect.top()),
-                                    Vec2::splat(mouse_size),
-                                ),
-                            );
+                        egui::Image::new(if is_right {
+                            egui::include_image!("../../assets/icons/mouseRight.png")
+                        } else {
+                            egui::include_image!("../../assets/icons/mouseLeft.png")
+                        })
+                        .texture_options(egui::TextureOptions::NEAREST)
+                        .paint_at(
+                            ui,
+                            Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::splat(mouse_size)),
+                        );
                     }
                     ui.painter()
                         .galley(egui::pos2(x + mouse_size, rect.top()), caption, color);
@@ -1590,7 +1610,13 @@ impl EditorApp {
                 .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
                 .map(|layer| text(layer, "__type", "").to_owned())
                 .unwrap_or_default();
-            sidebar_guide(ui, &kind, no_layers, self.active_tool());
+            sidebar_guide(
+                ui,
+                &kind,
+                no_layers,
+                self.active_tool(),
+                shortcut_label("ALT", cfg!(target_os = "macos")),
+            );
             self.library_palette(ctx, ui);
         });
     }
@@ -1756,7 +1782,7 @@ impl EditorApp {
                     (
                         egui::include_image!("../../assets/icons/singleLayer.svg"),
                         self.single_layer,
-                        "**Single layer mode** Enable this to fade all other layers, and focus on active layer only. NOTE: this will also affect the Selection tool (ALT+click).",
+                        "**Single layer mode** Fade other layers and limit selection and cycling to the active layer.",
                         &["SHIFT", "A"][..],
                         3,
                     ),
@@ -1804,7 +1830,7 @@ impl EditorApp {
                 if !self.world {
                     for (tool, icon, tip, key) in [
                         (EditTool::Select, egui::include_image!("../../assets/icons/select.svg"),
-                         "**Selection mode** Click or drag to select and move. Shift-drag to box select.", "V"),
+                         "**Selection mode** Click to select. Drag a selection to move it, or drag empty space to box select. Right-click for the menu or right-drag to pan.", "V"),
                         (EditTool::Brush, egui::include_image!("../../assets/icons/brush.svg"),
                          "**Brush mode** Left-click to paint, right-click to erase. Esc returns to selection.", "B"),
                     ] {
@@ -1824,7 +1850,7 @@ impl EditorApp {
                     select_empty,
                     true,
                     false,
-                    "**Select empty spaces** If this option is enabled when you select a level area with ALT+SHIFT+click, the selection will also include EMPTY grid cells.",
+                    "**Select empty spaces** Include empty grid cells when box selecting.",
                     &["SHIFT", "E"],
                 )
                 .clicked()
@@ -2353,7 +2379,7 @@ mod tests {
             output = Some(app_frame(&mut app, &ctx, vec![]));
         }
         let output = output.unwrap();
-        for label in ["SHIFT", "ALT"] {
+        for label in ["SHIFT", shortcut_label("ALT", cfg!(target_os = "macos"))] {
             let text = output
                 .shapes
                 .iter()
@@ -2380,15 +2406,56 @@ mod tests {
                 })
                 .count(),
             2,
-            "the rectangle and picker guides must use source keycaps"
+            "the add and cycle guides must use source keycaps"
         );
+    }
+
+    #[test]
+    fn shortcut_strip_fits_one_row_in_both_languages_with_option_key() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        for language in [
+            locale::Language::English,
+            locale::Language::SimplifiedChinese,
+        ] {
+            locale::set(&ctx, language);
+            for (tool, kind, labels) in [
+                (EditTool::Select, "IntGrid", ["Add", "Cycle", "Menu/Pan"]),
+                (EditTool::Brush, "Tiles", ["Rect", "Pick", "Erase"]),
+                (EditTool::Brush, "Entities", ["Place", "Pick", "Erase"]),
+            ] {
+                let output = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(298.);
+                        sidebar_guide(ui, kind, false, tool, shortcut_label("ALT", true));
+                    });
+                });
+                let positions = labels.map(|label| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(text)
+                                if text.galley.text() == language.translate(label) =>
+                            {
+                                Some(text.pos.y)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {label}"))
+                });
+                assert_eq!(positions, [positions[0]; 3], "{language:?} {tool:?} {kind}");
+            }
+        }
     }
 
     #[test]
     fn shortcut_modifier_labels_use_platform_key_names() {
         assert_eq!(shortcut_label("CTRL", true), "CMD");
         assert_eq!(shortcut_label("CTRL", false), "CTRL");
-        for label in ["SHIFT", "ALT", "ESC", "ENTER", "SPACE"] {
+        assert_eq!(shortcut_label("ALT", true), "OPTION");
+        assert_eq!(shortcut_label("ALT", false), "ALT");
+        for label in ["SHIFT", "ESC", "ENTER", "SPACE"] {
             assert_eq!(shortcut_label(label, true), label);
             assert_eq!(shortcut_label(label, false), label);
         }

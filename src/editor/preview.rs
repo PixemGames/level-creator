@@ -5,6 +5,8 @@ impl EditorApp {
     pub(super) fn draw_brush_preview(&mut self, ui: &egui::Ui, rect: Rect, hovered: bool) {
         if self.world
             || self.world_context.menu_open()
+            || self.camera_drag.is_some()
+            || ui.input(|input| input.key_down(Key::Space))
             || self.brush_preview_waits_for_pointer
             || self.stroke_waiting_for_level
             || self.neighbor_level_press
@@ -27,13 +29,12 @@ impl EditorApp {
         };
         let (world, _) =
             self.canvas_pointer_pixels(project, key, rect, pointer, ui.ctx().pixels_per_point());
-        let selecting = self.active_tool() == EditTool::Select;
-        let (alt, space) = ui.input(|input| (input.modifiers.alt, input.key_down(Key::Space)));
-        if selecting || (self.picking_map_brush || alt) && !space {
+        if self.active_tool() == EditTool::Select
+            || self.picking_map_brush
+            || ui.input(|i| i.modifiers.alt)
+        {
             self.entity_eraser_preview = false;
-            if !space {
-                self.draw_pick_preview(ui, rect, world);
-            }
+            self.draw_pick_preview(ui, rect, world);
             return;
         }
         let Some((project, layer)) = self
@@ -56,7 +57,6 @@ impl EditorApp {
             let ctx = ui.ctx();
             if (left..right).contains(&x)
                 && (top..bottom).contains(&y)
-                && !ctx.input(|input| input.modifiers.alt || input.key_down(Key::Space))
                 && !self.selection_contains_world(world)
                 && ctx.output(|output| output.cursor_icon == egui::CursorIcon::Default)
             {
