@@ -119,7 +119,7 @@ impl Session {
         self.refresh_view(false);
     }
 
-    // Only an acknowledging client understands a changed ticket without an F5.
+    // Only an acknowledging client understands a changed ticket without a manual reload.
     fn refresh_view(&mut self, on_return: bool) {
         self.view.on_return = on_return;
         if on_return && self.view.supported && self.view.watcher.is_none() {

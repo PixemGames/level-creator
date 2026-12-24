@@ -1010,7 +1010,7 @@ fn viewport_events_preserve_the_playtest_and_pan_only_on_return() {
         }
     };
     write(7, &ticket, 150.);
-    assert_eq!(frame(&mut app), None, "ignore a stale F5 response");
+    assert_eq!(frame(&mut app), None, "ignore a stale playtest response");
     eframe::App::raw_input_hook(
         &mut app,
         &ctx,

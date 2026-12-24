@@ -583,7 +583,7 @@ impl Profile {
         {
             return Err("Close the running playtest before switching projects or profiles.");
         }
-        // F5 and the toolbar both reload the running session. A new "Play
+        // The playtest shortcut and the toolbar both reload the running session. A new "Play
         // from here" click replaces its point, including at pixel (0, 0).
         let point = point.or_else(|| {
             let last = previous?;
@@ -767,7 +767,7 @@ impl EditorApp {
                 ..Default::default()
             });
         }
-        // The settings dialog and F5 use the same effective arguments.
+        // The settings dialog and playtest shortcut use the same effective arguments.
         // Keep the stored profiles untouched until the user saves.
         for profile in &mut profiles.entries {
             profile.fill_package_arguments(path, false);
@@ -1116,7 +1116,7 @@ impl EditorApp {
                             } else {
                                 "Save changes and launch the game"
                             },
-                            &["F5"],
+                            &["CTRL", "F5"],
                             false,
                         );
                         if play.clicked() {

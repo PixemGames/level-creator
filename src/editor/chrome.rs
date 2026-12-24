@@ -1468,19 +1468,8 @@ impl EditorApp {
                             ui.painter().text(
                                 rect.left_center() + egui::vec2(8., 0.),
                                 Align2::LEFT_CENTER,
-                                if !MAC_APP_STORE && shortcut == 4 {
-                                    "Shift\nF5".into()
-                                } else {
-                                    format!("F{}", shortcut + 1)
-                                },
-                                FontId::new(
-                                    if !MAC_APP_STORE && shortcut == 4 {
-                                        9.
-                                    } else {
-                                        10.667
-                                    },
-                                    egui::FontFamily::Name("body-bold".into()),
-                                ),
+                                format!("F{}", shortcut + 1),
+                                FontId::new(10.667, egui::FontFamily::Name("body-bold".into())),
                                 foreground.gamma_multiply(0.5),
                             );
                         }

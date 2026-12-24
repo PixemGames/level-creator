@@ -2648,11 +2648,7 @@ mod tests {
                     physical_key: Some(key),
                     pressed: true,
                     repeat: false,
-                    modifiers: if key == Key::F5 && !MAC_APP_STORE {
-                        egui::Modifiers::SHIFT
-                    } else {
-                        egui::Modifiers::NONE
-                    },
+                    modifiers: egui::Modifiers::NONE,
                 }],
             );
             let output = frame(&mut app, &ctx, vec![]);

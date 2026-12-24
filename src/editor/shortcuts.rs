@@ -1125,6 +1125,20 @@ impl EditorApp {
                     continue;
                 }
                 match key {
+                    Key::F5
+                        if !MAC_APP_STORE
+                            && modifiers.matches_exact(egui::Modifiers::COMMAND)
+                            && !(modifiers.mac_cmd && modifiers.ctrl)
+                            && !focus
+                            && !self.command_palette
+                            && self.selected.is_some()
+                            && matches!(self.panel, None | Some(Panel::Entity | Panel::World))
+                            && !self.world_context.picking
+                            && !self.picking_field()
+                            && !egui::Popup::is_any_open(ctx) =>
+                    {
+                        self.request_playtest(ctx);
+                    }
                     Key::S => {
                         self.save(modifiers.shift);
                     }
@@ -1173,17 +1187,6 @@ impl EditorApp {
                 continue;
             }
             if focus || self.command_palette {
-                continue;
-            }
-            if key == Key::F5 && modifiers.is_none() && !MAC_APP_STORE {
-                if self.selected.is_some()
-                    && matches!(self.panel, None | Some(Panel::Entity | Panel::World))
-                    && !self.world_context.picking
-                    && !self.picking_field()
-                    && !egui::Popup::is_any_open(ctx)
-                {
-                    self.request_playtest(ctx);
-                }
                 continue;
             }
             if self.panel == Some(Panel::Rules)
@@ -2287,16 +2290,14 @@ mod tests {
         assert!(app.selection_group.is_none());
     }
     #[test]
-    fn f5_plays_the_current_level_and_shift_f5_selects_the_fifth_visible_layer() {
-        if MAC_APP_STORE {
-            return;
-        }
+    fn f5_selects_the_fifth_visible_layer_and_command_f5_plays() {
         let mut project = Project::new();
-        for n in 0..5 {
+        for n in 0..6 {
             project
                 .add_layer(&format!("Layer{n}"), "IntGrid", 16)
                 .unwrap();
         }
+        project.json["defs"]["layers"][2]["hideInList"] = json!(true);
         let dir = tempfile::tempdir().unwrap();
         project.save(dir.path().join("Local.ldtk")).unwrap();
         let mut app = EditorApp::empty();
@@ -2313,16 +2314,24 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| app.shortcuts(ctx));
         };
-        press(&mut app, egui::Modifiers::SHIFT);
-        assert_eq!(app.layer, 4);
+        press(&mut app, egui::Modifiers::NONE);
+        assert_eq!(app.layer, 5);
         assert!(!app.playtest.configuring());
         app.switch_layer(0);
+        let command = egui::Modifiers {
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            command: true,
+            ..Default::default()
+        };
         app.panel = Some(Panel::Project);
-        press(&mut app, egui::Modifiers::NONE);
+        press(&mut app, command);
         assert!(!app.playtest.configuring());
         app.panel = None;
-        press(&mut app, egui::Modifiers::NONE);
-        assert!(app.playtest.configuring());
+        press(&mut app, command | egui::Modifiers::SHIFT);
+        assert!(!app.playtest.configuring());
+        press(&mut app, command);
+        assert_eq!(app.playtest.configuring(), !MAC_APP_STORE);
         assert_eq!(app.layer, 0);
         assert_eq!(app.playtest.pending_point(), None);
     }

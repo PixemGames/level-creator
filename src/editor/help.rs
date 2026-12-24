@@ -526,7 +526,7 @@ impl EditorApp {
                         ui,
                         "Playtest",
                         &[
-                            ("F5", "Play or reload the current level"),
+                            (&format!("{ctrl} F5"), "Play or reload the current level"),
                             ("mouseright", "Play from here in world view"),
                         ],
                         false,
@@ -541,14 +541,7 @@ impl EditorApp {
                         ("TAB", "Toggle zen mode"),
                         (&format!("{ctrl} F"), "Search"),
                         (toggle_details, "Show/hide visual details"),
-                        (
-                            "F1 to F10",
-                            if MAC_APP_STORE {
-                                "Select layers"
-                            } else {
-                                "Select layers (Shift+F5 for layer 5)"
-                            },
-                        ),
+                        ("F1 to F10", "Select layers"),
                         (fullscreen, "Toggle fullscreen"),
                         ("F12", "Open app settings"),
                         (&format!("{ctrl} S"), "Save project"),
