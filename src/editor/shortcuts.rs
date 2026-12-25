@@ -342,17 +342,17 @@ impl EditorApp {
         }
     }
     pub(super) fn switch_layer(&mut self, index: usize) {
-        let Some(layer) = self
-            .selected
-            .and_then(|k| self.project.as_ref()?.layer(k, index))
-        else {
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        let Some(layer) = self.selected.and_then(|k| project.layer(k, index)) else {
             return;
         };
         if self.layer == index {
             return;
         }
         self.picking_map_brush = false;
-        self.quick_notification = Some(notifications::layer_notification(layer));
+        self.quick_notification = Some(notifications::layer_notification(project, layer));
         self.finish_gesture();
         self.finish_stroke();
         // Keep mixed selections intact or clear them as a unit.

@@ -43,6 +43,8 @@ mod help;
 mod home_files;
 #[path = "editor/hooks.rs"]
 mod hooks;
+#[path = "editor/layer_names.rs"]
+mod layer_names;
 #[path = "editor/level_navigation.rs"]
 mod level_navigation;
 #[path = "editor/level_resize.rs"]

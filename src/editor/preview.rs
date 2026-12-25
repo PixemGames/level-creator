@@ -327,7 +327,7 @@ impl EditorApp {
                     .and_then(|entry| entry["identifier"].as_str())
                     .map_or_else(|| format!("#{value}"), str::to_owned);
                 paint_pick_grid(&painter, grid_rect, grid_scale, color, false);
-                let layer_name = text(layer, "__identifier", "");
+                let layer_name = layer_names::instance(project, layer);
                 let label = if layer_name.is_empty() {
                     label
                 } else {

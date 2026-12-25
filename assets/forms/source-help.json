@@ -113,6 +113,7 @@
     "tilesetTags": "Use tags to organize tilesets into groups.",
     "tags": "Tags are used to freely organize your Enums.",
     "Layer identifier": "An identifier should be UNIQUE (in this context) and can only contain LETTERS, NUMBERS or UNDERSCORES (ie. \"_\").",
+    "Display name": "Optional layer name for the editor. Leave it empty to show the identifier. Hover over a layer to see its identifier.",
     "lName": "An identifier should be UNIQUE (in this context) and can only contain LETTERS, NUMBERS or UNDERSCORES (ie. \"_\").",
     "Documentation": "User defined documentation that will appear near this element to provide help and tips to the level designers.",
     "layerDoc": "User defined documentation that will appear near this element to provide help and tips to the level designers.",

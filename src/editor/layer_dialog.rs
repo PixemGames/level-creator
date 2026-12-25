@@ -131,7 +131,7 @@ impl EditorApp {
             480.,
             |ui| {
                 ui.label(
-                    RichText::new(text(def, "identifier", ""))
+                    RichText::new(layer_names::choice(def, ""))
                         .font(theme::TextRole::StrongBody.font()),
                 );
                 match &mut dialog {

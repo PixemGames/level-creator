@@ -8,6 +8,18 @@ pub(super) const TOOLBAR_ICON_SIZE: f32 = 14.;
 pub(super) const TOOLBAR_GAP: f32 = 2.;
 pub(super) const WORLD_SWITCHER: &str = "world-switcher";
 
+// Snapshot just the fields needed while the sidebar handles project edits.
+struct SidebarLayer {
+    index: usize,
+    uid: i64,
+    identifier: String,
+    display: Option<String>,
+    doc: String,
+    kind: String,
+    color: Option<Color32>,
+    auto: bool,
+}
+
 pub(super) fn has_rule_menu(kind: &str, def: &Value) -> bool {
     kind == "AutoLayer" || !canvas::values(&def["autoRuleGroups"]).is_empty()
 }
@@ -1396,25 +1408,33 @@ impl EditorApp {
                             let l = p.layer(self.selected?, i)?;
                             let uid = l["layerDefUid"].as_i64()?;
                             let d = p.layer_def(uid)?;
-                            Some((
-                                i,
+                            let kind = text(l, "__type", "");
+                            let identifier = text(l, "__identifier", locale::tr(ui, "Layer"));
+                            Some(SidebarLayer {
+                                index: i,
                                 uid,
-                                text(l, "__identifier", locale::tr(ui, "Layer")).to_owned(),
-                                text(l, "__type", "").to_owned(),
-                                d.clone(),
-                            ))
+                                identifier: identifier.to_owned(),
+                                display: layer_names::display_name(d).map(str::to_owned),
+                                doc: text(d, "doc", "").to_owned(),
+                                kind: kind.to_owned(),
+                                color: d["uiColor"].as_str().map(theme::color),
+                                auto: has_rule_menu(kind, d),
+                            })
                         })
                         .collect::<Vec<_>>();
                     let mut visibility_rows = Vec::with_capacity(layers.len());
                     let dismissing_menu = self.layer_context_menu.is_some();
-                    for (index, uid, name, kind, def) in &layers {
-                        let active = self.layer == *index;
+                    for layer in &layers {
+                        let SidebarLayer {
+                            index, uid, auto, ..
+                        } = *layer;
+                        let name = layer.display.as_deref().unwrap_or(&layer.identifier);
+                        let active = self.layer == index;
                         let visible = self
                             .selected
-                            .is_some_and(|key| self.layer_visible(key, *index));
+                            .is_some_and(|key| self.layer_visible(key, index));
                         let alpha = if visible { 1. } else { 0.4 };
-                        let custom = def["uiColor"].as_str().map(theme::color);
-                        let (fill, foreground, rail) = match (custom, active) {
+                        let (fill, foreground, rail) = match (layer.color, active) {
                             (Some(color), true) => {
                                 let luminance = 299 * u32::from(color.r())
                                     + 587 * u32::from(color.g())
@@ -1448,7 +1468,7 @@ impl EditorApp {
                             )
                         });
                         let fade = |color| theme::DARK.lerp_to_gamma(color, alpha);
-                        if active && custom.is_none() {
+                        if active && layer.color.is_none() {
                             let shadow = egui::epaint::Shadow {
                                 offset: [0, 0],
                                 blur: 4,
@@ -1465,7 +1485,7 @@ impl EditorApp {
                             );
                             ui.painter().rect_filled(rail, 0., fade(color));
                         }
-                        if active && custom.is_some() {
+                        if active && layer.color.is_some() {
                             ui.painter().rect_stroke(
                                 row.shrink(1.),
                                 0.,
@@ -1492,7 +1512,7 @@ impl EditorApp {
                         let opacity = ui.opacity();
                         ui.multiply_opacity(alpha);
                         if let Some(shortcut) =
-                            shortcut_layers.iter().take(10).position(|i| i == index)
+                            shortcut_layers.iter().take(10).position(|i| *i == index)
                         {
                             ui.painter().text(
                                 rect.left_center() + egui::vec2(8., 0.),
@@ -1502,7 +1522,7 @@ impl EditorApp {
                                 foreground.gamma_multiply(0.5),
                             );
                         }
-                        let image = match kind.as_str() {
+                        let image = match layer.kind.as_str() {
                             "Entities" => egui::include_image!("../../assets/icons/entity.png"),
                             "IntGrid" => egui::include_image!("../../assets/icons/intGrid.png"),
                             "AutoLayer" => {
@@ -1519,7 +1539,7 @@ impl EditorApp {
                         );
                         let eye =
                             Rect::from_min_max(egui::pos2(row.right() - 28.8, row.top()), row.max);
-                        visibility_rows.push((*index, row, eye));
+                        visibility_rows.push((index, row, eye));
                         let eye_response =
                             ui.interact(eye, ui.id().with(("visible", uid)), Sense::click());
                         if eye_response.hovered() {
@@ -1531,7 +1551,6 @@ impl EditorApp {
                             egui::include_image!("../../assets/icons/hidden.png")
                         })
                         .paint_at(ui, Rect::from_center_size(eye.center(), Vec2::splat(20.8)));
-                        let auto = has_rule_menu(kind, def);
                         let rule_rect = Rect::from_center_size(
                             rect.right_center() - egui::vec2(51.0, 0.0),
                             egui::vec2(43.0, 26.0),
@@ -1539,7 +1558,7 @@ impl EditorApp {
                         let mut controls_left = if auto { rule_rect.left() } else { eye.left() };
                         if self
                             .selected
-                            .is_some_and(|key| self.layer_locked(key, *index))
+                            .is_some_and(|key| self.layer_locked(key, index))
                         {
                             let center = egui::pos2(controls_left - 11., row.center().y);
                             egui::Image::new(egui::include_image!("../../assets/icons/lock.svg"))
@@ -1582,8 +1601,8 @@ impl EditorApp {
                                 Color32::WHITE,
                             );
                             if r.clicked() && !mac_context {
-                                self.switch_layer(*index);
-                                self.definition_uid = Some(*uid);
+                                self.switch_layer(index);
+                                self.definition_uid = Some(uid);
                                 self.show_panel(Some(Panel::Rules));
                             }
                             menu_response = menu_response.union(r);
@@ -1594,18 +1613,18 @@ impl EditorApp {
                                 eye.contains(pos) || (auto && rule_rect.contains(pos))
                             })
                         {
-                            self.switch_layer(*index);
+                            self.switch_layer(index);
                         }
                         ui.set_opacity(opacity);
                         if response.hovered() {
-                            let doc = text(def, "doc", "");
-                            if elided && !doc.is_empty() && doc != name {
-                                response.detail_tooltip(format!("{name}\n{doc}"));
-                            } else {
-                                response.detail_tooltip(if elided { name } else { doc });
-                            }
+                            response.detail_tooltip(layer_names::tooltip(
+                                name,
+                                &layer.identifier,
+                                &layer.doc,
+                                elided,
+                            ));
                         }
-                        self.layer_context_menu(&menu_response, *index, *uid, auto, mac_context);
+                        self.layer_context_menu(&menu_response, index, uid, auto, mac_context);
                         ui.add_space(1.);
                     }
                     if !dismissing_menu {
@@ -3841,6 +3860,11 @@ mod tests {
 
     #[test]
     fn sidebar_layer_names_fit_before_controls_and_preserve_documentation() {
+        check_layer_caption_and_hover(None);
+        check_layer_caption_and_hover(Some("前景"));
+    }
+
+    fn check_layer_caption_and_hover(display: Option<&str>) {
         let name = "Northern_Harbor_Long_Waterfall_Entrance_Background";
         let doc = "Only the northern shore uses this layer.";
         let (mut project, generated, _) = generated_layer_project();
@@ -3852,6 +3876,9 @@ mod tests {
                 }),
             )
             .unwrap();
+        if let Some(display) = display {
+            layer_names::set_display_name(&mut project, generated, display).unwrap();
+        }
         let mut app = EditorApp::empty();
         app.set_project(project);
         let ctx = egui::Context::default();
@@ -3863,12 +3890,13 @@ mod tests {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+                egui::Shape::Text(t) if t.galley.text() == display.unwrap_or(name) => Some(t),
                 _ => None,
             })
             .expect("layer caption");
         let bounds = Rect::from_min_size(caption.pos, caption.galley.size());
-        assert!(caption.galley.elided && bounds.right() <= SIDEBAR_WIDTH - 72.5);
+        assert_eq!(caption.galley.elided, display.is_none());
+        assert!(bounds.right() <= SIDEBAR_WIDTH - 72.5);
         app_frame(
             &mut app,
             &ctx,
@@ -3876,7 +3904,10 @@ mod tests {
         );
         app_frame(&mut app, &ctx, vec![]);
         let hovered = app_frame(&mut app, &ctx, vec![]);
-        let full = format!("{name}\n{doc}");
+        let full = match display {
+            Some(display) => format!("{display}\n{name}\n{doc}"),
+            None => format!("{name}\n{doc}"),
+        };
         assert!(
             hovered
                 .shapes

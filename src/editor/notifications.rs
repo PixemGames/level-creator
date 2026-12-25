@@ -5,6 +5,7 @@ use std::time::Duration;
 pub(super) const SAVED_PROJECT_TITLE: &str = "Saved project";
 
 pub(super) fn layer_notification(
+    project: &Project,
     layer: &Value,
 ) -> (String, Option<egui::ImageSource<'static>>, Instant) {
     let icon = match layer["__type"].as_str() {
@@ -14,7 +15,7 @@ pub(super) fn layer_notification(
         _ => egui::include_image!("../../assets/icons/tile.png"),
     };
     (
-        text(layer, "__identifier", "").to_owned(),
+        layer_names::instance(project, layer).to_owned(),
         Some(icon),
         Instant::now(),
     )

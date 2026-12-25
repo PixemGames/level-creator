@@ -363,10 +363,18 @@ impl EditorApp {
                     );
                 });
                 ui.add_space(9.);
-                for (key, label) in [("identifier", "Layer identifier"), ("doc", "Documentation")] {
+                for (key, label) in [
+                    ("identifier", "Layer identifier"),
+                    ("displayName", "Display name"),
+                    ("doc", "Documentation"),
+                ] {
                     layer_row(ui, label, |ui| {
-                        if let Some(value) =
-                            form_text_input(ui, key, text(def, key, ""), ui.available_width())
+                        let current = if key == "displayName" {
+                            layer_names::display_name(def).unwrap_or_default()
+                        } else {
+                            text(def, key, "")
+                        };
+                        if let Some(value) = form_text_input(ui, key, current, ui.available_width())
                         {
                             patch[key] = json!(value);
                         }
@@ -643,7 +651,7 @@ impl EditorApp {
             layer_row(ui, "Auto-Layer source", |ui| {
                 ui.vertical(|ui| {
                     let placeholder = locale::tr(ui, "-- Select an IntGrid layer --");
-                    let mut candidates = vec![(None, placeholder)];
+                    let mut candidates = vec![(None, std::borrow::Cow::Borrowed(placeholder))];
                     candidates.extend(
                         layers
                             .iter()
@@ -651,13 +659,15 @@ impl EditorApp {
                             .filter_map(|layer| {
                                 Some((
                                     Some(layer["uid"].as_i64()?),
-                                    text(layer, "identifier", locale::tr(ui, "Layer")),
+                                    layer_names::choice(layer, locale::tr(ui, "Layer")),
                                 ))
                             }),
                     );
                     let current = candidates.iter().position(|(id, _)| *id == source);
-                    let options: Vec<_> =
-                        candidates.iter().map(|(_, label)| (*label, None)).collect();
+                    let options: Vec<_> = candidates
+                        .iter()
+                        .map(|(_, label)| (label.as_ref(), None))
+                        .collect();
                     let title = current.map_or(placeholder, |index| options[index].0);
                     if let Some(index) = source_controls::form_select(
                         ui,
@@ -852,7 +862,7 @@ fn auto_layer_blockers(
                 .collect()
         });
     let placeholder = locale::tr(ui, "-- Add a layer --");
-    let mut candidates = vec![(None, placeholder)];
+    let mut candidates = vec![(None, std::borrow::Cow::Borrowed(placeholder))];
     candidates.extend(layers.iter().filter_map(|layer| {
         let other = layer["uid"].as_i64()?;
         (other != uid
@@ -861,11 +871,14 @@ fn auto_layer_blockers(
         .then(|| {
             (
                 Some(other),
-                text(layer, "identifier", locale::tr(ui, "Layer")),
+                layer_names::choice(layer, locale::tr(ui, "Layer")),
             )
         })
     }));
-    let options: Vec<_> = candidates.iter().map(|(_, label)| (*label, None)).collect();
+    let options: Vec<_> = candidates
+        .iter()
+        .map(|(_, label)| (label.as_ref(), None))
+        .collect();
     let add = source_controls::form_select(
         ui,
         ("auto-blocker", uid),
@@ -900,7 +913,7 @@ fn auto_layer_blockers(
                                 ui.set_min_width(215.);
                                 source_controls::truncated_label(
                                     ui,
-                                    text(layer, "identifier", "Layer"),
+                                    layer_names::choice(layer, "Layer").as_ref(),
                                 )
                             },
                         );

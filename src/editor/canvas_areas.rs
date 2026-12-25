@@ -65,7 +65,7 @@ impl EditorApp {
                     Row::new(text(def, "identifier", ""), Command::CreateArea(index, uid));
                 option.enabled = size == [w, h];
                 option.detail = Some(if option.enabled {
-                    format!("{} · {w} × {h} px", text(layer, "__identifier", ""))
+                    format!("{} · {w} × {h} px", layer_names::instance(project, layer))
                 } else {
                     locale::tr_ctx(ctx, "Selection does not fit this area").into()
                 });

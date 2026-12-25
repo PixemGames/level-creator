@@ -115,6 +115,33 @@ fn layer(app: &EditorApp, uid: i64) -> &Value {
 }
 
 #[test]
+fn layer_display_name_is_optional_and_undoable_without_changing_instances() {
+    let (mut app, ctx, uid) = editor("IntGrid");
+    let before = app.project.as_ref().unwrap().json.clone();
+    let out = frame(&mut app, &ctx, vec![]);
+    let center = label(&out, "Display name").center();
+    let field = egui::pos2(320., center.y);
+    input(&mut app, &ctx, field, "  前景  ");
+    let mut expected = before.clone();
+    let def = expected["defs"]["layers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["uid"] == uid)
+        .unwrap();
+    def["levelEditor"]["displayName"] = json!("前景");
+    assert_eq!(app.project.as_ref().unwrap().json, expected);
+    let out = frame(&mut app, &ctx, vec![]);
+    label(&out, "前景");
+    input(&mut app, &ctx, field, "  ");
+    assert_eq!(app.project.as_ref().unwrap().json, before);
+    assert!(app.history.undo(app.project.as_mut().unwrap()));
+    assert_eq!(app.project.as_ref().unwrap().json, expected);
+    assert!(app.history.undo(app.project.as_mut().unwrap()));
+    assert_eq!(app.project.as_ref().unwrap().json, before);
+}
+
+#[test]
 fn default_tileset_row_opens_the_library_and_reports_bound_tile_size() {
     let (mut app, ctx, uid) = editor("Tiles");
     app.panel = Some(Panel::Layers);
@@ -705,7 +732,14 @@ fn source_layer_general_form_displays_uppercase_sections_and_official_tutorial_l
     let general = label(&out, "GENERAL LAYER SETTINGS");
     let display = label(&out, "DISPLAY OPTIONS");
     let display_offset = display.center().y - general.center().y;
-    assert!((365. ..=371.).contains(&display_offset), "{display_offset}");
+    let name = label(&out, "Display name");
+    let identifier = label(&out, "Layer identifier");
+    let doc = label(&out, "Documentation");
+    assert_eq!(
+        name.center().y - identifier.center().y,
+        doc.center().y - name.center().y
+    );
+    assert!((408. ..=414.).contains(&display_offset), "{display_offset}");
     let before = app.project.as_ref().unwrap().json.clone();
     for (text, url) in [
         (

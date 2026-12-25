@@ -716,14 +716,10 @@ impl EditorApp {
         select_instance: bool,
         stamp_ids: Option<Vec<i32>>,
     ) -> bool {
-        let layer = self
-            .project
-            .as_ref()
-            .unwrap()
-            .layer(key, layer_index)
-            .unwrap();
+        let project = self.project.as_ref().unwrap();
+        let layer = project.layer(key, layer_index).unwrap();
         if self.layer != layer_index {
-            self.quick_notification = Some(notifications::layer_notification(layer));
+            self.quick_notification = Some(notifications::layer_notification(project, layer));
             self.layer = layer_index;
         }
         self.entity_index = None;

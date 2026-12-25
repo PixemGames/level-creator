@@ -938,14 +938,18 @@ impl EditorApp {
                 }
             });
         }
-        let patch = self.source_layer_settings(ui, &def);
-        if changed(&patch) {
+        let mut patch = self.source_layer_settings(ui, &def);
+        let display_name = patch.as_object_mut().unwrap().remove("displayName");
+        if changed(&patch) || display_name.is_some() {
             let rebuild = patch
                 .as_object()
                 .unwrap()
                 .keys()
                 .any(|key| !matches!(key.as_str(), "uiColor" | "guideColor" | "guideOpacity"));
             let operation = |p: &mut Project| {
+                if let Some(name) = display_name.as_ref().and_then(Value::as_str) {
+                    layer_names::set_display_name(p, uid, name)?;
+                }
                 let mut patch = patch.clone();
                 if let Some(grid) = patch["gridSize"].as_i64() {
                     p.change_layer_grid_size(uid, grid as i32)?;

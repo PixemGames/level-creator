@@ -423,14 +423,26 @@ impl EditorApp {
         // Hollow zones are discoverable from inside, but never take a click
         // away from their contents or turn empty space into a delete target.
         hits.extend(interiors);
+        let layer_title = |layer: &Value| {
+            let identifier = text(layer, "__identifier", "");
+            layer["layerDefUid"]
+                .as_i64()
+                .and_then(|uid| project.layer_def(uid))
+                .map_or_else(
+                    || identifier.to_owned(),
+                    |def| layer_names::choice(def, identifier).into_owned(),
+                )
+        };
         let current = project
             .layer(key, self.layer)
-            .map_or("", |l| text(l, "__identifier", ""));
+            .map(layer_title)
+            .unwrap_or_default();
+        let current = current.as_str();
         let destinations = |group: &Value| {
             canvas::values(&project.level(key).unwrap()["layerInstances"])
                 .iter()
                 .filter(|layer| selection_tools::group_writes_layer(group, layer))
-                .map(|layer| text(layer, "__identifier", ""))
+                .map(layer_title)
                 .collect::<Vec<_>>()
                 .join(" + ")
         };
@@ -447,12 +459,9 @@ impl EditorApp {
                     let layer = project.layer(key, hit.layer).unwrap();
                     let name =
                         canvas_status::status_element(ctx, project, layer, hit.cell, hit.element)
-                            .map_or_else(
-                                || text(layer, "__identifier", "").to_owned(),
-                                |info| info.0,
-                            );
+                            .map_or_else(|| layer_title(layer), |info| info.0);
                     let mut item = Row::new(name, Select(i));
-                    let layer_name = text(layer, "__identifier", "");
+                    let layer_name = layer_title(layer);
                     item.detail = Some(match hit.element {
                         Element::Entity(index) => {
                             let entity = &layer["entityInstances"][index];
@@ -530,7 +539,7 @@ impl EditorApp {
                 Element::Grid => {
                     let mut brush = row("Use as brush", Brush)
                         .icon(egui::include_image!("../../assets/icons/pick.svg"));
-                    brush.detail = Some(text(layer, "__identifier", "").to_owned());
+                    brush.detail = Some(layer_title(layer));
                     rows.push(brush);
                     rows.push(row("Select contiguous area", SelectMatching(true)));
                     rows.push(row("Select matching cells", SelectMatching(false)));
@@ -538,11 +547,7 @@ impl EditorApp {
                     if layer["__type"] == "Tiles" && layer["__tilesetDefUid"].is_i64() {
                         rows.push(row("Show in tileset", Atlas));
                     }
-                    rows.push(
-                        row("Clear cell", Clear)
-                            .hint(text(layer, "__identifier", ""))
-                            .danger(),
-                    );
+                    rows.push(row("Clear cell", Clear).hint(current).danger());
                 }
             }
         }
@@ -644,7 +649,7 @@ impl EditorApp {
             let title = locale::format_ctx(
                 ctx,
                 "Layer {name}",
-                &[("name", text(layer, "__identifier", ""))],
+                &[("name", layer_names::instance(project, layer))],
             );
             rows.push(
                 Row::submenu(

@@ -262,11 +262,16 @@ fn search_index(project: &Project) -> Vec<Entry> {
     ] {
         for def in values(&defs[kind]) {
             if let (Some(name), Some(uid)) = (def["identifier"].as_str(), def["uid"].as_i64()) {
+                let display = if panel == Panel::Layers {
+                    layer_names::display_name(def)
+                } else {
+                    None
+                };
                 add(
                     Category::Definition,
-                    name.into(),
+                    display.unwrap_or(name).into(),
                     "",
-                    &[name],
+                    &[name, display.unwrap_or_default()],
                     Destination::Definition(panel, uid),
                 );
             }
@@ -322,12 +327,16 @@ fn search_index(project: &Project) -> Vec<Entry> {
             }
             let layers = values(&level["layerInstances"]);
             for (layer_index, layer) in layers.iter().enumerate() {
-                let layer_name = text(layer, "__identifier", "Layer");
+                let layer_name = layer_names::instance(project, layer);
                 add(
                     Category::Layer,
                     layer_name.into(),
                     level_name,
-                    &[text(layer, "iid", "")],
+                    &[
+                        text(layer, "iid", ""),
+                        text(layer, "__identifier", ""),
+                        layer_name,
+                    ],
                     Destination::Layer(key, layer_index),
                 );
             }
@@ -456,8 +465,9 @@ pub(super) fn related_entities(
         }
         label.push_str(&format!("  ({}, {})", e["__grid"][0], e["__grid"][1]));
         let mut terms = format!(
-            "{context} {label} {iid} {}",
-            text(layer, "__identifier", "")
+            "{context} {label} {iid} {} {}",
+            text(layer, "__identifier", ""),
+            layer_names::instance(project, layer)
         );
         for value in searchable_values(project, &references, &e["fieldInstances"], &definitions) {
             terms.push(' ');
@@ -593,6 +603,21 @@ fn result_labels(
         }
     }
     (layout, context)
+}
+
+fn layer_hint(project: &Project, entry: &Entry) -> Option<String> {
+    let uid = match entry.destination {
+        Destination::Definition(Panel::Layers, uid) => uid,
+        Destination::Layer(key, index) => project.layer(key, index)?["layerDefUid"].as_i64()?,
+        _ => return None,
+    };
+    let def = project.layer_def(uid)?;
+    Some(layer_names::tooltip(
+        layer_names::display_name(def)?,
+        text(def, "identifier", ""),
+        text(def, "doc", ""),
+        false,
+    ))
 }
 
 fn result_row(
@@ -934,6 +959,13 @@ impl EditorApp {
                                 if response.hovered() && moving {
                                     self.search_index = row;
                                     ctx.request_repaint();
+                                }
+                                if response.hovered()
+                                    && let Some(project) = &self.project
+                                    && let Some(hint) =
+                                        layer_hint(project, &index.entries[layout.entry])
+                                {
+                                    response.detail_tooltip(hint);
                                 }
                             }
                             ui.add_space(rows_height - offset(end));
@@ -1290,6 +1322,38 @@ mod tests {
             let has = |term| matching(&results.entries, term, true).next().is_some();
             assert_eq!(has("cedar"), enabled);
             assert_eq!(has("maple"), !enabled);
+        }
+    }
+
+    #[test]
+    fn layer_names_match_both_spellings_and_keep_distinct_destinations() {
+        let mut project = Project::new();
+        let a = project.add_layer("Trees", "Tiles", 16).unwrap();
+        let b = project.add_layer("Flowers", "Tiles", 16).unwrap();
+        for uid in [a, b] {
+            layer_names::set_display_name(&mut project, uid, "前景").unwrap();
+        }
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        let hits = app.search_results("前景");
+        assert_eq!(hits.len(), 4);
+        for (uid, id) in [(a, "Trees"), (b, "Flowers")] {
+            let rows = app.search_results(&id.to_lowercase());
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(
+                |e| matches!(e.destination, Destination::Definition(Panel::Layers, u) if u == uid)
+            ));
+            assert!(
+                rows.iter()
+                    .any(|e| matches!(e.destination, Destination::Layer(..)))
+            );
+            for row in rows {
+                assert_eq!(row.title, "前景");
+                assert_eq!(
+                    layer_hint(app.project.as_ref().unwrap(), &row),
+                    Some(format!("前景\n{id}"))
+                );
+            }
         }
     }
 

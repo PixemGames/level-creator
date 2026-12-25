@@ -112,13 +112,16 @@ impl EditorApp {
                         .filter_map(|layer| {
                             let uid = layer["uid"].as_i64()?;
                             (layer["type"] == "Entities" && uid != state.source)
-                                .then(|| (uid, (text(layer, "identifier", fallback), None)))
+                                .then(|| (uid, layer_names::choice(layer, fallback)))
                         })
                         .collect();
                     let current = choices
                         .iter()
                         .position(|(uid, _)| Some(*uid) == state.target);
-                    let options: Vec<_> = choices.iter().map(|(_, option)| *option).collect();
+                    let options: Vec<_> = choices
+                        .iter()
+                        .map(|(_, name)| (name.as_ref(), None))
+                        .collect();
                     let title =
                         current.map_or_else(|| locale::tr(ui, "Pick a layer"), |i| options[i].0);
                     if let Some(index) = source_controls::form_select(
