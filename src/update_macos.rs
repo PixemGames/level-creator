@@ -30,7 +30,7 @@ pub(super) fn private_bundle(home: &Path, version: &str, create: bool) -> Result
             return Err(format!("Invalid update directory: {}", path.display()));
         }
     }
-    Ok(path.join("Level Editor.app"))
+    Ok(path.join("Level Creator.app"))
 }
 
 // Seed the existing replacement/rollback protocol with a copy of the running app.
@@ -39,7 +39,7 @@ pub(super) fn seed(original: &Path, target: &Path) -> Result<()> {
     if !target.try_exists().map_err(|e| e.to_string())? {
         let parent = target.parent().ok_or("Missing update directory")?;
         let temp = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
-        let copy = temp.path().join("Level Editor.app");
+        let copy = temp.path().join("Level Creator.app");
         copy_tree(original, &copy)?;
         validate_root(&copy)?;
         fs::rename(copy, target).map_err(|e| e.to_string())?;
@@ -53,7 +53,7 @@ fn managed(bundle: &Path) -> bool {
     bundle
         .parent()
         .and_then(Path::parent)
-        .is_some_and(|p| p.ends_with("Library/Application Support/level-editor/updates"))
+        .is_some_and(|p| p.ends_with("Library/Application Support/level-creator/updates"))
 }
 
 // A rename preserves both identities. An earlier acknowledgement must not authorize
@@ -73,7 +73,7 @@ fn bundle_id(bundle: &Path) -> std::io::Result<String> {
 }
 
 #[cfg(unix)]
-const CONFIRMATION: &str = ".level-editor-confirmed";
+const CONFIRMATION: &str = ".level-creator-confirmed";
 
 #[cfg(unix)]
 pub(super) fn prepare_confirmation(
@@ -102,7 +102,7 @@ pub(super) fn confirmed(target: &Path) -> Option<PathBuf> {
             .ok()?
             .file_name()
             .to_string_lossy()
-            .starts_with(".level-editor-backup-")
+            .starts_with(".level-creator-backup-")
         {
             #[cfg(unix)]
             if fs::read_to_string(target.parent()?.join(CONFIRMATION)).ok()?
@@ -151,7 +151,7 @@ fn verify_signature(original: &Path, candidate: &Path) -> Result<()> {
         .status()
         .map_err(|e| e.to_string())?;
     if !info.status.success() || !status.success() {
-        return Err("Cannot verify Level Editor update signature".into());
+        return Err("Cannot verify Level Creator update signature".into());
     }
     Ok(())
 }
@@ -170,7 +170,7 @@ pub(super) fn verify_update(original: &Path, candidate: &Path, current: &str) ->
         || !next.pre.is_empty()
         || next <= Version::parse(current).map_err(|e| e.to_string())?
     {
-        return Err("Expected a newer stable Level Editor release".into());
+        return Err("Expected a newer stable Level Creator release".into());
     }
     Ok(())
 }
@@ -211,10 +211,10 @@ pub(super) fn forward_launch(args: &[std::ffi::OsString]) {
         return;
     };
     if let Err(reason) = verify_update(&original, &target, env!("CARGO_PKG_VERSION")) {
-        eprintln!("Using the original Level Editor: {reason}");
+        eprintln!("Using the original Level Creator: {reason}");
         return;
     }
     // Preserve Finder's process and any project path, including non-UTF8 arguments.
     let error = Command::new(exe).args(args).exec();
-    eprintln!("Using the original Level Editor: {error}");
+    eprintln!("Using the original Level Creator: {error}");
 }

@@ -22,7 +22,7 @@ struct Client {
 
 impl Client {
     fn start(path: &Path) -> Self {
-        Self::start_with_binary(path, Path::new(env!("CARGO_BIN_EXE_level-editor")))
+        Self::start_with_binary(path, Path::new(env!("CARGO_BIN_EXE_level-creator")))
     }
 
     fn start_with_binary(path: &Path, binary: &Path) -> Self {
@@ -64,7 +64,7 @@ impl Client {
         let response = self
             .output
             .recv_timeout(TIMEOUT)
-            .expect("LevelEditor MCP should return a response over stdout");
+            .expect("Level Creator MCP should return a response over stdout");
         serde_json::from_str(&response).unwrap_or_else(|_| panic!("Invalid MCP line: {response}"))
     }
 
@@ -155,7 +155,7 @@ fn editor_bridge_forwards_each_reply_before_the_next_request() {
     fs::create_dir(dir.path().join("mcp")).unwrap();
     let listener = UnixListener::bind(dir.path().join("mcp/editor.sock")).unwrap();
     let mut client = Client::spawn(
-        Command::new(env!("CARGO_BIN_EXE_level-editor"))
+        Command::new(env!("CARGO_BIN_EXE_level-creator"))
             .arg("--mcp-editor")
             .env("LDTK_CONFIG_DIR", dir.path()),
     );
@@ -617,9 +617,9 @@ fn benchmark_layer_response(kind: &str) {
     let args = json!({"level_iid":level_iid,"layer_iid":layer["iid"]});
     let layer = project.layer(key, 0).unwrap();
     fs::write(&path, serde_json::to_vec(&project.json).unwrap()).unwrap();
-    let binary = std::env::var_os("LEVEL_EDITOR_MCP_BENCH_BIN")
+    let binary = std::env::var_os("LEVEL_CREATOR_MCP_BENCH_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_level-editor")));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_level-creator")));
     let mut client = Client::start_with_binary(&path, &binary);
     client.initialize(PROTOCOL);
     client.initialized();
@@ -691,9 +691,9 @@ fn benchmark_mcp_save(external: bool, other_levels: usize) {
         fs::write(&path, serde_json::to_vec(&project.json).unwrap()).unwrap();
     }
 
-    let binary = std::env::var_os("LEVEL_EDITOR_MCP_BENCH_BIN")
+    let binary = std::env::var_os("LEVEL_CREATOR_MCP_BENCH_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_level-editor")));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_level-creator")));
     let mut client = Client::start_with_binary(&path, &binary);
     client.initialize(PROTOCOL);
     client.initialized();
@@ -807,9 +807,9 @@ fn benchmark_large_mcp_level_listing() {
         .collect::<Vec<_>>()
         .into();
     fs::write(&path, serde_json::to_vec(&project.json).unwrap()).unwrap();
-    let binary = std::env::var_os("LEVEL_EDITOR_MCP_BENCH_BIN")
+    let binary = std::env::var_os("LEVEL_CREATOR_MCP_BENCH_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_level-editor")));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_level-creator")));
     let mut client = Client::start_with_binary(&path, &binary);
     client.initialize(PROTOCOL);
     client.initialized();
@@ -862,7 +862,7 @@ fn negotiates_mcp_and_discover_tools_without_a_window() {
     );
     let initialize = client.initialize("2099-01-01");
     assert_eq!(initialize["protocolVersion"], PROTOCOL);
-    assert_eq!(initialize["serverInfo"]["name"], "level-editor");
+    assert_eq!(initialize["serverInfo"]["name"], "level-creator");
     assert!(initialize["capabilities"]["tools"].is_object());
     client.send(json!({"jsonrpc":"2.0","id":"ping-1","method":"ping"}));
     assert_eq!(client.receive()["id"], "ping-1");

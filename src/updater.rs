@@ -25,20 +25,21 @@ pub fn apply_update_cli() -> Option<Result<()>> {
     installer::apply_update_cli()
 }
 
-pub const RELEASES_URL: &str = "https://github.com/PixemGames/level-editor/releases";
-const API: &str = "https://api.github.com/repos/PixemGames/level-editor/releases/latest";
-const ASSETS: &str = "https://api.github.com/repos/PixemGames/level-editor/releases/assets/";
-const MANIFEST: &str = "level-editor-updates.json";
+pub const RELEASES_URL: &str = "https://github.com/PixemGames/level-creator/releases";
+const API: &str = "https://api.github.com/repos/PixemGames/level-creator/releases/latest";
+const ASSETS: &str = "https://api.github.com/repos/PixemGames/level-creator/releases/assets/";
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 4 * 1024 * 1024 * 1024;
-const PRODUCT: &str = "level-editor";
+const PRODUCT: &str = env!("CARGO_PKG_NAME");
+const PREVIOUS_PRODUCT: &str = "level-editor";
 const LEGACY_PRODUCT: &str = concat!("ldtk", "-rs");
 const LEGACY_BUNDLE_NAME: &str = concat!("LDtk", " Rust.app");
-const UPDATE_DIR_PREFIX: &str = "level-editor-update-";
+const PRODUCTS: &[&str] = &[PRODUCT, PREVIOUS_PRODUCT, LEGACY_PRODUCT];
+const UPDATE_DIR_PREFIX: &str = "level-creator-update-";
 const BUNDLE_NAMES: &[&str] = if cfg!(target_os = "macos") {
-    &["Level Editor.app", LEGACY_BUNDLE_NAME]
+    &["Level Creator.app", "Level Editor.app", LEGACY_BUNDLE_NAME]
 } else {
-    &[PRODUCT, LEGACY_PRODUCT]
+    PRODUCTS
 };
 type Result<T> = std::result::Result<T, String>;
 
@@ -462,8 +463,11 @@ fn check_release(feed: &Feed, current: &str, cancel: &AtomicBool) -> Result<Opti
     let assets = value["assets"]
         .as_array()
         .ok_or("Release has no Rust update assets")?;
-    let asset = |name: &str| -> Result<&Value> {
-        assets.iter().find(|a|a["name"]==name).ok_or_else(||format!("This release is missing {name}. Open Releases or try again after the build finishes."))
+    let asset = |name: &str| assets.iter().find(|a| a["name"] == name);
+    let missing = |name: &str| {
+        format!(
+            "This release is missing {name}. Open Releases or try again after the build finishes."
+        )
     };
     let url = |asset: &Value| -> Result<String> {
         let url = asset["url"]
@@ -474,18 +478,21 @@ fn check_release(feed: &Feed, current: &str, cancel: &AtomicBool) -> Result<Opti
         }
         Ok(url.into())
     };
-    let manifest_asset = asset(MANIFEST)
-        .or_else(|missing| asset(&format!("{LEGACY_PRODUCT}-updates.json")).or(Err(missing)))?;
+    let manifest_asset = PRODUCTS
+        .iter()
+        .find_map(|product| asset(&format!("{product}-updates.json")))
+        .ok_or_else(|| missing(&format!("{PRODUCT}-updates.json")))?;
     let manifest = http.json(&url(manifest_asset)?, true, cancel)?;
     if manifest["version"].as_str() != Some(version.to_string().as_str()) {
         return Err("Update manifest version does not match the release tag".into());
     }
     let target = target().ok_or("No Rust update package is available for this OS/architecture")?;
     let selected = &manifest["targets"][target];
-    let expected = format!("level-editor-v{version}-{target}.zip");
-    let legacy = format!("{LEGACY_PRODUCT}-v{version}-{target}.zip");
     let name = selected["asset"].as_str().unwrap_or_default();
-    if name != expected && name != legacy {
+    if !PRODUCTS
+        .iter()
+        .any(|product| name == format!("{product}-v{version}-{target}.zip"))
+    {
         return Err(format!(
             "No compatible Rust package for {target} in this release"
         ));
@@ -499,7 +506,7 @@ fn check_release(feed: &Feed, current: &str, cancel: &AtomicBool) -> Result<Opti
         .as_u64()
         .filter(|&n| n > 0 && n <= MAX_DOWNLOAD)
         .ok_or("Update manifest has an invalid archive size")?;
-    let asset = asset(name)?;
+    let asset = asset(name).ok_or_else(|| missing(name))?;
     if asset["size"].as_u64() != Some(size) {
         return Err("GitHub asset size does not match the update manifest".into());
     }
@@ -531,6 +538,7 @@ fn unique_work() -> Result<TempDir> {
 fn is_update_work_name(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|name| {
         name.starts_with(UPDATE_DIR_PREFIX)
+            || name.starts_with("level-editor-update-")
             || name
                 .strip_prefix(LEGACY_PRODUCT)
                 .is_some_and(|suffix| suffix.starts_with("-update-"))
@@ -707,19 +715,22 @@ fn validate_root(root: &Path) -> Result<&'static str> {
     {
         return Err("Update installation root cannot be a symbolic link".into());
     }
-    let (bytes, product) = match fs::read(marker_path(root, PRODUCT)) {
-        Ok(bytes) => (bytes, PRODUCT),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let bytes = fs::read(marker_path(root, LEGACY_PRODUCT))
-                .map_err(|_| "Install a Level Editor release package before using automatic updates. Download it from the Releases page.".to_owned())?;
-            (bytes, LEGACY_PRODUCT)
+    let mut installed = None;
+    for &product in PRODUCTS {
+        match fs::read(marker_path(root, product)) {
+            Ok(bytes) => {
+                installed = Some((bytes, product));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
         }
-        Err(error) => return Err(error.to_string()),
-    };
+    }
+    let (bytes, product) = installed.ok_or("Install a Level Creator release package before using automatic updates. Download it from the Releases page.")?;
     let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "Invalid Level Editor installation marker".to_owned())?;
+        .map_err(|_| "Invalid Level Creator installation marker".to_owned())?;
     if value["product"] != product || value["layout"] != 1 || !executable(root, product).is_file() {
-        return Err("Invalid Level Editor installation layout".into());
+        return Err("Invalid Level Creator installation layout".into());
     }
     Ok(product)
 }
@@ -801,14 +812,14 @@ mod tests {
     use std::{collections::HashMap, io::Cursor, net::TcpListener, sync::Mutex};
 
     #[test]
-    fn release_urls_match_the_transferred_repository() {
+    fn release_urls_match_the_level_creator_repository() {
         let feed = Feed::github();
-        let base = "https://api.github.com/repos/PixemGames/level-editor/releases";
+        let base = "https://api.github.com/repos/PixemGames/level-creator/releases";
         assert_eq!(feed.latest, format!("{base}/latest"));
         assert_eq!(feed.assets, format!("{base}/assets/"));
         assert_eq!(
             RELEASES_URL,
-            "https://github.com/PixemGames/level-editor/releases"
+            "https://github.com/PixemGames/level-creator/releases"
         );
     }
     #[derive(Clone)]
@@ -945,10 +956,11 @@ mod tests {
     }
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_updates_accept_both_bundle_names_in_separate_archives() {
+    fn macos_updates_accept_current_and_older_bundle_names_in_separate_archives() {
         let cancel = AtomicBool::new(false);
         for (name, product) in [
-            ("Level Editor.app", PRODUCT),
+            ("Level Creator.app", PRODUCT),
+            ("Level Editor.app", PREVIOUS_PRODUCT),
             (LEGACY_BUNDLE_NAME, LEGACY_PRODUCT),
         ] {
             let directory = tempfile::tempdir().unwrap();
@@ -985,16 +997,16 @@ mod tests {
         server.json("/latest",json!({"tag_name":format!("v{version}"),"draft":false,"prerelease":false,"html_url":format!("{RELEASES_URL}/tag/v{version}"),"body":"Fixture Rust release","assets":[{"name":manifest,"url":format!("{}/assets/manifest",server.base)},{"name":name,"url":format!("{}/assets/package",server.base),"size":bytes.len()}]}));
     }
     #[test]
-    fn checks_and_stages_a_release_with_only_level_editor_asset_names() {
+    fn checks_and_stages_a_release_with_only_level_creator_asset_names() {
         let server = Server::new();
-        publish_with_prefix(&server, &archive(), "1.1.0", "level-editor");
+        publish_with_prefix(&server, &archive(), "1.1.0", "level-creator");
         let cancel = AtomicBool::new(false);
         let release = check_release(&server.feed(), "0.1.0", &cancel)
             .unwrap()
             .unwrap();
         assert_eq!(
             release.asset,
-            format!("level-editor-v1.1.0-{}.zip", target().unwrap())
+            format!("level-creator-v1.1.0-{}.zip", target().unwrap())
         );
         let prepared = stage_release(&server.feed(), &release, &cancel, |_, _| {}).unwrap();
         assert_eq!(
@@ -1003,9 +1015,23 @@ mod tests {
         );
     }
     #[test]
+    fn recognizes_previous_level_editor_release_and_installation() {
+        let server = Server::new();
+        let bytes = archive_with_root(BUNDLE_NAMES[1], PREVIOUS_PRODUCT);
+        publish_with_prefix(&server, &bytes, "0.3.6", PREVIOUS_PRODUCT);
+        let cancel = AtomicBool::new(false);
+        let release = check_release(&server.feed(), "0.3.5", &cancel)
+            .unwrap()
+            .unwrap();
+        let prepared = stage_release(&server.feed(), &release, &cancel, |_, _| {}).unwrap();
+        assert_eq!(validate_root(&prepared.root).unwrap(), PREVIOUS_PRODUCT);
+        assert!(executable(&prepared.root, PREVIOUS_PRODUCT).is_file());
+    }
+
+    #[test]
     fn legacy_package_check_and_download_use_anonymous_http() {
         let server = Server::new();
-        let bytes = archive_with_root(BUNDLE_NAMES[1], LEGACY_PRODUCT);
+        let bytes = archive_with_root(BUNDLE_NAMES[2], LEGACY_PRODUCT);
         publish(&server, &bytes, "1.1.0");
         let cancel = AtomicBool::new(false);
         let release = check_release(&server.feed(), "0.1.0", &cancel)

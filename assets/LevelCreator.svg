@@ -1,0 +1,134 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Level Creator</title>
+  <desc>A floating gold tile poised to complete a white L-shaped platform above two blue map layers.</desc>
+  <defs>
+    <linearGradient id="rim" x2=".45" y2="1">
+      <stop stop-color="#788da9"/>
+      <stop offset=".42" stop-color="#374363"/>
+      <stop offset="1" stop-color="#222d46"/>
+    </linearGradient>
+    <linearGradient id="base" x1=".32" y1="0" x2=".73" y2="1">
+      <stop stop-color="#33445d"/>
+      <stop offset=".58" stop-color="#101731"/>
+      <stop offset="1" stop-color="#090c1c"/>
+    </linearGradient>
+    <radialGradient id="night">
+      <stop stop-color="#205dff" stop-opacity=".6"/>
+      <stop offset=".95" stop-color="#2553ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="top" x1=".08" y1="0" x2=".82" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".5" stop-color="#f3fbff"/>
+      <stop offset="1" stop-color="#c7e2fe"/>
+    </linearGradient>
+    <linearGradient id="topL" x1=".1" y1="0" x2=".9" y2=".4">
+      <stop stop-color="#a6d3ff"/>
+      <stop offset="1" stop-color="#79a4d4"/>
+    </linearGradient>
+    <linearGradient id="topR" x1="0" y1="0" x2="1" y2=".1">
+      <stop stop-color="#7397c1"/>
+      <stop offset="1" stop-color="#cdeafa"/>
+    </linearGradient>
+    <linearGradient id="amber" x2=".73" y2="1">
+      <stop stop-color="#fff5b6"/>
+      <stop offset=".57" stop-color="#ffcf34"/>
+      <stop offset="1" stop-color="#ffa118"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".85" y2="1">
+      <stop stop-color="#ffab10"/>
+      <stop offset="1" stop-color="#ff5d16"/>
+    </linearGradient>
+    <linearGradient id="lagoon" x2=".4" y2="1">
+      <stop stop-color="#00a4bd"/>
+      <stop offset=".67" stop-color="#0ee5ed"/>
+      <stop offset="1" stop-color="#89fff8"/>
+    </linearGradient>
+    <linearGradient id="waveL" x1=".05" y1=".5" x2="1" y2=".5">
+      <stop stop-color="#009ec6"/>
+      <stop offset="1" stop-color="#095fa7"/>
+    </linearGradient>
+    <linearGradient id="waveR" x1=".01" y1=".5" x2="1" y2=".5">
+      <stop stop-color="#00a8c0"/>
+      <stop offset="1" stop-color="#28efda"/>
+    </linearGradient>
+    <linearGradient id="reef" x2=".4" y2="1">
+      <stop stop-color="#0e2dbe"/>
+      <stop offset=".67" stop-color="#196cff"/>
+      <stop offset="1" stop-color="#3ea4ff"/>
+    </linearGradient>
+    <linearGradient id="reefL" x1=".05" y1=".5" x2="1" y2=".5">
+      <stop stop-color="#2d62eb"/>
+      <stop offset="1" stop-color="#412fbd"/>
+    </linearGradient>
+    <linearGradient id="reefR" x1=".01" y1=".5" x2="1" y2=".5">
+      <stop stop-color="#3357ed"/>
+      <stop offset="1" stop-color="#449fff"/>
+    </linearGradient>
+    <linearGradient id="goldR" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#ff9100"/>
+      <stop offset="1" stop-color="#ffd457"/>
+    </linearGradient>
+    <linearGradient id="cast" x1=".2" y1=".16" x2=".5" y2=".98">
+      <stop stop-color="#010822" stop-opacity=".43"/>
+      <stop offset="1" stop-color="#000d38" stop-opacity=".84"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1=".1" y1=".35" x2=".92" y2=".64">
+      <stop stop-color="#fff" stop-opacity=".32"/>
+      <stop offset=".42" stop-color="#fff" stop-opacity=".1"/>
+      <stop offset=".8" stop-color="#fff" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".13"/>
+    </linearGradient>
+    <linearGradient id="shimmer" x1="0" x2="1" y1="0" y2="0">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".22" stop-color="#fff" stop-opacity=".25"/>
+      <stop offset=".75" stop-color="#fff" stop-opacity=".76"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="aura">
+      <stop stop-color="#ffa637" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#ffa32a" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="tile">
+      <path d="M161 341L494 155Q512 145 530 155L863 341Q881 352 863 363L530 549Q512 559 494 549L161 363Q143 352 161 341Z"/>
+    </clipPath>
+    <filter id="blur" x="-15%" y="-25%" width="130%" height="150%">
+      <feGaussianBlur stdDeviation="27"/>
+    </filter>
+    <path id="plate" d="M362 40H662C792 40 857 51 915 109S984 232 984 362V662C984 792 973 857 915 915S792 984 662 984H362C232 984 167 973 109 915S40 792 40 662V362C40 232 51 167 109 109S232 40 362 40Z"/>
+  </defs>
+  <use xlink:href="#plate" fill="url(#rim)"/>
+  <use xlink:href="#plate" fill="url(#base)" transform="translate(8 8) scale(.984375)"/>
+  <ellipse fill="url(#night)" cx="512" cy="642" rx="480" ry="330"/>
+  <ellipse fill="url(#aura)" cx="712" cy="311" rx="258" ry="218"/>
+  <g id="lower-layer" transform="translate(0 265)">
+    <path fill="url(#reefL)" d="M152 352L512 517V622Q503 622 494 617L166 434Q152 426 152 410Z"/>
+    <path fill="url(#reefR)" d="M872 352L512 517V622Q521 622 530 617L858 434Q872 426 872 410Z"/>
+    <g clip-path="url(#tile)">
+      <path fill="url(#reef)" d="M140 144H884V560H140Z"/>
+      <path d="M108 273L512 44L916 273L512 510Z" fill="url(#cast)" filter="url(#blur)"/>
+      <path d="M148 354L494 548Q512 558 530 548L876 354" fill="none" stroke="url(#gloss)" stroke-width="9"/>
+    </g>
+  </g>
+  <g id="middle-layer" transform="translate(0 133)">
+    <path fill="url(#waveL)" d="M152 352L512 517V622Q503 622 494 617L166 434Q152 426 152 410Z"/>
+    <path fill="url(#waveR)" d="M872 352L512 517V622Q521 622 530 617L858 434Q872 426 872 410Z"/>
+    <g clip-path="url(#tile)">
+      <path fill="url(#lagoon)" d="M140 144H884V560H140Z"/>
+      <path d="M115 278L512 48L909 278L512 500Z" fill="url(#cast)" filter="url(#blur)"/>
+      <path d="M148 354L494 548Q512 558 530 548L876 354" fill="none" stroke="url(#gloss)" stroke-width="9"/>
+    </g>
+  </g>
+  <g id="platform">
+    <path fill="url(#topR)" d="M646 227V294L411 425V316Z"/>
+    <path fill="url(#topL)" d="M152 352L512 517V622Q503 622 494 617L166 434Q152 426 152 410Z"/>
+    <path fill="url(#topR)" d="M646 477L512 517V622Q521 622 530 617L632 560Q646 552 646 536Z"/>
+    <path fill="url(#top)" d="M161 341L494 155Q512 145 530 155L637 215Q655 226 637 237L446 344Q432 352 446 360L637 467Q655 478 637 489L530 549Q512 559 494 549L161 363Q143 352 161 341Z"/>
+    <path d="M155 355L494 545Q512 555 530 545L644 482" stroke="url(#shimmer)" stroke-width="7" fill="none"/>
+  </g>
+  <g id="floating-tile" transform="translate(712 311) scale(.89) translate(-696 -331)">
+    <path fill="url(#gold)" d="M519 331L696 405V505Q687 505 678 500L533 419Q519 411 519 395Z"/>
+    <path fill="url(#goldR)" d="M873 331L696 405V505Q705 505 714 500L859 419Q873 411 873 395Z"/>
+    <path fill="url(#amber)" d="M528 320L678 236Q696 226 714 236L864 320Q882 331 864 342L714 426Q696 436 678 426L528 342Q510 331 528 320Z"/>
+    <path d="M525 336L678 422Q696 432 714 422L867 336" stroke="url(#shimmer)" stroke-opacity=".85" stroke-width="6" fill="none"/>
+  </g>
+</svg>

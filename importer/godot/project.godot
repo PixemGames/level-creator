@@ -1,7 +1,7 @@
 config_version=5
 
 [application]
-config/name="LevelEditor Godot Importer"
+config/name="Level Creator Godot Importer"
 run/main_scene="res://demo.tscn"
 config/features=PackedStringArray("4.8", "GL Compatibility")
 

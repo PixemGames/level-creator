@@ -2033,13 +2033,13 @@ pub(in crate::app) enum TilesetChoice {
 }
 
 pub(super) const EMBEDDED_ICONS_LABEL: &str = if MAC_APP_STORE {
-    "⚙ Level Editor icons"
+    "⚙ Level Creator icons"
 } else {
     "⚙ Internal icons"
 };
 
 pub(super) const EMBEDDED_TILESETS_LABEL: &str = if MAC_APP_STORE {
-    "Integrated Level Editor tilesets"
+    "Integrated Level Creator tilesets"
 } else {
     "Integrated LDtk tilesets"
 };

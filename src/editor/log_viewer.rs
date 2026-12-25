@@ -343,7 +343,7 @@ pub(super) fn show(ctx: &egui::Context, settings_layer: egui::LayerId) {
     let Some(state) = ctx.data(|data| data.get_temp::<Shared>(id())) else {
         return;
     };
-    let modal = project_dialogs::show_dialog(ctx, id(), "LDtk logs", 940., |ui| {
+    let modal = project_dialogs::show_dialog(ctx, id(), "Level Creator logs", 940., |ui| {
         state.lock().unwrap_or_else(|e| e.into_inner()).body(ui)
     });
     // The opening click may also bring the settings area to the front.

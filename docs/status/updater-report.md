@@ -1,19 +1,19 @@
 # Native Rust update channel
 
-The standalone editor checks the latest **published stable** release from [PixemGames/level-editor](https://github.com/PixemGames/level-editor/releases). It skips drafts and prereleases.
+The standalone editor checks the latest **published stable** release from [PixemGames/level-creator](https://github.com/PixemGames/level-creator/releases). It skips drafts and prereleases.
 
 The native flow follows the original `App.hx` update entry: background check, available/download notification, progress, ready-to-install notification, unsaved-document guard, then the updating page and restart. `Automatically download updates` consumes the original `autoInstallUpdates` setting; installation always requires the explicit Install action. The Settings Check button also opens the native update dialog. Cancel/check/download, errors and a Releases link remain available.
 
 ## Release contract
 
-New releases publish `level-editor-updates.json`. The updater also recognizes the manifest name used by earlier releases.
+New releases publish `level-creator-updates.json`. The updater also recognizes the manifest name used by earlier releases.
 
 ```json
 {
   "version": "<version>",
   "targets": {
     "aarch64-apple-darwin": {
-      "asset": "level-editor-v<version>-aarch64-apple-darwin.zip",
+      "asset": "level-creator-v<version>-aarch64-apple-darwin.zip",
       "sha256": "64 lowercase hexadecimal characters",
       "size": 123456
     }
@@ -21,7 +21,7 @@ New releases publish `level-editor-updates.json`. The updater also recognizes th
 }
 ```
 
-Other supported target keys are `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`. macOS ZIPs contain `Level Editor.app/`. Windows and Linux ZIPs contain `level-editor/`. A packaged installation contains `{"product":"level-editor","layout":1}` in `Contents/Resources/level-editor-install.json` on macOS or `level-editor-install.json` beside the other platforms' executable. Development/cargo binaries cannot replace their enclosing build directory.
+Other supported target keys are `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`. macOS ZIPs contain `Level Creator.app/`. Windows and Linux ZIPs contain `level-creator/`. A packaged installation contains `{"product":"level-creator","layout":1}` in `Contents/Resources/level-creator-install.json` on macOS or `level-creator-install.json` beside the other platforms' executable. Development/cargo binaries cannot replace their enclosing build directory.
 
 The editor checks and downloads public releases without reading GitHub credentials or sending an Authorization header. It validates asset URLs against the repository’s API path and follows HTTPS redirects to retrieve the manifest and package. If a request fails, users can retry or choose **Open Releases** to download the package manually.
 

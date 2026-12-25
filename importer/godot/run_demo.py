@@ -36,7 +36,7 @@ def main():
     document = json.loads((samples / "Typical_2D_platformer_example.ldtk").read_text(encoding="utf-8"))
     for tileset in document["defs"]["tilesets"]:
         if tileset["embedAtlas"] == "LdtkIcons":
-            # Godot imports textures by path. Use the same atlas as LevelEditor.
+            # Godot imports textures by path. Use the same atlas as Level Creator.
             tileset["relPath"] = "atlas/finalbossblues-icons_full_16.png"
             tileset["embedAtlas"] = None
             source = REPO / "assets/embedAtlas" / Path(tileset["relPath"]).name
@@ -48,7 +48,7 @@ def main():
     write_if_changed(PROJECT / "project.godot", '''config_version=5
 
 [application]
-config/name="LevelEditor - LDtk Platformer Preview"
+config/name="Level Creator - LDtk Platformer Preview"
 run/main_scene="res://demo.tscn"
 config/features=PackedStringArray("4.8", "GL Compatibility")
 

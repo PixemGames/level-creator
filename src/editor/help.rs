@@ -560,7 +560,7 @@ impl EditorApp {
                         (&format!("{ctrl} S"), "Save project"),
                         (&format!("{ctrl} SHIFT S"), "Save project as..."),
                         (&format!("{ctrl} W"), "Close project"),
-                        (&format!("{ctrl} Q"), "Quit LDtk"),
+                        (&format!("{ctrl} Q"), "Quit Level Creator"),
                         ("G", "Enable/disable the grid"),
                         (single_layer, "Toggle \"Single layer\" mode"),
                         (&format!("{ctrl} A"), "Select all"),
@@ -1150,7 +1150,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir
             .path()
-            .join("Level Editor #test.app/Contents/Resources/assets/changelogImg");
+            .join("Level Creator #test.app/Contents/Resources/assets/changelogImg");
         std::fs::create_dir_all(&root).unwrap();
         let png = include_bytes!("../../assets/icons/intGrid.png");
         let image = root.join("logo#1.png");

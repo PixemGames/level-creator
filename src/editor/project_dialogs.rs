@@ -1412,7 +1412,7 @@ mod tests {
         ctx.style_mut(|style| style.animation_time = 0.);
         frame(app, ctx, vec![]);
         let dialog = frame(app, ctx, vec![]);
-        assert_dialog_header(&dialog, "Project files changed outside LDtk");
+        assert_dialog_header(&dialog, "Project files changed outside Level Creator");
         click(app, ctx, label(&dialog, "Keep my version").center());
     }
 
@@ -1578,7 +1578,7 @@ mod tests {
     #[test]
     fn saving_in_application_directory_waits_for_the_users_choice() {
         let directory = tempfile::tempdir().unwrap();
-        let executable = directory.path().join("level-editor");
+        let executable = directory.path().join("level-creator");
         let path = directory.path().join("Bundled.ldtk");
         let mut project = Project::new();
         project.save(&path).unwrap();
@@ -2454,7 +2454,7 @@ mod tests {
                 .add_level(None, &format!("Level_{index}"), 256, 256)
                 .unwrap();
         }
-        project.path = Some(std::env::temp_dir().join("level-editor-backup-prompt.ldtk"));
+        project.path = Some(std::env::temp_dir().join("level-creator-backup-prompt.ldtk"));
         project.json["backupOnSave"] = json!(false);
         project
     }

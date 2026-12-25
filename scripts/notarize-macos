@@ -13,7 +13,7 @@ bundle=$1
 : "${APPLE_TEAM_ID:?Set APPLE_TEAM_ID in GitHub Actions secrets}"
 : "${APPLE_NOTARY_PASSWORD:?Set APPLE_NOTARY_PASSWORD in GitHub Actions secrets}"
 
-work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/level-editor-notary.XXXXXX")
+work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/level-creator-notary.XXXXXX")
 keychain="$work/signing.keychain-db"
 cleanup() {
     security delete-keychain "$keychain" >/dev/null 2>&1 || true

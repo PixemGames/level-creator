@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
 };
 
-const BUNDLED_CJK: &[u8] = include_bytes!("../../assets/fonts/LevelEditorCJK-Regular.otf");
+const BUNDLED_CJK: &[u8] = include_bytes!("../../assets/fonts/LevelCreatorCJK-Regular.otf");
 const LATIN: [&str; 3] = ["system-ui-regular", "system-ui-bold", "system-ui-light"];
 const CHINESE: [&str; 3] = ["system-cjk-regular", "system-cjk-bold", "system-cjk-light"];
 const BUNDLED_LATIN: [&str; 3] = ["ldtk-regular", "ldtk-bold", "ldtk-light"];

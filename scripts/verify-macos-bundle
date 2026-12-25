@@ -12,8 +12,8 @@ import time
 
 
 bundle = (Path(sys.argv[1]) if len(sys.argv) > 1 else
-          Path(__file__).resolve().parents[1] / "dist/Level Editor.app").resolve()
-executable = str(bundle / "Contents/MacOS/level-editor")
+          Path(__file__).resolve().parents[1] / "dist/Level Creator.app").resolve()
+executable = str(bundle / "Contents/MacOS/level-creator")
 work = Path(tempfile.mkdtemp(prefix="ldtk-bundle-smoke-"))
 samples = work / "examples"
 shutil.copytree(bundle / "Contents/Resources/examples/original", samples)
@@ -44,7 +44,7 @@ def wait_for_project(path):
 
 before = pids()
 if before:
-    raise RuntimeError("Existing Level Editor instance: cannot route the warm-open test safely")
+    raise RuntimeError("Existing Level Creator instance: cannot route the warm-open test safely")
 try:
     subprocess.run(["open", "-n", "-g", "--env", f"LDTK_CONFIG_DIR={profile}",
                     "--stdout", str(work / "stdout.log"),

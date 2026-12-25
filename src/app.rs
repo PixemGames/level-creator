@@ -175,7 +175,7 @@ fn window_title(
         }
         title.push_str("    --    ");
     }
-    title.push_str("Level Editor");
+    title.push_str("Level Creator");
     title
 }
 
@@ -479,7 +479,7 @@ impl EditorApp {
         app_log::event(
             app.settings.path.as_deref(),
             app_log::Level::Info,
-            concat!("Level Editor v", env!("CARGO_PKG_VERSION"), " started"),
+            concat!("Level Creator v", env!("CARGO_PKG_VERSION"), " started"),
         );
         if app.window_placement.maximized || app.settings.bool("startFullScreen") {
             app.startup_window = Some(StartupWindow::NotYetMapped);
@@ -1921,25 +1921,25 @@ mod tests {
     fn preview_154_title_minibar_precedes_the_project_title() {
         assert_eq!(
             window_title(None, false, Some((1, 4))),
-            "▰▱▱▱▱  Level Editor"
+            "▰▱▱▱▱  Level Creator"
         );
-        assert_eq!(window_title(None, false, None), "Level Editor");
+        assert_eq!(window_title(None, false, None), "Level Creator");
         assert_eq!(
             window_title(None, false, Some((9, 4))),
-            "▰▰▰▰▰  Level Editor"
+            "▰▰▰▰▰  Level Creator"
         );
         assert_eq!(
             window_title(None, false, Some((0, 0))),
-            "▰▰▰▰▰  Level Editor"
+            "▰▰▰▰▰  Level Creator"
         );
         let project = Some((Path::new("maps/冒险.ldtk"), Some("Town")));
         assert_eq!(
             window_title(project, true, Some((2, 5))),
-            "▰▰▱▱▱  冒险 [UNSAVED]  @ Town    --    Level Editor"
+            "▰▰▱▱▱  冒险 [UNSAVED]  @ Town    --    Level Creator"
         );
         assert_eq!(
             window_title(project, false, None),
-            "冒险  @ Town    --    Level Editor"
+            "冒险  @ Town    --    Level Creator"
         );
     }
 
@@ -1964,16 +1964,16 @@ mod tests {
             .collect::<Vec<_>>()
         };
 
-        assert_eq!(titles(&mut app), ["Level Editor"]);
+        assert_eq!(titles(&mut app), ["Level Creator"]);
         assert!(titles(&mut app).is_empty());
         app.exporting_progress = Some(Arc::new(Mutex::new(Some((2, 10)))));
-        assert_eq!(titles(&mut app), ["▰▱▱▱▱  Level Editor"]);
+        assert_eq!(titles(&mut app), ["▰▱▱▱▱  Level Creator"]);
         *app.exporting_progress.as_ref().unwrap().lock().unwrap() = Some((3, 10));
         assert!(titles(&mut app).is_empty());
         *app.exporting_progress.as_ref().unwrap().lock().unwrap() = Some((4, 10));
-        assert_eq!(titles(&mut app), ["▰▰▱▱▱  Level Editor"]);
+        assert_eq!(titles(&mut app), ["▰▰▱▱▱  Level Creator"]);
         app.exporting_progress = None;
-        assert_eq!(titles(&mut app), ["Level Editor"]);
+        assert_eq!(titles(&mut app), ["Level Creator"]);
     }
 
     #[test]
@@ -1981,8 +1981,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory
             .path()
-            .join("Level Editor.app/Contents/MacOS/level-editor");
-        let resources = directory.path().join("Level Editor.app/Contents/Resources");
+            .join("Level Creator.app/Contents/MacOS/level-creator");
+        let resources = directory
+            .path()
+            .join("Level Creator.app/Contents/Resources");
         let asset = resources.join("assets/CHANGELOG.md");
         let sample = resources.join("examples/original/Entities.ldtk");
         std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
@@ -2003,7 +2005,7 @@ mod tests {
             .unwrap(),
             "bundled example"
         );
-        let portable_executable = directory.path().join("portable/level-editor");
+        let portable_executable = directory.path().join("portable/level-creator");
         let portable_asset = directory
             .path()
             .join("portable/resources/assets/CHANGELOG.md");

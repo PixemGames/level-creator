@@ -1,4 +1,4 @@
-# Level Editor
+# Level Creator
 
 正在进行的全 Rust 原生桌面移植，包含窗口、界面、GPU 画布和编辑核心，无 Electron、WebView、JavaScript 或 Haxe 运行时。
 
@@ -67,13 +67,13 @@ just build -t linux -m release
 
 这些命令使用 `Cargo.lock` 构建当前源码并打印最终路径。Linux 运行时仍需 Vulkan 驱动及 X11/Wayland 运行库。Windows/Linux 的交叉编译与目标系统的 GUI 运行分别验收；本地构建记录见 [构建命令验收](docs/status/build-command.md)。
 
-macOS ZIP 解压后，在 Finder 中双击 `Level Editor.app` 即可打开。Windows 和 Linux ZIP 解压后，从 `level-editor/` 内运行 `level-editor.exe` 或 `level-editor`。单独打包本机 Release 应用可运行：
+macOS ZIP 解压后，在 Finder 中双击 `Level Creator.app` 即可打开。Windows 和 Linux ZIP 解压后，从 `level-creator/` 内运行 `level-creator.exe` 或 `level-creator`。单独打包本机 Release 应用可运行：
 
 ```sh
 scripts/package-macos
 ```
 
-生成 `dist/Level Editor.app`。四平台已通过六场景原生 GUI 和三项 GPU 自动验收，CI 实际使用的虚拟/软件驱动与物理 M6、RTX 2060 验证范围见 [GUI/GPU 记录](docs/status/gui-platform-acceptance.md)。包支持 Finder 打开 .ldtk，并保留原版默认文件关联。
+生成 `dist/Level Creator.app`。四平台已通过六场景原生 GUI 和三项 GPU 自动验收，CI 实际使用的虚拟/软件驱动与物理 M6、RTX 2060 验证范围见 [GUI/GPU 记录](docs/status/gui-platform-acceptance.md)。包支持 Finder 打开 .ldtk，并保留原版默认文件关联。
 
 打包后可运行 `scripts/verify-macos-bundle`，使用独立设置和复制的示例检查含空格/中文路径的冷启动、运行时打开文件与进程复用；结束时关闭本次测试创建的进程。
 
@@ -297,27 +297,27 @@ macOS 上使用此模板时，客户端可在 `.app` 旁的版本文件中声明
 
 在「应用设置（F12）→ 高级选项 → AI 助手（MCP）」勾选「启用 MCP 服务」，点击最右侧的复制图标，将配置粘贴到 AI 客户端。在首页也能复制，所有工程共用同一份配置。复制图标左侧的圆形箭头可重启服务。
 
-托管模式下，客户端通过 `level-editor --mcp-editor` 连接本机编辑器。服务可以在首页启动并列出工具。打开或首次保存工程后，AI 就能读取当前工程的磁盘版本。切换或关闭工程、另存为新路径、重启或关闭服务都会断开已绑定的会话，请提前让 AI 保存修改。客户端重新连接时会使用当前工程。退出编辑器会停止托管服务。
+托管模式下，客户端通过 `level-creator --mcp-editor` 连接本机编辑器。服务可以在首页启动并列出工具。打开或首次保存工程后，AI 就能读取当前工程的磁盘版本。切换或关闭工程、另存为新路径、重启或关闭服务都会断开已绑定的会话，请提前让 AI 保存修改。客户端重新连接时会使用当前工程。退出编辑器会停止托管服务。
 
 在 Codex 中注册托管模式时，将可执行文件替换为实际绝对路径。
 
 ```sh
-codex mcp add level-editor -- "/path/to/level-editor" --mcp-editor
+codex mcp add level-creator -- "/path/to/level-creator" --mcp-editor
 ```
 
 也可独立启动 MCP，固定使用一个本地 `.ldtk` 工程。独立进程由客户端管理，支持在编辑器关闭时工作。
 
 ```sh
-codex mcp add level-editor -- "/path/to/level-editor" --mcp "/path/to/My Game/world.ldtk"
+codex mcp add level-creator -- "/path/to/level-creator" --mcp "/path/to/My Game/world.ldtk"
 ```
 
-macOS 应用包中的可执行文件是 `/Applications/Level Editor.app/Contents/MacOS/level-editor`，Windows 使用发布包里的 `level-editor.exe`。其他 MCP 客户端可使用以下托管模式的 stdio 配置。
+macOS 应用包中的可执行文件是 `/Applications/Level Creator.app/Contents/MacOS/level-creator`，Windows 使用发布包里的 `level-creator.exe`。其他 MCP 客户端可使用以下托管模式的 stdio 配置。
 
 ```json
 {
   "mcpServers": {
-    "level-editor": {
-      "command": "/path/to/level-editor",
+    "level-creator": {
+      "command": "/path/to/level-creator",
       "args": ["--mcp-editor"]
     }
   }
@@ -435,23 +435,23 @@ scripts/cargo run --release --example native_smoke -- examples/topdown/Typical_T
 
 ## 发布与更新
 
-源码和 Rust 发布源为 [PixemGames/level-editor](https://github.com/PixemGames/level-editor)。更新从该仓库的 Releases 获取匹配系统和架构的 Rust 包，下载后验证大小及 SHA-256。安装前处理未保存修改，更新助手负责替换、重启和失败回滚。开发目录中的 `cargo run` 不允许原地替换。
+源码和 Rust 发布源为 [PixemGames/level-creator](https://github.com/PixemGames/level-creator)。更新从该仓库的 Releases 获取匹配系统和架构的 Rust 包，下载后验证大小及 SHA-256。安装前处理未保存修改，更新助手负责替换、重启和失败回滚。开发目录中的 `cargo run` 不允许原地替换。
 
-**仓库迁移后首次更新**　各平台从 `v0.3.1` 起支持从新仓库自动检查更新。`v0.3.0` 及更早版本仍校验旧仓库地址，无法识别迁移后的附件。请从 [Releases](https://github.com/PixemGames/level-editor/releases/latest) 手动下载安装一次最新版，之后可继续使用应用内更新。
+**从 Level Editor 升级**　从 `0.4.0` 起，应用更名为 Level Creator。旧版只识别原仓库或原文件名。首次切换到 Level Creator 时，请从 [Releases](https://github.com/PixemGames/level-creator/releases/latest) 下载 `level-creator-v…` 安装包，完整解压到新目录后启动。今后的版本可在应用内更新。若外部 MCP 客户端仍指向旧程序，请把 `command` 改为新程序路径，其他参数可保留。
 
-**macOS 隔离启动**　通过 Apple 公证后，Finder 仍可能从只读的 `AppTranslocation` 路径启动应用。在此情况下，安装更新时会把可替换的副本放在 `~/Library/Application Support/level-editor/updates/mac-<架构>-<初始版本>/Level Editor.app`。原应用保持不变。更新助手等待新版首帧确认，失败时恢复之前的副本。确认成功后会在应用包旁记录对应副本，避免残留的旧备份阻止下次启动。仍有备份且无法确认当前副本时，继续启动原应用。以后从相同架构和初始版本的隔离入口打开时，会先检查副本的 Developer ID 团队、应用标识、签名和版本，再转发启动并保留工程参数。检查失败时仍可使用原应用。正常安装路径继续原地更新，与隔离启动的副本互相独立。
+**macOS 隔离启动**　通过 Apple 公证后，Finder 仍可能从只读的 `AppTranslocation` 路径启动应用。在此情况下，安装更新时会把可替换的副本放在 `~/Library/Application Support/level-creator/updates/mac-<架构>-<初始版本>/Level Creator.app`。原应用保持不变。更新助手等待新版首帧确认，失败时恢复之前的副本。确认成功后会在应用包旁记录对应副本，避免残留的旧备份阻止下次启动。仍有备份且无法确认当前副本时，继续启动原应用。以后从相同架构和初始版本的隔离入口打开时，会先检查副本的 Developer ID 团队、应用标识、签名和版本，再转发启动并保留工程参数。检查失败时仍可使用原应用。正常安装路径继续原地更新，与隔离启动的副本互相独立。
 
-Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，最多等待 120 秒。若旧版关闭后没有自动重启，再次打开时显示 `Editor did not exit`，请先保存工作并退出编辑器，再从 [Releases](https://github.com/PixemGames/level-editor/releases) 下载含此修复的 Windows 包，完整解压到新目录。旧版会使用自身附带的更新助手，可能需要手动升级这一次。
+Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，最多等待 120 秒。若旧版关闭后没有自动重启，再次打开时显示 `Editor did not exit`，请先保存工作并退出编辑器，再从 [Releases](https://github.com/PixemGames/level-creator/releases) 下载含此修复的 Windows 包，完整解压到新目录。旧版会使用自身附带的更新助手，可能需要手动升级这一次。
 
 检查和下载更新均无需登录 GitHub。若自动更新失败，可稍后重试，或在「检查更新」窗口点击「打开发行页面」，手动下载适用于本机的安装包。
 
 发布前可随时运行 `just check`，包括工作区有未提交改动时。它通过 rustup 同步最新的 stable 工具链，在本机依次检查格式、运行 Clippy（警告即失败）、运行工作区测试和 `native_smoke` 示例测试，再编译 Release 版编辑器。GitHub 四平台构建共用这套检查。
 
-先提交要发布的改动并合入最新的 `origin/main`，确认已配置下文的 macOS 公证凭据，再运行 `just pub`。发布命令会自动运行同一套检查，全部通过后才修改版本、创建发布提交并推送标签。默认版本取源码版本和最新稳定 Release 中较高的版本，将补丁号加一。也可以通过 `just pub 0.2.0` 指定稳定版本。
+先提交要发布的改动并合入最新的 `origin/main`，确认已配置下文的 macOS 公证凭据，再运行 `just pub`。发布命令会自动运行同一套检查，全部通过后才修改版本、创建发布提交并推送标签。默认版本取源码版本和最新稳定 Release 中较高的版本，将补丁号加一。首次以 Level Creator 名义发布时，显式运行 `just pub 0.4.0`，避免自动跳到 `0.4.1`。
 
-标签 `v<版本>` 触发 `Build and release` 工作流。两个 macOS 架构的应用会用 Developer ID 签名、提交 Apple 公证并附上票据。工作流解压最终 ZIP，验证签名和公证后才上传构建产物。四个平台全部通过后，GitHub Releases 发布 `level-editor-v<版本>-<构建目标>.zip` 和自动更新清单 `level-editor-updates.json`。macOS 本地可用 `scripts/package-macos` 生成临时签名的应用，用 `python3 scripts/package-release.py --target aarch64-apple-darwin` 生成对应 ZIP。
+标签 `v<版本>` 触发 `Build and release` 工作流。两个 macOS 架构的应用会用 Developer ID 签名、提交 Apple 公证并附上票据。工作流解压最终 ZIP，验证签名和公证后才上传构建产物。四个平台全部通过后，GitHub Releases 发布 `level-creator-v<版本>-<构建目标>.zip` 和自动更新清单 `level-creator-updates.json`。macOS 本地可用 `scripts/package-macos` 生成临时签名的应用，用 `python3 scripts/package-release.py --target aarch64-apple-darwin` 生成对应 ZIP。
 
-在 [仓库的 Actions Secrets 设置](https://github.com/PixemGames/level-editor/settings/secrets/actions) 创建以下五项。
+在 [仓库的 Actions Secrets 设置](https://github.com/PixemGames/level-creator/settings/secrets/actions) 创建以下五项。
 
 | Secret | 值 |
 | --- | --- |
@@ -465,7 +465,7 @@ Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，
 
 从 v0.1.8 或更早版本升级时，请从 Releases 下载并手动替换一次应用，之后可继续使用应用内更新。MCP 客户端和启动脚本中的旧可执行文件路径也需要改为上文对应平台的新路径。
 
-默认偏好目录为 macOS 的 `~/Library/Application Support/level-editor`、Windows 的 `%APPDATA%\level-editor` 和 Linux 的 `~/.config/level-editor`。新目录还没有设置文件时会读取旧偏好，下次保存设置时写入新目录。`LDTK_CONFIG_DIR` 可指定自定义目录。
+默认偏好目录为 macOS 的 `~/Library/Application Support/level-creator`、Windows 的 `%APPDATA%\level-creator` 和 Linux 的 `~/.config/level-creator`。首次启动时，如果新目录没有 `settings.json`，会先读取同级 `level-editor` 目录的设置，再兼容更早的 LDtk Rust 配置。下次保存时写入新目录，旧文件保留。已设置 `LDTK_CONFIG_DIR` 的用户继续使用指定目录。
 
 按 `F12` 打开应用设置，点击「日志文件」旁的铅笔图标查看本次启动的日志。可切换到其他启动记录、刷新、按级别筛选或搜索。每次启动的所有分卷合并为一个连续列表。「复制日志」复制整次启动的保留内容，筛选时「复制筛选结果」复制所有匹配项。排查更新失败时，可以搜索 `Update` 区分检查、下载、安装和重启阶段。
 
@@ -473,6 +473,6 @@ Windows 更新助手会在确认旧编辑器进程退出后替换安装目录，
 
 编辑器支持带 UTF-8 BOM 的 `settings.json`。如果文件损坏，编辑器会临时使用默认设置并保留原文件。请先备份并修复文件，再重新打开编辑器保存偏好。多个窗口会分别合并各项界面设置和文件选择目录，同一项以最后保存的值为准。
 
-四平台安装包见 [GitHub 最新发布](https://github.com/PixemGames/level-editor/releases/latest)。早期的原生 CI、发布包校验、私有更新源和 ARM macOS 冷/热打开测试见[最终集成记录](docs/status/final-verification.md)。
+四平台安装包见 [GitHub 最新发布](https://github.com/PixemGames/level-creator/releases/latest)。早期的原生 CI、发布包校验、私有更新源和 ARM macOS 冷/热打开测试见[最终集成记录](docs/status/final-verification.md)。
 
 0.1.1 已修复取帧失败时 GPU 上传缓冲累积导致的 Home 高内存。四平台构建、GUI/GPU 与应用包的历史验证结果见 [0.1.1 包验收](docs/status/release-0.1.1-acceptance.json)及 [Home 内存调查](docs/status/home-memory-investigation.md)。

@@ -436,7 +436,7 @@ impl EditorApp {
                 {
                     self.clear_save_progress();
                     self.external_changes = Some(paths);
-                    self.status = "Project files changed outside LDtk".into();
+                    self.status = "Project files changed outside Level Creator".into();
                     self.status_error = true;
                 }
                 Ok(Err(e)) => {
@@ -844,7 +844,7 @@ impl EditorApp {
             project_dialogs::show_dialog(
                 ctx,
                 egui::Id::new("external-file-change"),
-                "Project files changed outside LDtk",
+                "Project files changed outside Level Creator",
                 620.,
                 |ui| {
                     egui::ScrollArea::vertical()

@@ -298,7 +298,7 @@ impl EditorApp {
                 ))
             };
             (
-                heading("Level Editor", 120., -3.6, title_color),
+                heading("Level Creator", 120., -3.6, title_color),
                 heading(env!("CARGO_PKG_VERSION"), 140., -8.4, theme::LIGHT),
             )
         };
@@ -350,7 +350,7 @@ impl EditorApp {
             let import_label = locale::tr(ui, "Import");
             let import_width = 47. + ui.fonts_mut(|fonts| fonts.layout_no_wrap(import_label.into(), import_font, Color32::WHITE).size().x);
             let flexible=(ui.available_width()-import_width-41.-if fullscreen {41.+2.} else {0.}-8.)/3.;
-            if button(ui,flexible,egui::include_image!("../../assets/icons/tutorial.svg"),"Examples",theme::button::GUIDE).action_tooltip(locale::tr(ui, "These examples showcase various functionalities from LDtk editor, including auto-layer rules and entities.")).clicked() { hide = !hide; }
+            if button(ui,flexible,egui::include_image!("../../assets/icons/tutorial.svg"),"Examples",theme::button::GUIDE).action_tooltip(locale::tr(ui, "These examples introduce Level Creator features such as auto-layer rules and entities.")).clicked() { hide = !hide; }
             if button(ui,flexible,egui::include_image!("../../assets/icons/new.svg"),"New",theme::button::PRIMARY).clicked() { action=Some(Action::New); }
             if button(ui,flexible,egui::include_image!("../../assets/icons/open.svg"),"Load",theme::button::PRIMARY).clicked() { action=Some(Action::Browse); }
             let import=button(ui,import_width,egui::include_image!("../../assets/icons/open.svg"),"Import",theme::LIGHT);
@@ -515,7 +515,7 @@ impl EditorApp {
                     ui.painter().text(
                         title.left_center() + egui::vec2(4., 0.),
                         egui::Align2::LEFT_CENTER,
-                        locale::tr(ui, "Example projects to discover LDtk"),
+                        locale::tr(ui, "Explore Level Creator with sample projects"),
                         FontId::proportional(13.333),
                         theme::HELP_TEXT,
                     );
@@ -1035,7 +1035,7 @@ impl EditorApp {
                 &[
                     "Pixem rebuilt LDtk in Rust. The editor ships without Electron.",
                     // Linux x86_64 Release, 77f6ffe vs. preview.53cfd539 on Typical_TopDown_example.
-                    "In our Linux test against LDtk 1.5.4 preview, Level Editor 0.1.10 cut the download from 104 to 37 MiB. On the same map, idle memory (process-tree RSS) fell from 868 to 447 MiB and warm startup to editing from 2.8 to 0.54 s.",
+                    "In our Linux test against LDtk 1.5.4 preview, our 0.1.10 build cut the download from 104 to 37 MiB. On the same map, idle memory (process-tree RSS) fell from 868 to 447 MiB and warm startup to editing from 2.8 to 0.54 s.",
                     "1. Switch between English and Simplified Chinese.",
                     "2. Read and edit levels with an AI assistant via MCP.",
                     "3. Animate water and lava with tile animation templates.",
@@ -1043,7 +1043,7 @@ impl EditorApp {
                 &[
                     (
                         "GitHub repository",
-                        "https://github.com/PixemGames/level-editor",
+                        "https://github.com/PixemGames/level-creator",
                     ),
                     ("Pixem website", "https://pixem.games"),
                 ],
@@ -1349,7 +1349,7 @@ mod tests {
                 home_frame_sized(&mut app, &ctx, screen.size(), vec![]);
                 let output = home_frame_sized(&mut app, &ctx, screen.size(), vec![]);
                 for label in [
-                    "Level Editor",
+                    "Level Creator",
                     "Examples",
                     "Load",
                     "Import",
@@ -1361,7 +1361,7 @@ mod tests {
                 let version = env!("CARGO_PKG_VERSION");
                 let version_rect = text_rect(&output, version);
                 assert!(screen.contains_rect(version_rect));
-                let title = home_text(&output, "Level Editor");
+                let title = home_text(&output, "Level Creator");
                 let number = home_text(&output, version);
                 let title_font = &title.galley.job.sections[0].format.font_id;
                 let version_font = &number.galley.job.sections[0].format.font_id;
@@ -1450,12 +1450,12 @@ mod tests {
         let output = home_frame(&mut app, &ctx, vec![]);
         let examples = text_rect(&output, "Examples");
         let support = text_rect(&output, "Support my work");
-        let title = text_rect(&output, "Level Editor");
+        let title = text_rect(&output, "Level Creator");
         let version = env!("CARGO_PKG_VERSION");
         assert!(title.right() < text_rect(&output, version).left());
         assert!(title.bottom() < examples.top());
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
-            if text.galley.text() == "Level Editor"
+            if text.galley.text() == "Level Creator"
                 && text.galley.job.sections[0].format.font_id.family == egui::FontFamily::Name("heading".into()))));
         if MAC_APP_STORE {
             assert!(text_rect(&output, "Deepnight Games").top() > 810.);
@@ -1490,13 +1490,13 @@ mod tests {
         ));
         assert!(examples.top() > 280. && examples.top() < 345.);
         assert!(support.left() > examples.right() + 400.);
-        text_rect(&output, "Example projects to discover LDtk");
+        text_rect(&output, "Explore Level Creator with sample projects");
         text_rect(&output, "No recent project file");
         text_rect(&output, "No recent folder");
         click(&mut app, &ctx, examples.center());
         assert_eq!(app.settings.ui_state_int("HideSamplesOnHome", None, 0), 1);
         let hidden = home_frame(&mut app, &ctx, vec![]);
-        assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == "Example projects to discover LDtk")));
+        assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == "Explore Level Creator with sample projects")));
     }
 
     #[test]
@@ -2021,7 +2021,7 @@ mod tests {
             for (label, url, hover) in [
                 (
                     github,
-                    "https://github.com/PixemGames/level-editor",
+                    "https://github.com/PixemGames/level-creator",
                     Color32::from_rgb(255, 93, 74),
                 ),
                 (

@@ -83,17 +83,17 @@ def build(platform, mode, target, host, cargo, env, output, parser):
         build_root /= "build/" + platform
         command += ["--target", target + (".2.28" if platform == "linux" else "")]
     env["CARGO_TARGET_DIR"] = str(build_root)
-    command += ["--bin", "level-editor", "--locked"]
+    command += ["--bin", "level-creator", "--locked"]
     if mode == "release":
         command.append("--release")
     subprocess.run(command, cwd=ROOT, env=env, check=True)
 
-    name = "level-editor.exe" if platform == "win" else "level-editor"
+    name = "level-creator.exe" if platform == "win" else "level-creator"
     binary = build_root / (target if target != host else "") / mode / name
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{output.stem}-", dir=output.parent) as folder:
         staging = Path(folder)
-        packaged = staging / ("Level Editor.app" if platform == "mac" else "level-editor")
+        packaged = staging / ("Level Creator.app" if platform == "mac" else "level-creator")
         if platform == "mac":
             subprocess.run(
                 [ROOT / "scripts/package-macos", binary, packaged],

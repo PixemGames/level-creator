@@ -154,7 +154,7 @@ fn forward(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
 
 pub(super) fn connect_stdio(settings: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
     let socket = UnixStream::connect(socket_path(settings)?)
-        .map_err(|err| format!("Enable the MCP server in Level Editor first. {err}"))?;
+        .map_err(|err| format!("Enable the MCP server in Level Creator first. {err}"))?;
     let mut writer = socket.try_clone()?;
     // Reading stdin can block indefinitely. The main thread exits as soon as the editor disconnects.
     thread::Builder::new()
@@ -202,7 +202,7 @@ mod tests {
                 "protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"test","version":"1"}
             }),
         );
-        assert_eq!(init["serverInfo"]["name"], "level-editor");
+        assert_eq!(init["serverInfo"]["name"], "level-creator");
         writeln!(
             client.get_mut(),
             "{}",

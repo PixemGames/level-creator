@@ -188,7 +188,7 @@ impl EditorApp {
                         ui.heading(locale::tr(ui, "Installing update…"));
                         ui.label(locale::tr(
                             ui,
-                            "Level Editor will restart when installation is ready.",
+                            "Level Creator will restart when installation is ready.",
                         ));
                     });
                 });
@@ -213,7 +213,7 @@ impl EditorApp {
             let modal = project_dialogs::show_dialog(
                 ctx,
                 id().with("dialog"),
-                "Level Editor updates",
+                "Level Creator updates",
                 520.,
                 |ui| self.update_dialog_body(ui, &mut dialog, &snapshot, &mut install),
             );
@@ -347,7 +347,7 @@ impl EditorApp {
                     State::Idle => {
                         ui.label(locale::tr(
                             ui,
-                            "Check for a published Level Editor release.",
+                            "Check for a published Level Creator release.",
                         ));
                     }
                     State::Checking => {
@@ -716,7 +716,7 @@ mod tests {
         locale::configure(&ctx, locale::Language::SimplifiedChinese);
         let mut app = EditorApp::empty();
         let shared = state(&ctx);
-        let error = "Install a Level Editor release package before using automatic updates. Download it from the Releases page.";
+        let error = "Install a Level Creator release package before using automatic updates. Download it from the Releases page.";
         {
             let mut dialog = shared.lock().unwrap();
             dialog.updater = Updater::ready_fixture();
@@ -727,7 +727,7 @@ mod tests {
         let output = frame(&mut app, &ctx, vec![]);
         center(
             &output,
-            "请先从发行页面下载并安装 Level Editor 正式版，再使用自动更新。",
+            "请先从发行页面下载并安装 Level Creator 正式版，再使用自动更新。",
         );
         click(&mut app, &ctx, center(&output, "关闭"));
         app.open_updater(&ctx);
@@ -1087,7 +1087,7 @@ mod tests {
         let clicked = click(&mut app, &ctx, center(&output, "打开发行页面"));
         assert!(clicked.platform_output.commands.iter().any(|command| {
             matches!(command, egui::OutputCommand::OpenUrl(url)
-                if url.url == "https://github.com/PixemGames/level-editor/releases")
+                if url.url == "https://github.com/PixemGames/level-creator/releases")
         }));
     }
 }

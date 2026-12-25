@@ -39,14 +39,14 @@ if [ "$preview" = false ]; then
     /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $team" "$entitlements"
 fi
 
-scripts/cargo build --release --bin level-editor --locked --no-default-features --features mac-app-store \
+scripts/cargo build --release --bin level-creator --locked --no-default-features --features mac-app-store \
     --target-dir "$project_dir/target/mac-app-store"
-app="$staging/Level Editor.app"
-scripts/package-macos "$project_dir/target/mac-app-store/release/level-editor" "$app" >/dev/null
+app="$staging/Level Creator.app"
+scripts/package-macos "$project_dir/target/mac-app-store/release/level-creator" "$app" >/dev/null
 plutil -replace CFBundleIdentifier -string "$bundle_id" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$build_number" "$app/Contents/Info.plist"
 plutil -insert ITSAppUsesNonExemptEncryption -bool NO "$app/Contents/Info.plist"
-rm "$app/Contents/Resources/level-editor-install.json"
+rm "$app/Contents/Resources/level-creator-install.json"
 rm -f "$app/Contents/Resources/assets/bitmap_fonts/pixel_berry.png" \
     "$app/Contents/Resources/assets/bitmap_fonts/pixel_berry.xml" \
     "$app/Contents/Resources/assets/embedAtlas/finalbossblues-icons_full_16.png" \
@@ -67,15 +67,15 @@ if [ "$preview" = true ]; then
     codesign --verify --deep --strict "$app"
     output=$(mktemp -d "$project_dir/dist/mac-app-store-preview.XXXXXX")
     mv "$app" "$output/"
-    printf 'Sandbox preview: %s/Level Editor.app\n' "$output"
+    printf 'Sandbox preview: %s/Level Creator.app\n' "$output"
 else
     cp "$profile" "$app/Contents/embedded.provisionprofile"
     codesign --force --sign "$app_signer" --entitlements "$entitlements" "$app"
     codesign --verify --deep --strict "$app"
-    package="$staging/Level-Editor.pkg"
+    package="$staging/Level-Creator.pkg"
     productbuild --sign "$installer_signer" --component "$app" /Applications "$package"
     pkgutil --check-signature "$package"
-    output="$project_dir/dist/Level-Editor-App-Store-$build_number.pkg"
+    output="$project_dir/dist/Level-Creator-App-Store-$build_number.pkg"
     mv -f "$package" "$output"
     printf 'Mac App Store package: %s\n' "$output"
 fi

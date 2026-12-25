@@ -44,7 +44,7 @@ def main():
     LOGS.mkdir(parents=True, exist_ok=True)
     (LOGS / "results.json").unlink(missing_ok=True)
     completed = []
-    with tempfile.TemporaryDirectory(prefix="LevelEditor Godot importer ") as temp:
+    with tempfile.TemporaryDirectory(prefix="Level Creator Godot importer ") as temp:
         for case in ("1.5.4", "1.5.3", "external", "multi-world", "multi-world-override"):
             project = Path(temp) / case
             project.mkdir()

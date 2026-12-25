@@ -1,6 +1,6 @@
-# LevelEditor → Godot
+# Level Creator → Godot
 
-本目录在同一个仓库内独立维护 Godot 导入插件。LevelEditor 保存 `.ldtk`，插件在 Godot 编辑器中将地图导入为可实例化的 `PackedScene`，图块使用 `TileMapLayer`。Godot 游戏不需要运行 Rust 编辑器。
+本目录在同一个仓库内独立维护 Godot 导入插件。Level Creator 保存 `.ldtk`，插件在 Godot 编辑器中将地图导入为可实例化的 `PackedScene`，图块使用 `TileMapLayer`。Godot 游戏不需要运行 Rust 编辑器。
 
 ## 安装到游戏
 
@@ -8,7 +8,7 @@
 
 1. 将这里的 **`addons/ldtk-importer/` 整个文件夹**复制到游戏的 `addons/` 下。目标为 `res://addons/ldtk-importer/plugin.cfg`。Godot 项目根目录是 `project.godot` 所在目录。
 2. 在 Godot 的「项目 → 项目设置 → 插件」启用 **LDTK**。
-3. **每个 `.ldtk` 工程单独使用一个目录**，将图集 PNG、背景图片及需要的外部 `.ldtkl` 一起放入，保持相对路径，例如 `res://maps/forest/world.ldtk`。同一工程内可以有多个关卡；不同工程不要共用生成的 `levels/` 和 `tilesets/` 目录，否则同名资源可能被覆盖。推荐直接在 LevelEditor 中编辑这份地图。
+3. **每个 `.ldtk` 工程单独使用一个目录**，将图集 PNG、背景图片及需要的外部 `.ldtkl` 一起放入，保持相对路径，例如 `res://maps/forest/world.ldtk`。同一工程内可以有多个关卡；不同工程不要共用生成的 `levels/` 和 `tilesets/` 目录，否则同名资源可能被覆盖。推荐直接在 Level Creator 中编辑这份地图。
 4. 等待 Godot 导入完成，将 `.ldtk` 从文件系统面板拖入自己的关卡场景，或通过代码加载：
 
 ```gdscript

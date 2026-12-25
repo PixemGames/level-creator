@@ -544,7 +544,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     let result = eframe::run_native(
-        "LevelEditor runtime verification",
+        "Level Creator runtime verification",
         options,
         Box::new(move |cc| {
             if let Some(state) = &cc.wgpu_render_state {

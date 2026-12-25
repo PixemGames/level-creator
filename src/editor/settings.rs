@@ -139,9 +139,15 @@ impl Settings {
             })
         });
         let appdata = appdata.filter(|_| cfg!(windows));
-        let current = appdata
-            .or(home_config.as_deref())
-            .map(|root| root.join("level-editor/settings.json"));
+        let root = appdata.or(home_config.as_deref());
+        let current = root.map(|root| root.join("level-creator/settings.json"));
+        // Only an absent profile permits falling back further. An unreadable or
+        // malformed one must not silently restore older project trust decisions.
+        if let Some(editor) = root.map(|root| root.join("level-editor/settings.json"))
+            && !matches!(editor.try_exists(), Ok(false))
+        {
+            return Self::load_with_fallback(current, Some(&editor));
+        }
         let home_previous = home_config.as_ref().map(|root| {
             root.join(if mac { PREVIOUS_TITLE } else { PREVIOUS_SLUG })
                 .join("settings.json")
@@ -673,7 +679,56 @@ mod tests {
     }
 
     #[test]
-    fn default_settings_load_the_previous_profile_and_save_under_level_editor() {
+    fn creator_inherits_editor_settings_once_without_changing_the_old_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let config = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support")
+        } else if cfg!(windows) {
+            home.join("AppData")
+        } else {
+            home.join(".config")
+        };
+        let load = || Settings::load_default(Some(home), Some(&config));
+        let editor = config.join("level-editor/settings.json");
+        let creator = config.join("level-creator/settings.json");
+        let legacy = config.join(if cfg!(any(target_os = "macos", windows)) {
+            "LDtk Rust/settings.json"
+        } else {
+            "ldtk-rust/settings.json"
+        });
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, br#"{"language":"en"}"#).unwrap();
+        std::fs::create_dir_all(editor.parent().unwrap()).unwrap();
+        let preferences = json!({
+            "language": "zh-CN", "recentProjects": ["关卡.ldtk"],
+            "projectTrusts": [{"iid":"map","trusted":true}],
+            "playtests": {"map": {"path":"game.exe"}},
+            "windowPlacement":{"maximized":true}, "unknown": [1,2,3]
+        });
+        let bytes = serde_json::to_vec(&preferences).unwrap();
+        std::fs::write(&editor, &bytes).unwrap();
+        let mut settings = load();
+        assert_eq!(settings.path.as_deref(), Some(creator.as_path()));
+        assert!(!creator.exists());
+        assert_eq!(settings.trust_state("map"), Some(true));
+        settings.save().unwrap();
+        assert_eq!(std::fs::read(&editor).unwrap(), bytes);
+        let persisted: Value = serde_json::from_slice(&std::fs::read(&creator).unwrap()).unwrap();
+        for (key, value) in preferences.as_object().unwrap() {
+            assert_eq!(persisted[key], *value);
+        }
+        settings.value["language"] = "system".into();
+        settings.save().unwrap();
+        assert_eq!(load().value["language"], "system");
+        std::fs::write(&creator, b"broken").unwrap();
+        assert!(load().save().is_err());
+        assert_eq!(std::fs::read(&creator).unwrap(), b"broken");
+        assert_eq!(std::fs::read(&editor).unwrap(), bytes);
+    }
+
+    #[test]
+    fn default_settings_load_the_previous_profile_and_save_under_level_creator() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
         let appdata = directory.path().join("appdata");
@@ -689,7 +744,7 @@ mod tests {
         } else {
             concat!("ldtk", "-rust")
         });
-        let current = config.join("level-editor/settings.json");
+        let current = config.join("level-creator/settings.json");
         std::fs::create_dir_all(&previous).unwrap();
         let previous = previous.join("settings.json");
         let original = br#"{"language":"zh-CN","grid":false,"recentProjects":["map.ldtk"],"projectTrusts":[{"iid":"map","trusted":true}]}"#;

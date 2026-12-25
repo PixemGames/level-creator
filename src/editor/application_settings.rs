@@ -233,7 +233,7 @@ impl EditorApp {
             "\"Nearby levels\" tiles rendering distance",
             "nearbyTilesRenderingDist",
         )
-        .max(label_width("Fade LDtk window when not focused", "blurMask"));
+        .max(label_width("Fade window when not focused", "blurMask"));
         let right_width = label_width("World view with mouse wheel", "autoSwitchOnZoom");
         if let Some(version) = update_dialog::settings_update_version(ui.ctx()) {
             if source_controls::colored_button(
@@ -282,7 +282,7 @@ impl EditorApp {
                 row(ui,"Single-layer mode intensity","singleLayerModeIntensity",left_width, |ui| {
                     number_choice(ui,&mut patch,"singleLayerModeIntensity",SINGLE_LAYER_INTENSITIES,single_layer_intensity,SINGLE_LAYER_DEFAULT_PRESET,percent_label);
                 });
-                for (key,label) in [("startFullScreen","Start in fullscreen mode"),("colorBlind","Prefer color-blind colors"),("blurMask","Fade LDtk window when not focused")] {
+                for (key,label) in [("startFullScreen","Start in fullscreen mode"),("colorBlind","Prefer color-blind colors"),("blurMask","Fade window when not focused")] {
                     row(ui,label,key,left_width, |ui| checkbox(ui,&values,&mut patch,key));
                 }
             });
@@ -418,7 +418,7 @@ impl EditorApp {
             ui.spacing_mut().item_spacing.y = 5.;
             ui.horizontal(|ui| {
                 if source_controls::checkbox(ui, &mut enabled, "Enable MCP server")
-                    .action_tooltip(locale::tr(ui, "Accept local AI connections while Level Editor is open. Save AI changes before stopping the server."))
+                    .action_tooltip(locale::tr(ui, "Accept local AI connections while Level Creator is open. Save AI changes before stopping the server."))
                     .changed()
                 {
                     patch["mcpEnabled"] = json!(enabled);
@@ -445,7 +445,7 @@ impl EditorApp {
                     }
                 }
                 if form_icon_button(ui, egui::include_image!("../../assets/icons/copy.svg"), "Copy MCP configuration", true)
-                    .action_tooltip(locale::tr(ui, "Paste this configuration into your AI client once. It follows the project open in Level Editor."))
+                    .action_tooltip(locale::tr(ui, "Paste this configuration into your AI client once. It follows the project open in Level Creator."))
                     .clicked()
                 {
                     self.copy_mcp_configuration(ui.ctx());
@@ -464,7 +464,7 @@ impl EditorApp {
     fn copy_mcp_configuration(&mut self, ctx: &egui::Context) {
         let executable = std::env::current_exe().ok();
         let Some(command) = executable.as_deref().and_then(Path::to_str) else {
-            self.status = "Cannot locate the Level Editor executable.".into();
+            self.status = "Cannot locate the Level Creator executable.".into();
             self.status_error = true;
             return;
         };
@@ -659,7 +659,7 @@ mod tests {
         let config: Value = serde_json::from_str(text).unwrap();
         assert_eq!(
             config,
-            json!({"mcpServers":{"level-editor":{
+            json!({"mcpServers":{"level-creator":{
                 "command":std::env::current_exe().unwrap().to_str().unwrap(),
                 "args":["--mcp-editor"]
             }}})

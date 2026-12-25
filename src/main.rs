@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 const APP_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macos-app-icon.png"));
 #[cfg(not(target_os = "macos"))]
-const APP_ICON: &[u8] = include_bytes!("../assets/LevelEditor.png");
+const APP_ICON: &[u8] = include_bytes!("../assets/LevelCreator.png");
 
 fn main() -> eframe::Result {
     if mcp::handle_cli() {
@@ -38,9 +38,9 @@ fn main() -> eframe::Result {
             .viewport()
             .with_app_id("io.ldtk.rust-port")
             .with_icon(
-                eframe::icon_data::from_png_bytes(APP_ICON).expect("bundled Level Editor icon"),
+                eframe::icon_data::from_png_bytes(APP_ICON).expect("bundled Level Creator icon"),
             )
-            .with_title("Level Editor"),
+            .with_title("Level Creator"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: app::native_gpu_config(settings.bool("useBestGPU")),
         #[cfg(target_os = "macos")]
@@ -48,7 +48,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Level Editor",
+        "Level Creator",
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::EditorApp::new(

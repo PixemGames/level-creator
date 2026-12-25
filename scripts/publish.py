@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a Level Editor release locally or publish it with a Git tag."""
+"""Check a Level Creator release locally or publish it with a Git tag."""
 import argparse
 from pathlib import Path
 import re
@@ -9,7 +9,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 MANIFEST_VERSION = re.compile(r'(?m)^version = "([^"]+)"$')
-LOCK_VERSION = re.compile(r'(?m)^\[\[package\]\]\nname = "level-editor"\nversion = "([^"]+)"$')
+LOCK_VERSION = re.compile(r'(?m)^\[\[package\]\]\nname = "level-creator"\nversion = "([^"]+)"$')
 
 
 def parse_version(version):
@@ -52,7 +52,7 @@ def check_release():
     run("cargo", "+stable", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings")
     run("cargo", "+stable", "test", "--workspace", "--locked", "--no-fail-fast")
     run("cargo", "+stable", "test", "--example", "native_smoke", "capture_tests", "--locked")
-    run("cargo", "+stable", "build", "--release", "--bin", "level-editor", "--locked")
+    run("cargo", "+stable", "build", "--release", "--bin", "level-creator", "--locked")
 
 
 def github_repository(url):
@@ -75,7 +75,7 @@ def publish(requested):
     manifest_match = MANIFEST_VERSION.search(manifest_text.split("[workspace]", 1)[0])
     lock_match = LOCK_VERSION.search(lock_text)
     if not manifest_match or not lock_match or manifest_match[1] != lock_match[1]:
-        raise ValueError("Cargo.toml and Cargo.lock must contain the same Level Editor version")
+        raise ValueError("Cargo.toml and Cargo.lock must contain the same Level Creator version")
     source = manifest_match[1]
 
     repo = github_repository(capture("git", "remote", "get-url", "origin"))

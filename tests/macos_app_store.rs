@@ -5,7 +5,7 @@ use std::process::Command;
 #[test]
 fn store_build_rejects_mcp_without_starting_a_server() {
     for args in [&["--mcp", "unused.ldtk"][..], &["--mcp-editor"]] {
-        let result = Command::new(env!("CARGO_BIN_EXE_level-editor"))
+        let result = Command::new(env!("CARGO_BIN_EXE_level-creator"))
             .args(args)
             .output()
             .unwrap();

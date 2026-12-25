@@ -133,9 +133,9 @@ fn prepare_helper(exe: &Path, work: &Path, os: &str) -> Result<PathBuf> {
         return Ok(exe.to_owned());
     }
     let helper = work.join(if os == "windows" {
-        "level-editor-update-helper.exe"
+        "level-creator-update-helper.exe"
     } else {
-        "level-editor-update-helper"
+        "level-creator-update-helper"
     });
     fs::copy(exe, &helper).map_err(|e| e.to_string())?;
     Ok(helper)
@@ -172,8 +172,8 @@ pub(super) fn launch(prepared: &Prepared, reopen: Option<PathBuf>) -> Result<()>
         "{:x}",
         Sha256::digest(work.as_os_str().to_string_lossy().as_bytes())
     );
-    let staged = parent.join(format!(".level-editor-stage-{}", &nonce[..16]));
-    let backup = parent.join(format!(".level-editor-backup-{}", &nonce[..16]));
+    let staged = parent.join(format!(".level-creator-stage-{}", &nonce[..16]));
+    let backup = parent.join(format!(".level-creator-backup-{}", &nonce[..16]));
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| format!("Cannot start the local update handshake: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -572,8 +572,8 @@ mod tests {
     #[test]
     fn macos_helper_runs_in_the_installed_app_alongside_its_signature_resources() {
         let dir = tempfile::tempdir().unwrap();
-        let contents = dir.path().join("Level Editor.app/Contents");
-        let installed = contents.join("MacOS/level-editor");
+        let contents = dir.path().join("Level Creator.app/Contents");
+        let installed = contents.join("MacOS/level-creator");
         fs::create_dir_all(installed.parent().unwrap()).unwrap();
         fs::write(&installed, b"packaged executable").unwrap();
         assert_eq!(
@@ -612,16 +612,16 @@ mod tests {
         fs::create_dir(&home).unwrap();
         let original = dir
             .path()
-            .join("AppTranslocation/mount-one/d/Level Editor.app");
+            .join("AppTranslocation/mount-one/d/Level Creator.app");
         let next = dir
             .path()
-            .join("AppTranslocation/mount-two/d/Level Editor.app");
+            .join("AppTranslocation/mount-two/d/Level Creator.app");
         assert!(macos::translocated(&original) && macos::translocated(&next));
         assert!(!macos::translocated(Path::new(
-            "/Applications/Level Editor.app"
+            "/Applications/Level Creator.app"
         )));
         assert!(!macos::translocated(Path::new(
-            "/Volumes/NotAppTranslocation/id/d/Level Editor.app"
+            "/Volumes/NotAppTranslocation/id/d/Level Creator.app"
         )));
         package(&original, b"base");
         assert!(macos::private_bundle(&home, "0.3.0", false).is_err());
@@ -630,13 +630,13 @@ mod tests {
         macos::seed(&original, &target).unwrap();
         let plan = Plan {
             target: target.clone(),
-            backup: parent.join(".level-editor-backup-test"),
+            backup: parent.join(".level-creator-backup-test"),
             reopen: Some(home.join("project with spaces.ldtk")),
             ..test_plan(parent)
         };
         // A different update may not have finished cleaning up its own backup.
         #[cfg(unix)]
-        let stale = parent.join(".level-editor-backup-old");
+        let stale = parent.join(".level-creator-backup-old");
         #[cfg(unix)]
         fs::create_dir(&stale).unwrap();
         package(&plan.staged, b"new");
@@ -922,7 +922,7 @@ mod tests {
     #[test]
     #[ignore = "requires an extracted, notarized release ZIP"]
     fn notarized_release_helper_confirms_restart_handshake() {
-        let bundle = std::env::var_os("LEVEL_EDITOR_TEST_NOTARIZED_BUNDLE").unwrap();
+        let bundle = std::env::var_os("LEVEL_CREATOR_TEST_NOTARIZED_BUNDLE").unwrap();
         let bundle = Path::new(&bundle);
         let home = tempfile::tempdir().unwrap();
         let target = macos::private_bundle(home.path(), "0.0.0", true).unwrap();
@@ -953,7 +953,7 @@ mod tests {
             .unwrap();
         let plan = Plan {
             staged: dir.path().join("Stage.app"),
-            target: dir.path().join("Level Editor.app"),
+            target: dir.path().join("Level Creator.app"),
             backup: dir.path().join("backup"),
             reopen: Some(PathBuf::from("fixture_restarted_editor")),
             socket: listener.local_addr().unwrap().to_string(),

@@ -5,12 +5,12 @@ use std::{
 };
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/LevelEditor.ico");
-    println!("cargo:rerun-if-changed=assets/LevelEditor.rc");
+    println!("cargo:rerun-if-changed=assets/LevelCreator.ico");
+    println!("cargo:rerun-if-changed=assets/LevelCreator.rc");
     let target = env::var("TARGET").unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if target.ends_with("-apple-darwin") {
-        println!("cargo:rerun-if-changed=assets/LevelEditor.icns");
+        println!("cargo:rerun-if-changed=assets/LevelCreator.icns");
         write_macos_app_icon(&out);
         return;
     }
@@ -18,14 +18,14 @@ fn main() {
         return;
     }
     let (mut command, resource) = if target.ends_with("msvc") {
-        let resource = out.join("LevelEditor.res");
+        let resource = out.join("LevelCreator.res");
         let mut command = cc::windows_registry::find_tool(&target, "rc.exe")
             .expect("Windows resource compiler not found")
             .to_command();
         command.arg(format!("/fo{}", resource.display()));
         (command, resource)
     } else {
-        let resource = out.join("LevelEditor.o");
+        let resource = out.join("LevelCreator.o");
         let mut command = Command::new(format!(
             "{}-w64-mingw32-windres",
             target.split('-').next().unwrap()
@@ -34,18 +34,18 @@ fn main() {
         (command, resource)
     };
     let status = command
-        .arg("assets/LevelEditor.rc")
+        .arg("assets/LevelCreator.rc")
         .status()
         .expect("run resource compiler");
     assert!(status.success(), "resource compiler failed: {status}");
     println!(
-        "cargo:rustc-link-arg-bin=level-editor={}",
+        "cargo:rustc-link-arg-bin=level-creator={}",
         resource.display()
     );
 }
 
 fn write_macos_app_icon(out: &Path) {
-    let icon = fs::read("assets/LevelEditor.icns").expect("read macOS app icon");
+    let icon = fs::read("assets/LevelCreator.icns").expect("read macOS app icon");
     assert!(
         icon.starts_with(b"icns") && icon.len() >= 8,
         "invalid ICNS header"

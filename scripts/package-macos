@@ -5,8 +5,8 @@ cd "$project_dir"
 case "$#" in
     0)
         scripts/cargo build --release --locked
-        binary="$project_dir/target/release/level-editor"
-        bundle="$project_dir/dist/Level Editor.app"
+        binary="$project_dir/target/release/level-creator"
+        bundle="$project_dir/dist/Level Creator.app"
         ;;
     2)
         binary="$1"
@@ -19,8 +19,8 @@ case "$#" in
 esac
 bundle_parent=$(dirname -- "$bundle")
 mkdir -p "$bundle_parent"
-staging_dir=$(mktemp -d "$bundle_parent/.level-editor-app.XXXXXX")
-staged_bundle="$staging_dir/Level Editor.app"
+staging_dir=$(mktemp -d "$bundle_parent/.level-creator-app.XXXXXX")
+staged_bundle="$staging_dir/Level Creator.app"
 previous_bundle="$staging_dir/previous.app"
 cleanup() {
     if [ -e "$previous_bundle" ] && [ ! -e "$bundle" ]; then
@@ -34,13 +34,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$staged_bundle/Contents/MacOS" "$staged_bundle/Contents/Resources/examples"
-cp "$binary" "$staged_bundle/Contents/MacOS/level-editor"
+cp "$binary" "$staged_bundle/Contents/MacOS/level-creator"
 cp -R examples/original "$staged_bundle/Contents/Resources/examples/"
 cp -R assets "$staged_bundle/Contents/Resources/"
-cp assets/LevelEditor.icns "$staged_bundle/Contents/Resources/LevelEditor.icns"
+cp assets/LevelCreator.icns "$staged_bundle/Contents/Resources/LevelCreator.icns"
 cp assets/project.icns "$staged_bundle/Contents/Resources/project.icns"
 cp LICENSE THIRD_PARTY_NOTICES.md "$staged_bundle/Contents/Resources/"
-cp scripts/level-editor-install.json "$staged_bundle/Contents/Resources/level-editor-install.json"
+cp scripts/level-creator-install.json "$staged_bundle/Contents/Resources/level-creator-install.json"
 cp scripts/macos-info.plist "$staged_bundle/Contents/Info.plist"
 app_version=$(python3 -c 'import pathlib,re; print(re.search(r"^version = \"([^\"]+)\"",pathlib.Path("Cargo.toml").read_text(),re.M)[1])')
 plutil -replace CFBundleShortVersionString -string "$app_version" "$staged_bundle/Contents/Info.plist"

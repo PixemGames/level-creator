@@ -501,7 +501,7 @@ fn load_aseprite_atlas(path: &Path) -> Result<RgbaImage> {
 
 #[cfg(all(target_os = "macos", feature = "mac-app-store-icons"))]
 pub const EMBEDDED_ATLAS_PNG: &[u8] =
-    include_bytes!("../../../assets/embedAtlas/level-editor-icons.png");
+    include_bytes!("../../../assets/embedAtlas/level-creator-icons.png");
 
 #[cfg(not(all(target_os = "macos", feature = "mac-app-store-icons")))]
 pub const EMBEDDED_ATLAS_PNG: &[u8] =

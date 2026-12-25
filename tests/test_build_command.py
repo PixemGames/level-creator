@@ -12,8 +12,8 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MAC_EXECUTABLE = "Level Editor.app/Contents/MacOS/level-editor"
-PORTABLE = "level-editor/"
+MAC_EXECUTABLE = "Level Creator.app/Contents/MacOS/level-creator"
+PORTABLE = "level-creator/"
 
 
 class BuildCommandTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class BuildCommandTests(unittest.TestCase):
         (self.root / "scripts").mkdir()
         if (ROOT / "scripts/build.py").exists():
             shutil.copy2(ROOT / "scripts/build.py", self.root / "scripts/build.py")
-        for name in ("package-macos", "macos-info.plist", "level-editor-install.json"):
+        for name in ("package-macos", "macos-info.plist", "level-creator-install.json"):
             shutil.copy2(ROOT / "scripts" / name, self.root / "scripts" / name)
         (self.root / "Cargo.toml").write_text('[package]\nversion = "0.42.0"\n')
         self.tools = self.root / "shared-bin"
@@ -65,7 +65,7 @@ if target:
     folder /= target.removesuffix('.2.28')
 folder /= 'release' if '--release' in args else 'debug'
 folder.mkdir(parents=True, exist_ok=True)
-binary = folder / ('level-editor.exe' if target and 'windows' in target else 'level-editor')
+binary = folder / ('level-creator.exe' if target and 'windows' in target else 'level-creator')
 binary.write_bytes(b'compiled executable')
 binary.chmod(0o755)
 ''')
@@ -100,7 +100,7 @@ else:
             (cross / "bin/python3").symlink_to(sys.executable)
             (cross / "versions.txt").write_text("cargo-zigbuild==0.21.8\nziglang==0.15.2\n")
         for name in [
-            "assets/icon.png", "assets/LevelEditor.icns", "assets/project.icns",
+            "assets/icon.png", "assets/LevelCreator.icns", "assets/project.icns",
             "examples/original/example.ldtk", "LICENSE", "THIRD_PARTY_NOTICES.md",
         ]:
             path = self.root / name
@@ -133,8 +133,8 @@ else:
         self.assertNotIn("+crt-static", native["rustflags"] or "")
         timestamps = set()
         for platform, arch, binary in [
-            ("mac", "arm64", MAC_EXECUTABLE), ("win", "x86_64", PORTABLE + "level-editor.exe"),
-            ("linux", "x86_64", PORTABLE + "level-editor"),
+            ("mac", "arm64", MAC_EXECUTABLE), ("win", "x86_64", PORTABLE + "level-creator.exe"),
+            ("linux", "x86_64", PORTABLE + "level-creator"),
         ]:
             path = self.archive(platform, arch, "release")
             timestamps.add(path.stem.split("-", 3)[3])
@@ -185,7 +185,7 @@ else:
                     args = call["args"]
                     self.assertEqual(args[0], command)
                     self.assertIn("--locked", args)
-                    self.assertEqual(args[args.index("--bin") + 1], "level-editor")
+                    self.assertEqual(args[args.index("--bin") + 1], "level-creator")
                     self.assertEqual("--release" in args, mode == "release")
                     if target:
                         self.assertEqual(args[args.index("--target") + 1], target)
@@ -203,16 +203,16 @@ else:
                     with ZipFile(self.archive(platform, arch, mode)) as archive:
                         if platform == "mac":
                             binary = MAC_EXECUTABLE
-                            resources = prefix = "Level Editor.app/Contents/Resources/"
-                            plist = plistlib.loads(archive.read("Level Editor.app/Contents/Info.plist"))
-                            self.assertEqual(plist["CFBundleName"], "Level Editor")
-                            self.assertEqual(plist["CFBundleExecutable"], "level-editor")
+                            resources = prefix = "Level Creator.app/Contents/Resources/"
+                            plist = plistlib.loads(archive.read("Level Creator.app/Contents/Info.plist"))
+                            self.assertEqual(plist["CFBundleName"], "Level Creator")
+                            self.assertEqual(plist["CFBundleExecutable"], "level-creator")
                             self.assertEqual(plist["CFBundleShortVersionString"], "0.42.0")
-                            self.assertEqual(plist["CFBundleIconFile"], "LevelEditor.icns")
-                            self.assertEqual(archive.read(resources + "LevelEditor.icns"),
-                                             (self.root / "assets/LevelEditor.icns").read_bytes())
+                            self.assertEqual(plist["CFBundleIconFile"], "LevelCreator.icns")
+                            self.assertEqual(archive.read(resources + "LevelCreator.icns"),
+                                             (self.root / "assets/LevelCreator.icns").read_bytes())
                         else:
-                            binary = PORTABLE + ("level-editor.exe" if platform == "win" else "level-editor")
+                            binary = PORTABLE + ("level-creator.exe" if platform == "win" else "level-creator")
                             resources = PORTABLE + "resources/"
                             prefix = PORTABLE
                         self.assertEqual(archive.read(binary), b"compiled executable")
@@ -252,14 +252,14 @@ else:
         old = self.root / "dist/mac-arm64-debug-20200101-120000.zip"
         old.parent.mkdir()
         with ZipFile(old, "w") as archive:
-            archive.writestr("Level Editor.app/Contents/Resources/old-file", b"old")
+            archive.writestr("Level Creator.app/Contents/Resources/old-file", b"old")
         previous = old.read_bytes()
         result = self.run_build("-t", "mac", "-m", "debug")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(old.read_bytes(), previous)
         new, = set(old.parent.iterdir()) - {old}
         with ZipFile(new) as archive:
-            self.assertNotIn("Level Editor.app/Contents/Resources/old-file", archive.namelist())
+            self.assertNotIn("Level Creator.app/Contents/Resources/old-file", archive.namelist())
 
     def test_packaging_failure_keeps_previous_output(self):
         old = self.root / "dist/mac-arm64-debug-20200101-120000.zip"

@@ -131,7 +131,7 @@ pub(crate) fn handle_cli() -> bool {
     } else if mode == "--mcp-editor" {
         match args.next() {
             None => editor::connect_stdio(crate::app::Settings::load().path.as_deref()),
-            Some(_) => Err("Usage: level-editor --mcp-editor".into()),
+            Some(_) => Err("Usage: level-creator --mcp-editor".into()),
         }
     } else {
         match (args.next(), args.next()) {
@@ -141,7 +141,7 @@ pub(crate) fn handle_cli() -> bool {
                 io::stdout().lock(),
                 || false,
             ),
-            _ => Err("Usage: level-editor --mcp <project.ldtk>".into()),
+            _ => Err("Usage: level-creator --mcp <project.ldtk>".into()),
         }
     };
     if let Err(error) = result {
@@ -304,7 +304,7 @@ fn request<'a>(
                 }
                 session
                     .as_mut()
-                    .ok_or_else(|| "Open a saved project in Level Editor first.".to_owned())?
+                    .ok_or_else(|| "Open a saved project in Level Creator first.".to_owned())?
                     .execute(name, args)
             });
             match result {

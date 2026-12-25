@@ -16,7 +16,7 @@ class MacNotarizationTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.app = self.root / "Level Editor.app"
+        self.app = self.root / "Level Creator.app"
         self.app.mkdir()
         self.tools = self.root / "tools"
         self.tools.mkdir()
@@ -67,7 +67,7 @@ elif name == "codesign sign":
     if os.environ.get("NOTARY_TEST_SIGN_ERROR"):
         sys.exit(os.environ["NOTARY_TEST_SIGN_ERROR"])
     if calls.count("codesign sign") <= int(os.environ.get("NOTARY_TEST_TIMESTAMP_FAILURES", "0")):
-        sys.exit("Level Editor.app: A timestamp was expected but was not found.")
+        sys.exit("Level Creator.app: A timestamp was expected but was not found.")
 elif name == "xcrun notarytool submit":
     assert "--wait" in args
     print(json.dumps({"id": "fixture-id", "status": os.environ["NOTARY_TEST_STATUS"]}))
@@ -118,7 +118,7 @@ elif name == "xcrun notarytool submit":
         self.assertNotIn("xcrun notarytool submit", calls)
 
     def test_other_signing_failure_stops_without_retry(self):
-        self.env["NOTARY_TEST_SIGN_ERROR"] = "Level Editor.app: no identity found"
+        self.env["NOTARY_TEST_SIGN_ERROR"] = "Level Creator.app: no identity found"
         result = self.run_script()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no identity found", result.stderr)

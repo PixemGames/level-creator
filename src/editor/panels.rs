@@ -41,7 +41,7 @@ use definition_clipboard::ClipTarget;
 use serde_json::json;
 const TILESET_MIN_LABEL_WIDTH: f32 = 110.;
 const EMBEDDED_TILESET_DESCRIPTION: &str = "This tileset is using an embedded image from LDtk and cannot be modified. The tileset was added to your project because an element (an Entity or an Enum) uses it.";
-const STORE_TILESET_NOTICE: &str = "Level Editor icons include CC0 tiles by Kenney and Kurt Gabriel Sotelo, plus original expressions and symbols. Projects that use legacy LDtk icons may display different artwork.";
+const STORE_TILESET_NOTICE: &str = "Level Creator icons include CC0 tiles by Kenney and Kurt Gabriel Sotelo, plus original expressions and symbols. Projects that use legacy LDtk icons may display different artwork.";
 const ENUM_VALUE_SIZE: f32 = 32.;
 const ENUM_VALUE_SPACING: f32 = 3.;
 

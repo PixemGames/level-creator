@@ -1,4 +1,4 @@
-# 用 LevelEditor MCP 编辑实体与定义
+# 用 Level Creator MCP 编辑实体与定义
 
 用 [README 中的启动命令](../README.md#让-ai-助手编辑关卡mcp)连接 Rust 版编辑器。先查 `tools/list` 获得当前版本的参数、可选枚举值和属性范围。以下示例只列工具的 `arguments`，请把示例 UID 和 IID 换成实际返回值。
 

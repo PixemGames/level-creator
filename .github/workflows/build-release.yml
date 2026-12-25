@@ -59,27 +59,27 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
-        run: scripts/notarize-macos 'dist/Level Editor.app'
+        run: scripts/notarize-macos 'dist/Level Creator.app'
       - name: Release package
         run: python scripts/package-release.py --target '${{ matrix.target }}'
       - name: Verify notarization survives release packaging
         if: steps.notarize_macos.outcome == 'success'
         run: |
-          set -- dist/level-editor-v*-${{ matrix.target }}.zip
+          set -- dist/level-creator-v*-${{ matrix.target }}.zip
           test "$#" -eq 1
-          verify_dir=$(mktemp -d "$RUNNER_TEMP/level-editor-verify.XXXXXX")
+          verify_dir=$(mktemp -d "$RUNNER_TEMP/level-creator-verify.XXXXXX")
           trap 'rm -rf "$verify_dir"' EXIT
           ditto -x -k "$1" "$verify_dir"
-          bundle="$verify_dir/Level Editor.app"
+          bundle="$verify_dir/Level Creator.app"
           codesign --verify --deep --strict "$bundle"
           syspolicy_check distribution "$bundle"
-          LEVEL_EDITOR_TEST_NOTARIZED_BUNDLE="$bundle" cargo test --locked --bin level-editor \
+          LEVEL_CREATOR_TEST_NOTARIZED_BUNDLE="$bundle" cargo test --locked --bin level-creator \
             updater::installer::tests::notarized_release_helper_confirms_restart_handshake -- --ignored --exact
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
-            dist/level-editor-v*.zip
+            dist/level-creator-v*.zip
             dist/target-*.json
           if-no-files-found: error
   publish:
@@ -100,6 +100,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python scripts/package-release.py --merge release-assets
-          version=$(python -c 'import json; print(json.load(open("release-assets/level-editor-updates.json"))["version"])')
+          version=$(python -c 'import json; print(json.load(open("release-assets/level-creator-updates.json"))["version"])')
           if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then exit 1; fi
-          gh release create "v$version" release-assets/level-editor-v*.zip release-assets/level-editor-updates.json --repo "$GITHUB_REPOSITORY" --verify-tag --title "Level Editor v$version" --generate-notes
+          gh release create "v$version" release-assets/level-creator-v*.zip release-assets/level-creator-updates.json --repo "$GITHUB_REPOSITORY" --verify-tag --title "Level Creator v$version" --generate-notes
