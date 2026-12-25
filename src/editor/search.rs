@@ -605,18 +605,17 @@ fn result_labels(
     (layout, context)
 }
 
-fn layer_hint(project: &Project, entry: &Entry) -> Option<String> {
+fn layer_hint(project: &Project, entry: &Entry) -> Option<layer_names::Caption> {
     let uid = match entry.destination {
         Destination::Definition(Panel::Layers, uid) => uid,
         Destination::Layer(key, index) => project.layer(key, index)?["layerDefUid"].as_i64()?,
         _ => return None,
     };
     let def = project.layer_def(uid)?;
-    Some(layer_names::tooltip(
-        layer_names::display_name(def)?,
+    Some(layer_names::Caption::new(
         text(def, "identifier", ""),
+        Some(layer_names::display_name(def)?),
         text(def, "doc", ""),
-        false,
     ))
 }
 
@@ -965,7 +964,7 @@ impl EditorApp {
                                     && let Some(hint) =
                                         layer_hint(project, &index.entries[layout.entry])
                                 {
-                                    response.detail_tooltip(hint);
+                                    hint.tooltip(&response, false);
                                 }
                             }
                             ui.add_space(rows_height - offset(end));
@@ -1350,8 +1349,11 @@ mod tests {
             for row in rows {
                 assert_eq!(row.title, "前景");
                 assert_eq!(
-                    layer_hint(app.project.as_ref().unwrap(), &row),
-                    Some(format!("前景\n{id}"))
+                    layer_hint(app.project.as_ref().unwrap(), &row)
+                        .unwrap()
+                        .identifier
+                        .as_deref(),
+                    Some(id)
                 );
             }
         }

@@ -1,4 +1,7 @@
 //! Layer captions belong to the definition. Instances and exports keep their identifiers.
+use super::{chrome, panels::source_controls, theme};
+use chrome::ActionTooltip as _;
+use eframe::egui::{self, Align2, Color32, FontId, Rect};
 use ldtk_core::{Error, Project, Result};
 use serde_json::Value;
 
@@ -32,20 +35,92 @@ pub(super) fn instance<'a>(project: &'a Project, layer: &'a Value) -> &'a str {
         .map_or(identifier, |def| label(def, identifier))
 }
 
-pub(super) fn tooltip(label: &str, identifier: &str, doc: &str, elided: bool) -> String {
-    if label != identifier {
-        let mut hint = format!("{label}\n{identifier}");
-        if !doc.is_empty() && doc != label && doc != identifier {
-            hint.push('\n');
-            hint.push_str(doc);
+/// Keep the two names separate so the identifier never crowds out the primary label.
+pub(super) struct Caption {
+    pub name: String,
+    pub identifier: Option<String>,
+    doc: String,
+}
+
+impl Caption {
+    pub fn new(id: &str, display: Option<&str>, doc: &str) -> Self {
+        let name = display.unwrap_or(id);
+        Self {
+            name: name.to_owned(),
+            identifier: (name != id && !id.is_empty()).then(|| id.to_owned()),
+            doc: doc.to_owned(),
         }
-        hint
-    } else if !elided {
-        doc.to_owned()
-    } else if doc.is_empty() || doc == label {
-        label.to_owned()
-    } else {
-        format!("{label}\n{doc}")
+    }
+
+    pub fn paint(
+        &self,
+        ui: &egui::Ui,
+        rect: Rect,
+        font: FontId,
+        ink: Color32,
+        fill: Color32,
+    ) -> bool {
+        let name = source_controls::single_line_galley(ui, rect.width(), &self.name, font, ink);
+        let bounds = Align2::LEFT_CENTER.align_size_within_rect(name.size(), rect);
+        let elided = name.elided;
+        ui.painter_at(rect).galley(bounds.min, name, ink);
+        let remaining = rect.with_min_x(bounds.right() + 8.);
+        if let Some(id) = &self.identifier
+            && !elided
+            && remaining.width() >= 24.
+        {
+            let gray = if fill.intensity() >= 0.5 { 52 } else { 195 };
+            source_controls::single_line_text(
+                ui,
+                remaining,
+                Align2::LEFT_CENTER,
+                id,
+                egui::TextStyle::Small.resolve(ui.style()),
+                Color32::from_gray(gray),
+            );
+        }
+        elided
+    }
+
+    pub fn tooltip(&self, response: &egui::Response, elided: bool) {
+        let Some(id) = &self.identifier else {
+            if !elided {
+                response.clone().detail_tooltip(&self.doc);
+            } else if self.doc.is_empty() || self.doc == self.name {
+                response.clone().detail_tooltip(&self.name);
+            } else {
+                response
+                    .clone()
+                    .detail_tooltip(format!("{}\n{}", self.name, self.doc));
+            }
+            return;
+        };
+        if !response.enabled() || !egui::Tooltip::should_show_tooltip(response, false) {
+            return;
+        }
+        chrome::source_tooltip_popup(response, None).show(|ui| {
+            let available = ui.ctx().content_rect().width() - theme::TOOLTIP_PADDING.sum().x;
+            ui.set_max_width(available.clamp(1., chrome::SIDEBAR_WIDTH));
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &self.name,
+                0.,
+                egui::TextFormat::simple(theme::TextRole::TooltipHeading.font(), Color32::WHITE),
+            );
+            job.append(
+                &format!("  {id}"),
+                0.,
+                egui::TextFormat::simple(theme::TextRole::TooltipBody.font(), theme::ACCENT),
+            );
+            if !self.doc.is_empty() && self.doc != self.name && &self.doc != id {
+                job.append(
+                    &format!("\n{}", self.doc),
+                    0.,
+                    egui::TextFormat::simple(theme::TextRole::TooltipBody.font(), theme::HELP_TEXT),
+                );
+            }
+            ui.add(egui::Label::new(job).wrap());
+        });
     }
 }
 
@@ -74,6 +149,15 @@ pub(super) fn set_display_name(project: &mut Project, uid: i64, name: &str) -> R
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn identifier_is_only_appended_to_a_distinct_display_name() {
+        for display in [None, Some("Ground")] {
+            let caption = Caption::new("Ground", display, "Solid tiles");
+            assert_eq!(caption.name, "Ground");
+            assert!(caption.identifier.is_none());
+        }
+    }
 
     #[test]
     fn captions_round_trip_without_touching_external_levels_or_other_metadata() {

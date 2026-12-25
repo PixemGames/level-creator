@@ -78,8 +78,7 @@ pub(in crate::app) fn compact_definition_body(
 // Row controls can edit the project. Snapshot the display data without copying rules or atlas caches.
 struct DefinitionRow {
     uid: i64,
-    label: String,
-    layer_hint: Option<String>,
+    caption: layer_names::Caption,
     color: Color32,
     layer_color: Option<Color32>,
     layer_type: String,
@@ -90,10 +89,12 @@ struct DefinitionRow {
 impl DefinitionRow {
     fn from_definition(def: &Value, kind: &str) -> Self {
         let identifier = text(def, "identifier", "Definition");
-        let display = if kind == "layers" {
-            layer_names::display_name(def)
+        let caption = if kind == "layers"
+            && let Some(display) = layer_names::display_name(def)
+        {
+            layer_names::Caption::new(identifier, Some(display), text(def, "doc", ""))
         } else {
-            None
+            layer_names::Caption::new(identifier, None, "")
         };
         let color_key = if kind == "layers" { "uiColor" } else { "color" };
         let tile = if number(&def["uiTileRect"], "w", 0.) > 0. {
@@ -103,9 +104,7 @@ impl DefinitionRow {
         };
         Self {
             uid: def["uid"].as_i64().unwrap_or(-1),
-            label: display.unwrap_or(identifier).to_owned(),
-            layer_hint: display
-                .map(|name| layer_names::tooltip(name, identifier, text(def, "doc", ""), true)),
+            caption,
             color: theme::color(text(def, color_key, "#687487")),
             layer_color: def["uiColor"].as_str().map(theme::color),
             layer_type: text(def, "type", "").to_owned(),
@@ -464,7 +463,7 @@ impl EditorApp {
                                             uid,
                                             drag_group.clone(),
                                         ));
-                                        let label = def.label.as_str();
+                                        let label = def.caption.name.as_str();
                                         let response = if compact {
                                             let (rect, response) =
                                                 compact_definition_body(ui, row_height, menu_width);
@@ -507,18 +506,15 @@ impl EditorApp {
                                             } else {
                                                 theme::TEXT
                                             };
-                                            let elided = source_controls::single_line_text(
+                                            let elided = def.caption.paint(
                                                 ui,
                                                 rect.with_min_x(rect.left() + label_offset),
-                                                Align2::LEFT_CENTER,
-                                                label,
                                                 FontId::proportional(14.),
                                                 ink,
+                                                fill,
                                             );
-                                            if let Some(hint) = &def.layer_hint {
-                                                response.clone().detail_tooltip(hint);
-                                            } else if elided {
-                                                response.clone().detail_tooltip(label);
+                                            if response.hovered() {
+                                                def.caption.tooltip(&response, elided);
                                             }
                                             response.widget_info(|| {
                                                 egui::WidgetInfo::selected(

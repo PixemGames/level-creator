@@ -12,9 +12,7 @@ pub(super) const WORLD_SWITCHER: &str = "world-switcher";
 struct SidebarLayer {
     index: usize,
     uid: i64,
-    identifier: String,
-    display: Option<String>,
-    doc: String,
+    caption: layer_names::Caption,
     kind: String,
     color: Option<Color32>,
     auto: bool,
@@ -1413,9 +1411,11 @@ impl EditorApp {
                             Some(SidebarLayer {
                                 index: i,
                                 uid,
-                                identifier: identifier.to_owned(),
-                                display: layer_names::display_name(d).map(str::to_owned),
-                                doc: text(d, "doc", "").to_owned(),
+                                caption: layer_names::Caption::new(
+                                    identifier,
+                                    layer_names::display_name(d),
+                                    text(d, "doc", ""),
+                                ),
                                 kind: kind.to_owned(),
                                 color: d["uiColor"].as_str().map(theme::color),
                                 auto: has_rule_menu(kind, d),
@@ -1428,7 +1428,7 @@ impl EditorApp {
                         let SidebarLayer {
                             index, uid, auto, ..
                         } = *layer;
-                        let name = layer.display.as_deref().unwrap_or(&layer.identifier);
+                        let name = layer.caption.name.as_str();
                         let active = self.layer == index;
                         let visible = self
                             .selected
@@ -1566,14 +1566,13 @@ impl EditorApp {
                                 .paint_at(ui, Rect::from_center_size(center, Vec2::splat(16.)));
                             controls_left -= 22.;
                         }
-                        let elided = panels::source_controls::single_line_text(
+                        let elided = layer.caption.paint(
                             ui,
                             row.with_min_x(row.left() + 59.5)
                                 .with_max_x(controls_left - 4.),
-                            Align2::LEFT_CENTER,
-                            name,
                             theme::TextRole::FormValue.font(),
                             foreground,
+                            fill,
                         );
                         let mut menu_response = response.union(eye_response);
                         let mac_context =
@@ -1617,12 +1616,7 @@ impl EditorApp {
                         }
                         ui.set_opacity(opacity);
                         if response.hovered() {
-                            response.detail_tooltip(layer_names::tooltip(
-                                name,
-                                &layer.identifier,
-                                &layer.doc,
-                                elided,
-                            ));
+                            layer.caption.tooltip(&response, elided);
                         }
                         self.layer_context_menu(&menu_response, index, uid, auto, mac_context);
                         ui.add_space(1.);
@@ -3897,6 +3891,21 @@ mod tests {
         let bounds = Rect::from_min_size(caption.pos, caption.galley.size());
         assert_eq!(caption.galley.elided, display.is_none());
         assert!(bounds.right() <= SIDEBAR_WIDTH - 72.5);
+        if display.is_some() {
+            let id = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+                    _ => None,
+                })
+                .expect("inline identifier");
+            let style = &id.galley.job.sections[0].format;
+            assert!(style.font_id.size < caption.galley.job.sections[0].format.font_id.size);
+            assert_eq!(style.color, Color32::from_gray(style.color.r()));
+            assert!(id.pos.x > bounds.right());
+            assert!(id.galley.elided && id.pos.x + id.galley.size().x <= SIDEBAR_WIDTH - 72.5);
+        }
         app_frame(
             &mut app,
             &ctx,
@@ -3905,16 +3914,23 @@ mod tests {
         app_frame(&mut app, &ctx, vec![]);
         let hovered = app_frame(&mut app, &ctx, vec![]);
         let full = match display {
-            Some(display) => format!("{display}\n{name}\n{doc}"),
+            Some(display) => format!("{display}  {name}\n{doc}"),
             None => format!("{name}\n{doc}"),
         };
-        assert!(
-            hovered
-                .shapes
-                .iter()
-                .any(|s| matches!(&s.shape, egui::Shape::Text(t)
-            if t.galley.text() == full && !t.galley.elided))
-        );
+        let hint = hovered
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == full => Some(&t.galley),
+                _ => None,
+            })
+            .expect("complete layer tooltip");
+        assert!(!hint.elided);
+        if display.is_some() {
+            let parts = &hint.job.sections;
+            assert_ne!(parts[0].format.color, parts[1].format.color);
+            assert_eq!(parts[2].format.color, theme::HELP_TEXT);
+        }
     }
 
     #[test]
