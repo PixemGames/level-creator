@@ -277,43 +277,43 @@ impl EditorApp {
         let readonly = locked || project.is_backup();
         let project_iid = text(&project.json, "iid", "").to_owned();
         ui.spacing_mut().item_spacing.y = 2.;
+        let edit_size = egui::vec2(24., 20.);
         let edit = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 17.;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            .allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), edit_size.y),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
                     let edit = ui
-                        .add_enabled(
-                            !locked,
-                            egui::Button::new(
-                                RichText::new(locale::tr(ui, "Edit"))
-                                    .strong()
-                                    .size(10.667)
-                                    .color(Color32::BLACK),
-                            )
-                            .fill(theme::ACCENT)
-                            .corner_radius(2)
-                            .small()
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                        .clicked();
-                    let width = ui.available_width().max(1.);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 17.),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_min_width(width);
-                            source_controls::truncated_label(
-                                ui,
-                                RichText::new(definition_names::choice(&def, "Entity"))
-                                    .font(theme::TextRole::StrongBody.font())
-                                    .color(theme::ACCENT),
-                            );
-                        },
+                        .add_enabled_ui(!locked, |ui| {
+                            let icon = egui::Image::new(egui::include_image!(
+                                "../../assets/icons/edit.svg"
+                            ))
+                            .tint(if ui.is_enabled() {
+                                Color32::BLACK
+                            } else {
+                                theme::TEXT
+                            });
+                            source_controls::icon_button(ui, icon, "Edit", edit_size, theme::ACCENT)
+                        })
+                        .inner;
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().max(1.), edit.rect.height()),
+                        Sense::hover(),
                     );
-                    edit
-                })
-                .inner
-            })
+                    let caption = definition_names::Caption::entity(&def, locale::tr(ui, "Entity"));
+                    let elided = caption.paint(
+                        ui,
+                        rect,
+                        theme::TextRole::StrongBody.font(),
+                        theme::ACCENT,
+                        theme::DARK,
+                    );
+                    if response.hovered() {
+                        caption.tooltip(&response, elided);
+                    }
+                    edit.clicked()
+                },
+            )
             .inner;
         if locked {
             ui.colored_label(theme::ACCENT, locale::tr(ui, "Layer locked"));
@@ -717,9 +717,8 @@ mod tests {
         let strip = rect(theme::LIGHT, 330., Some(30.));
         let left = rect(Color32::from_rgb(115, 127, 157), 120., None);
         let panel = f.state().rect;
-        // The reference font's line height differs by half a point across systems.
         let header_height = strip.top() - panel.top();
-        assert!((header_height - 36.).abs() <= 0.5, "{header_height}");
+        assert_eq!(header_height, 38.); // 10 pt inset, 20 pt icon button, 8 pt separator area
         assert_eq!(left.top() - strip.bottom(), 2.);
         assert_eq!(panel.bottom() - left.bottom(), 20.);
     }
@@ -739,7 +738,7 @@ mod tests {
             .find_map(|s| find(&s.shape, label))
             .unwrap_or_else(|| panic!("missing label {label}"))
     }
-    fn copy_icon(output: &egui::FullOutput, ctx: &egui::Context) -> Rect {
+    fn icon_rect(output: &egui::FullOutput, ctx: &egui::Context, path: &str) -> Rect {
         let manager = ctx.tex_manager();
         let textures = manager.read();
         output
@@ -747,52 +746,76 @@ mod tests {
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect)
-                    if textures
-                        .meta(rect.fill_texture_id())?
-                        .name
-                        .ends_with("/copy.svg") =>
+                    if textures.meta(rect.fill_texture_id())?.name.ends_with(path) =>
                 {
                     Some(rect.rect)
                 }
                 _ => None,
             })
-            .expect("copy SVG on the IID row")
+            .unwrap_or_else(|| panic!("missing icon {path}"))
     }
     #[test]
-    fn inspector_header_keeps_edit_on_one_line_at_minimum_width() {
-        fn rows(shape: &egui::Shape) -> Option<usize> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.job.text == "Edit" => {
-                    Some(text.galley.rows.len())
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(rows),
-                _ => None,
-            }
-        }
+    fn inspector_header_separates_caption_and_edit_icon_at_minimum_width() {
         let mut f = Fixture::new();
+        let project = f.app.project.as_mut().unwrap();
+        let uid = project.json["defs"]["entities"][0]["uid"].as_i64().unwrap();
+        definition_names::set_display_name(project, "entities", uid, "角色").unwrap();
         let output = f.warm();
-        let button = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == theme::ACCENT
-                        && rect.rect.width() > 15.
-                        && rect.rect.height() < 30. =>
-                {
-                    Some(rect.rect)
-                }
-                _ => None,
-            })
-            .expect("orange header edit button");
-        assert!(
-            (button.right() - (f.state().rect.right() - 10.)).abs() < 1.,
-            "{button:?}"
-        );
-        assert_eq!(
-            output.shapes.iter().find_map(|shape| rows(&shape.shape)),
-            Some(1)
-        );
+        let text = |name| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let name = text("角色");
+        let id = text("Actor");
+        let icon = icon_rect(&output, &f.ctx, "/edit.svg");
+        let primary = &name.galley.job.sections[0].format;
+        let secondary = &id.galley.job.sections[0].format;
+        assert!(primary.font_id.size > secondary.font_id.size);
+        assert_eq!(primary.color, theme::ACCENT);
+        assert_eq!(secondary.color, Color32::from_gray(195));
+        assert!(name.pos.x + name.galley.size().x < id.pos.x);
+        assert!(id.pos.x + id.galley.size().x < icon.left());
+        for text in [name, id] {
+            assert_eq!(text.galley.rows.len(), 1);
+            assert!((text.pos.y + text.galley.size().y * 0.5 - icon.center().y).abs() <= 1.);
+        }
+    }
+    #[test]
+    fn field_name_and_help_badge_center_on_the_enum_value() {
+        let mut f = Fixture::new();
+        let project = f.app.project.as_mut().unwrap();
+        let uid = project.json["defs"]["entities"][0]["uid"].as_i64().unwrap();
+        project
+            .add_enum_definition("Mode", &["Day", "Night"])
+            .unwrap();
+        let field = project
+            .add_field_definition(Some(uid), "mode", "LocalEnum.Mode", false)
+            .unwrap();
+        project
+            .update_field_definition(field, &json!({"doc": "Select a mode"}))
+            .unwrap();
+        let iid = project.layer(KEY, 0).unwrap()["entityInstances"][0]["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        project
+            .set_field_value(KEY, Some(&iid), field, json!("Night"))
+            .unwrap();
+        let output = f.warm();
+        let value = label(&output, "Night");
+        for text in ["mode", "?"] {
+            let center = label(&output, text);
+            assert!(
+                (center.y - value.y).abs() <= 1.,
+                "{text} {center:?} vs {value:?}"
+            );
+        }
     }
     #[test]
     fn inspector_header_stays_right_aligned_with_the_bundled_fallback_font() {
@@ -847,7 +870,7 @@ mod tests {
         f.ctx = egui::Context::default();
         theme::configure(&f.ctx);
         let output = f.warm();
-        assert!(copy_icon(&output, &f.ctx).is_positive());
+        assert!(icon_rect(&output, &f.ctx, "/copy.svg").is_positive());
     }
     #[test]
     fn inspector_is_right_anchored_centered_and_limited_to_ninety_percent_height() {
@@ -874,7 +897,7 @@ mod tests {
         label(&output, "cells");
         label(&output, "4");
         label(&output, "5");
-        let pos = copy_icon(&output, &f.ctx).center();
+        let pos = icon_rect(&output, &f.ctx, "/copy.svg").center();
         f.frame(vec![egui::Event::PointerMoved(pos), button(pos, true)]);
         let output = f.frame(vec![button(pos, false)]);
         let iid =
@@ -895,16 +918,19 @@ mod tests {
         locale::set(&f.ctx, locale::Language::SimplifiedChinese);
         let output = f.warm();
         label(&output, "Actor");
-        label(&output, "编辑");
+        let edit = icon_rect(&output, &f.ctx, "/edit.svg");
+        f.ctx
+            .style_mut(|style| style.interaction.tooltip_delay = 0.);
+        f.time += 1.;
+        f.frame(vec![egui::Event::PointerMoved(edit.center())]);
+        label(&f.warm(), "编辑");
         f.click("更多实体信息");
         let output = f.warm();
-        let icon = copy_icon(&output, &f.ctx);
+        let icon = icon_rect(&output, &f.ctx, "/copy.svg");
         let iid = label(&output, "IID");
         assert!((iid.y - icon.center().y).abs() < 2.);
         assert!((label(&output, "坐标").y - label(&output, "64").y).abs() < 2.);
         assert!(icon.right() < f.state().rect.right());
-        f.ctx
-            .style_mut(|style| style.interaction.tooltip_delay = 0.);
         f.time += 1.;
         f.frame(vec![egui::Event::PointerMoved(icon.center())]);
         label(&f.warm(), "复制 IID");
@@ -952,6 +978,19 @@ mod tests {
         assert!((f.state().opacity - 1.).abs() < 0.01);
     }
     #[test]
+    fn locked_layer_keeps_the_inspector_edit_icon_disabled() {
+        let mut f = Fixture::new();
+        let layer = f.app.project.as_ref().unwrap().layer(KEY, 0).unwrap();
+        f.app
+            .locked_layers
+            .insert(layer["iid"].as_str().unwrap().to_owned());
+        let output = f.warm();
+        label(&output, "Layer locked");
+        f.click_pos(icon_rect(&output, &f.ctx, "/edit.svg").center());
+        assert!(f.app.panel == Some(Panel::Entity));
+        assert!(!f.app.dirty);
+    }
+    #[test]
     fn actual_header_edit_commits_custom_field_draft_before_switching_definition_panel() {
         let mut f = Fixture::new();
         let output = f.warm();
@@ -974,7 +1013,8 @@ mod tests {
         )]);
         f.frame(vec![egui::Event::Text("updated".into())]);
         assert!(!f.app.dirty, "typing remains a draft until blur");
-        f.click("Edit");
+        let edit = icon_rect(&f.warm(), &f.ctx, "/edit.svg");
+        f.click_pos(edit.center());
         f.warm();
         assert!(f.app.panel == Some(Panel::Entities));
         let entity = &f.app.project.as_ref().unwrap().layer(KEY, 0).unwrap()["entityInstances"][0];

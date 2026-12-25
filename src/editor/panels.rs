@@ -1182,34 +1182,14 @@ impl EditorApp {
                     let mut value_rect = Rect::NOTHING;
                     let row = ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.;
-                        let (label, empty_array) = ui
+                        let ((label_id, mut label_rect), empty_array) = ui
                             .allocate_ui_with_layout(
                                 egui::vec2(LABEL_WIDTH, 26.),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     ui.set_width(LABEL_WIDTH);
                                     ui.spacing_mut().item_spacing.y = 0.;
-                                    let name = text(field, "__identifier", "Field");
-                                    let label = if array {
-                                        if let Some(max) = definition["arrayMaxLength"]
-                                            .as_u64()
-                                            .filter(|max| *max > 0)
-                                        {
-                                            format!("{name} {count}/{max}")
-                                        } else {
-                                            format!("{name} {count}")
-                                        }
-                                    } else {
-                                        name.to_owned()
-                                    };
-                                    let label = source_controls::field_instance_label(
-                                        ui,
-                                        &label,
-                                        LABEL_WIDTH,
-                                        definition["doc"].as_str(),
-                                        using_default,
-                                        row_error,
-                                    );
+                                    let label = ui.allocate_space(egui::vec2(LABEL_WIDTH, 24.));
                                     let empty_array = array
                                         && count > 0
                                         && ui
@@ -1233,26 +1213,6 @@ impl EditorApp {
                                 },
                             )
                             .inner;
-                        egui::Popup::context_menu(&label)
-                            .frame(source_controls::context_menu_frame(ui.style()))
-                            .show(|ui| {
-                                if source_controls::context_menu_item(ui, "Edit field definition")
-                                    .clicked()
-                                {
-                                    self.select_field_definition(
-                                        ui.ctx(),
-                                        owner["defUid"].as_i64(),
-                                        uid,
-                                    );
-                                    if let Some(owner) = self.field_owner {
-                                        self.definition_uid = Some(owner);
-                                        self.show_panel(Some(Panel::Entities));
-                                    } else {
-                                        self.show_panel(Some(Panel::Fields));
-                                    }
-                                    ui.close();
-                                }
-                            });
                         let value_width = (width - LABEL_WIDTH - 2.).max(30.);
                         let value = ui.allocate_ui_with_layout(
                             egui::vec2(value_width, 26.),
@@ -1326,6 +1286,12 @@ impl EditorApp {
                                                     &definition,
                                                 )
                                             };
+                                            // Center on the control before validation messages are added.
+                                            // Arrays keep the label above their separate "Empty array" link.
+                                            if !array {
+                                                label_rect.min.y = ui.min_rect().top();
+                                                label_rect.max.y = ui.min_rect().bottom();
+                                            }
                                             if let Some(value) = value {
                                                 let cancel_picker = empty_array
                                                     || matches!(
@@ -1379,6 +1345,46 @@ impl EditorApp {
                             },
                         );
                         value_rect = value.response.rect;
+                        let name = text(field, "__identifier", "Field");
+                        let label = if array {
+                            if let Some(max) =
+                                definition["arrayMaxLength"].as_u64().filter(|max| *max > 0)
+                            {
+                                format!("{name} {count}/{max}")
+                            } else {
+                                format!("{name} {count}")
+                            }
+                        } else {
+                            name.to_owned()
+                        };
+                        let label = source_controls::field_instance_label(
+                            ui,
+                            &label,
+                            ui.interact(label_rect, label_id, egui::Sense::click()),
+                            definition["doc"].as_str(),
+                            using_default,
+                            row_error,
+                        );
+                        egui::Popup::context_menu(&label)
+                            .frame(source_controls::context_menu_frame(ui.style()))
+                            .show(|ui| {
+                                if source_controls::context_menu_item(ui, "Edit field definition")
+                                    .clicked()
+                                {
+                                    self.select_field_definition(
+                                        ui.ctx(),
+                                        owner["defUid"].as_i64(),
+                                        uid,
+                                    );
+                                    if let Some(owner) = self.field_owner {
+                                        self.definition_uid = Some(owner);
+                                        self.show_panel(Some(Panel::Entities));
+                                    } else {
+                                        self.show_panel(Some(Panel::Fields));
+                                    }
+                                    ui.close();
+                                }
+                            });
                     });
                     let rect = row.response.rect;
                     let mut shapes = Vec::new();
@@ -4674,7 +4680,7 @@ mod tests {
         frame(&mut app, vec![]);
         let output = frame(&mut app, vec![]);
         assert!(
-            (point(&output, "Count").y - point(&output, "7").y).abs() < 8.,
+            (point(&output, "Count").y - point(&output, "7").y).abs() <= 1.,
             "field label and value must share a row"
         );
         let pos = point(&output, "Default");

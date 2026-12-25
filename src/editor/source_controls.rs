@@ -1347,12 +1347,12 @@ fn help_badge(ui: &mut egui::Ui, help: &str, below: bool) -> egui::Response {
 pub(super) fn field_instance_label(
     ui: &mut egui::Ui,
     name: &str,
-    width: f32,
+    response: egui::Response,
     help: Option<&str>,
     using_default: bool,
     has_error: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.), Sense::click());
+    let rect = response.rect;
     let reserve = if help.is_some() { 40. } else { 8. };
     let mut label = RichText::new(name).color(theme::TEXT);
     if has_error {
@@ -1363,18 +1363,20 @@ pub(super) fn field_instance_label(
     let galley = egui::WidgetText::from(label).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
-        (width - reserve).max(0.),
+        (rect.width() - reserve).max(0.),
         theme::TextRole::PropertyLabel.font(),
     );
     let truncated = galley.elided;
     ui.painter().galley(
-        egui::pos2(rect.right() - reserve - galley.size().x, rect.top() + 4.),
+        Align2::RIGHT_CENTER
+            .anchor_size(rect.right_center() - egui::vec2(reserve, 0.), galley.size())
+            .min,
         galley,
         theme::TEXT,
     );
     let help_hovered = if let Some(help) = help {
-        let badge = Rect::from_min_size(
-            rect.right_top() + egui::vec2(-32., 4.),
+        let badge = Rect::from_center_size(
+            rect.right_center() - egui::vec2(20., 0.),
             egui::vec2(24., 16.),
         );
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(badge));
@@ -3051,7 +3053,9 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        field_instance_label(ui, name, 72., None, false, false);
+                        let (_, response) =
+                            ui.allocate_exact_size(egui::vec2(72., 24.), Sense::click());
+                        field_instance_label(ui, name, response, None, false, false);
                     });
                 },
             );
