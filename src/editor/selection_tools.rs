@@ -311,6 +311,13 @@ impl EditorApp {
             })
     }
 
+    fn replace_selection_group(&mut self, group: Value) {
+        if let Some(project) = &mut self.project {
+            project.selected_cells.get_mut().clear();
+        }
+        self.selection_group = Some(group);
+    }
+
     pub(super) fn set_selection_group(&mut self, group: Value) {
         self.pick_cycle = None;
         if self
@@ -360,7 +367,7 @@ impl EditorApp {
                     ((b[0] - a[0]) / grid).ceil() as i32,
                     ((b[1] - a[1]) / grid).ceil() as i32,
                 ]);
-                self.selection_group = Some(group);
+                self.replace_selection_group(group);
                 return;
             }
             self.selection = Some([
@@ -376,7 +383,7 @@ impl EditorApp {
                 (group["size"][1].as_f64().unwrap_or(0.0) as f32 / grid).ceil() as i32,
             ]);
         }
-        self.selection_group = Some(group);
+        self.replace_selection_group(group);
     }
     fn selectable_layers(&self) -> Vec<usize> {
         let Some(project) = &self.project else {
@@ -510,7 +517,7 @@ impl EditorApp {
                         self.panel = None;
                     }
                 }
-                self.selection_group = Some(group);
+                self.replace_selection_group(group);
                 self.selection = Some(region);
             }
             Err(e) => {

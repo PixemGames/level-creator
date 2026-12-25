@@ -1,6 +1,6 @@
 use super::{pair, tile_anchor};
 use eframe::egui::{Pos2, Rect};
-use ldtk_core::Project;
+use ldtk_core::{LevelKey, Project};
 use serde_json::Value;
 use std::{
     cell::{RefCell, RefMut},
@@ -61,11 +61,16 @@ pub(super) fn visible_chunks<'a>(
         })
 }
 
+/// Layer-local rectangles and occupancy for the current selection only.
+/// Projection and clipping still depend on the viewport on every frame.
+pub(crate) type SelectionCells = HashMap<(LevelKey, usize), Vec<(Rect, bool)>>;
+
 /// Keep the index with the live editor document, outside saved files and undo snapshots.
 pub(crate) struct EditorProject {
     model: Project,
     trimming: bool,
     pub(crate) tile_groups: TileGroups,
+    pub(crate) selected_cells: RefCell<SelectionCells>,
 }
 
 impl EditorProject {
@@ -89,6 +94,7 @@ impl From<Project> for EditorProject {
             model,
             trimming: false,
             tile_groups: TileGroups::default(),
+            selected_cells: RefCell::default(),
         }
     }
 }
@@ -103,6 +109,7 @@ impl Deref for EditorProject {
 impl DerefMut for EditorProject {
     fn deref_mut(&mut self) -> &mut Project {
         self.tile_groups.bounds.get_mut().clear();
+        self.selected_cells.get_mut().clear();
         &mut self.model
     }
 }

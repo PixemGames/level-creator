@@ -22,12 +22,6 @@ enum EntityHit {
 }
 
 fn entity_hit(project: &Project, entity: &Value, local: [f32; 2]) -> EntityHit {
-    let Some(def) = project.json["defs"]["entities"]
-        .as_array()
-        .and_then(|defs| defs.iter().find(|d| d["uid"] == entity["defUid"]))
-    else {
-        return EntityHit::Outside;
-    };
     let local = local.map(f32::trunc);
     let w = number(entity, "width", 16.);
     let h = number(entity, "height", 16.);
@@ -36,6 +30,12 @@ fn entity_hit(project: &Project, entity: &Value, local: [f32; 2]) -> EntityHit {
     if (local[0] - x).abs() > w + 8. || (local[1] - y).abs() > h + 8. {
         return EntityHit::Outside;
     }
+    let Some(def) = project.json["defs"]["entities"]
+        .as_array()
+        .and_then(|defs| defs.iter().find(|d| d["uid"] == entity["defUid"]))
+    else {
+        return EntityHit::Outside;
+    };
     let pivot = [number(def, "pivotX", 0.), number(def, "pivotY", 0.)];
     let left = (x - w * pivot[0] + 0.5).floor();
     let top = (y - h * pivot[1] + 0.5).floor();

@@ -1,5 +1,6 @@
 //! GenericLevelElementGroup selection fill and its two four-neighbour PixelOutline passes.
 use super::*;
+use canvas::tile_groups::SelectionCells;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mark {
@@ -9,7 +10,82 @@ enum Mark {
 const YELLOW: [f32; 4] = [1., 0.8, 0., 1.];
 const BLUE: [f32; 4] = [138. / 255., 183. / 255., 1., 1.];
 
-fn group_marks(project: &Project, key: LevelKey, view: &Viewport, group: &Value) -> Vec<Mark> {
+fn layer_cells(entry: &Value, layer: &Value, grid: f32) -> Vec<(Rect, bool)> {
+    let left = entry["rect"][0].as_i64().unwrap_or(0);
+    let top = entry["rect"][1].as_i64().unwrap_or(0);
+    let width = entry["clipboard"]["width"].as_i64().unwrap_or(0);
+    let tile_cell = |tile: &Value| {
+        let px = canvas::values(canvas::tile_anchor(tile));
+        [0, 1].map(|axis| {
+            (px.get(axis).and_then(Value::as_f64).unwrap_or(0.) / f64::from(grid)).floor() as i64
+        })
+    };
+    let mut cells = std::collections::BTreeSet::new();
+    if width > 0 {
+        for value in entry["cellMask"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+        {
+            cells.insert([left + value % width, top + value / width]);
+        }
+    }
+    for tile in entry["clipboard"]["gridTiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let [x, y] = tile_cell(tile);
+        cells.insert([left + x, top + y]);
+    }
+    if cells.is_empty() {
+        return Vec::new();
+    }
+    let columns = number(layer, "__cWid", 0.) as i64;
+    let occupied_tiles = layer["gridTiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(tile_cell)
+        .collect::<HashSet<_>>();
+    cells
+        .into_iter()
+        .map(|[x, y]| {
+            let has_value = x >= 0
+                && y >= 0
+                && x < columns
+                && layer["intGridCsv"]
+                    .get((y * columns + x) as usize)
+                    .is_some_and(|v| v.as_i64().is_some_and(|v| v != 0))
+                || occupied_tiles.contains(&[x, y]);
+            let rect = Rect::from_min_max(
+                egui::pos2(x as f32 * grid, y as f32 * grid),
+                egui::pos2((x + 1) as f32 * grid, (y + 1) as f32 * grid),
+            );
+            (rect, has_value)
+        })
+        .collect()
+}
+
+fn entity_mark(entity: &Value, transform: Option<canvas::Transform>) -> Mark {
+    let at = |local| -> egui::Pos2 { transform.map_or(local, |t| t.point(local)).into() };
+    let w = number(entity, "width", 16.);
+    let h = number(entity, "height", 16.);
+    let x = entity["px"][0].as_f64().unwrap_or(0.) as f32
+        - entity["__pivot"][0].as_f64().unwrap_or(0.) as f32 * w;
+    let y = entity["px"][1].as_f64().unwrap_or(0.) as f32
+        - entity["__pivot"][1].as_f64().unwrap_or(0.) as f32 * h;
+    Mark::Rect(Rect::from_two_pos(at([x, y]), at([x + w, y + h])), YELLOW)
+}
+
+fn group_marks(
+    project: &Project,
+    key: LevelKey,
+    view: &Viewport,
+    group: &Value,
+    cache: &mut SelectionCells,
+) -> Vec<Mark> {
     let mut marks = Vec::new();
     for r in group["originalRects"].as_array().into_iter().flatten() {
         marks.push(Mark::Rect(
@@ -38,81 +114,43 @@ fn group_marks(project: &Project, key: LevelKey, view: &Viewport, group: &Value)
         let transform = canvas::editing_transform(project, key, index, view);
         let at = |local| -> egui::Pos2 { transform.map_or(local, |t| t.point(local)).into() };
         let scale = (at([1., 0.]).x - at([0., 0.]).x).abs();
-        let left = entry["rect"][0].as_i64().unwrap_or(0);
-        let top = entry["rect"][1].as_i64().unwrap_or(0);
-        let width = entry["clipboard"]["width"].as_i64().unwrap_or(0);
-        let tile_cell = |tile: &Value| {
-            let px = canvas::values(canvas::tile_anchor(tile));
-            [0, 1].map(|axis| {
-                (px.get(axis).and_then(Value::as_f64).unwrap_or(0.) / f64::from(grid)).floor()
-                    as i64
-            })
-        };
-        let mut cells = std::collections::BTreeSet::new();
-        if width > 0 {
-            for value in entry["cellMask"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_i64)
-            {
-                cells.insert([left + value % width, top + value / width]);
-            }
-        }
-        for tile in entry["clipboard"]["gridTiles"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let [x, y] = tile_cell(tile);
-            cells.insert([left + x, top + y]);
-        }
-        let columns = number(layer, "__cWid", 0.) as i64;
-        let occupied_tiles = layer["gridTiles"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(tile_cell)
-            .collect::<HashSet<_>>();
-        let live_entities = layer["entityInstances"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|entity| entity["iid"].as_str().map(|iid| (iid, entity)))
-            .collect::<std::collections::HashMap<_, _>>();
         let clip = if selection_click::is_parallax_grid(project, layer) {
             let [_, _, w, h] = canvas::bounds(project, key, false);
             Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))
         } else {
             Rect::EVERYTHING
         };
-        for [x, y] in cells {
-            let has_value = x >= 0
-                && y >= 0
-                && x < columns
-                && layer["intGridCsv"]
-                    .get((y * columns + x) as usize)
-                    .is_some_and(|v| v.as_i64().is_some_and(|v| v != 0))
-                || occupied_tiles.contains(&[x, y]);
-            let color = if has_value {
-                YELLOW
-            } else {
-                [BLUE[0], BLUE[1], BLUE[2], 0.6]
-            };
-            let rect = Rect::from_two_pos(
-                at([x as f32 * grid, y as f32 * grid]),
-                at([(x + 1) as f32 * grid, (y + 1) as f32 * grid]),
-            )
-            .intersect(clip);
+        let cells = cache
+            .entry((key, index))
+            .or_insert_with(|| layer_cells(entry, layer, grid));
+        for &(local, has_value) in cells.iter() {
+            let rect =
+                Rect::from_two_pos(at(local.min.into()), at(local.max.into())).intersect(clip);
             if rect.is_positive() {
+                let color = if has_value {
+                    YELLOW
+                } else {
+                    [BLUE[0], BLUE[1], BLUE[2], 0.6]
+                };
                 marks.push(Mark::Rect(rect, color));
             }
         }
-        for selected in entry["clipboard"]["entityInstances"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
+        let selected_entities = canvas::values(&entry["clipboard"]["entityInstances"]);
+        let points = canvas::values(&entry["points"]);
+        let entities = canvas::values(&layer["entityInstances"]);
+        if points.is_empty() && selected_entities.len() <= 1 {
+            if let Some(iid) = selected_entities.first().and_then(|e| e["iid"].as_str())
+                && let Some(entity) = entities.iter().find(|e| e["iid"] == iid)
+            {
+                marks.push(entity_mark(entity, transform));
+            }
+            continue;
+        }
+        let live_entities = entities
+            .iter()
+            .filter_map(|entity| entity["iid"].as_str().map(|iid| (iid, entity)))
+            .collect::<std::collections::HashMap<_, _>>();
+        for selected in selected_entities {
             let Some(entity) = selected["iid"]
                 .as_str()
                 .and_then(|iid| live_entities.get(iid))
@@ -120,18 +158,9 @@ fn group_marks(project: &Project, key: LevelKey, view: &Viewport, group: &Value)
             else {
                 continue;
             };
-            let w = number(entity, "width", 16.);
-            let h = number(entity, "height", 16.);
-            let x = entity["px"][0].as_f64().unwrap_or(0.) as f32
-                - entity["__pivot"][0].as_f64().unwrap_or(0.) as f32 * w;
-            let y = entity["px"][1].as_f64().unwrap_or(0.) as f32
-                - entity["__pivot"][1].as_f64().unwrap_or(0.) as f32 * h;
-            marks.push(Mark::Rect(
-                Rect::from_two_pos(at([x, y]), at([x + w, y + h])),
-                YELLOW,
-            ));
+            marks.push(entity_mark(entity, transform));
         }
-        for point in entry["points"].as_array().into_iter().flatten() {
+        for point in points {
             let value = point["entityIid"]
                 .as_str()
                 .and_then(|iid| live_entities.get(iid))
@@ -231,6 +260,23 @@ fn outline_pixel(current: [u8; 4], neighbor: u8, color: [f32; 3], knockout: f32)
     .map(pack_channel)
 }
 
+// Long runs of selection pixels share the same fill and edge coverage.
+// Reuse the last blend within this pass, including across adjacent scanlines.
+fn outline_blender(color: [f32; 3], knockout: f32) -> impl FnMut([u8; 4], u8) -> [u8; 4] {
+    let mut last = None;
+    move |current, neighbor| {
+        if let Some((pixel, alpha, result)) = last
+            && current == pixel
+            && neighbor == alpha
+        {
+            return result;
+        }
+        let result = outline_pixel(current, neighbor, color, knockout);
+        last = Some((current, neighbor, result));
+        result
+    }
+}
+
 fn pixel_outline(
     input: &[[u8; 4]],
     grid: &OutlineGrid,
@@ -239,15 +285,23 @@ fn pixel_outline(
 ) -> Vec<[u8; 4]> {
     let width = grid.width;
     let alpha = |x: usize, y: usize| input[y * width + x][3];
+    let mut blend = outline_blender(color, knockout);
     input
         .iter()
         .enumerate()
         .map(|(index, &current)| {
-            if current[3] == 255 && knockout == 1. {
-                return current;
+            // Opaque pixels have zero edge coverage regardless of neighbours.
+            if current[3] == 255 {
+                return if knockout == 1. {
+                    current
+                } else {
+                    blend(current, 0)
+                };
             }
-            let neighbor = grid.neighbor_alpha(index % width, index / width, alpha);
-            outline_pixel(current, neighbor, color, knockout)
+            blend(
+                current,
+                grid.neighbor_alpha(index % width, index / width, alpha),
+            )
         })
         .collect()
 }
@@ -404,22 +458,29 @@ fn raster_sampled(
             // The outer pass needs the inner RGBA at the output texel and only
             // the inner alpha at adjacent texels.
             let alpha = |x: usize, y: usize| strip[y * grid.width + x][3];
+            let opaque_alpha = pack_channel(INNER_KNOCKOUT);
             let inner_alpha = |x, y| {
+                let current = alpha(x, y);
+                if current == 255 {
+                    return opaque_alpha;
+                }
                 let neighbors = grid.neighbor_alpha(x, y, alpha);
-                pack_channel(outline_coverage(alpha(x, y), neighbors, INNER_KNOCKOUT).1)
+                pack_channel(outline_coverage(current, neighbors, INNER_KNOCKOUT).1)
             };
+            let mut inner = outline_blender(INNER_COLOR, INNER_KNOCKOUT);
+            let mut outer = outline_blender([0.; 3], 1.);
             pixels.extend(samples.map(|(x, y)| {
-                let neighbors = grid.neighbor_alpha(x, y, alpha);
-                let first = outline_pixel(
-                    strip[y * grid.width + x],
-                    neighbors,
-                    INNER_COLOR,
-                    INNER_KNOCKOUT,
-                );
+                let current = strip[y * grid.width + x];
+                let neighbors = if current[3] == 255 {
+                    0
+                } else {
+                    grid.neighbor_alpha(x, y, alpha)
+                };
+                let first = inner(current, neighbors);
                 let result = if first[3] == 255 {
                     first
                 } else {
-                    outline_pixel(first, grid.neighbor_alpha(x, y, inner_alpha), [0.; 3], 1.)
+                    outer(first, grid.neighbor_alpha(x, y, inner_alpha))
                 };
                 premultiplied(result)
             }));
@@ -588,24 +649,23 @@ impl EditorApp {
             return;
         };
         if let Some(group) = &self.selection_group {
-            paint_marks(
-                ui,
-                rect,
+            let marks = group_marks(
+                project,
+                key,
                 &self.viewport,
-                &group_marks(project, key, &self.viewport, group),
+                group,
+                &mut project.selected_cells.borrow_mut(),
             );
-        } else if let Some(entity) = self
-            .entity_index
-            .and_then(|i| project.layer(key, self.layer)?["entityInstances"].get(i))
-        {
-            let layer = project.layer(key, self.layer).unwrap();
-            let group = serde_json::json!({"layers":[{"layerDefUid":layer["layerDefUid"],"clipboard":{"entityInstances":[{"iid":entity["iid"]}]}}]});
-            paint_marks(
-                ui,
-                rect,
-                &self.viewport,
-                &group_marks(project, key, &self.viewport, &group),
-            );
+            paint_marks(ui, rect, &self.viewport, &marks);
+        } else {
+            project.selected_cells.borrow_mut().clear();
+            if let Some(entity) = self
+                .entity_index
+                .and_then(|i| project.layer(key, self.layer)?["entityInstances"].get(i))
+            {
+                let transform = canvas::editing_transform(project, key, self.layer, &self.viewport);
+                paint_marks(ui, rect, &self.viewport, &[entity_mark(entity, transform)]);
+            }
         }
     }
     pub(super) fn draw_entity_move_arrow(&self, ui: &egui::Ui, rect: Rect) {
@@ -788,6 +848,60 @@ mod tests {
     }
 
     #[test]
+    fn panning_reuses_selected_tiles_until_the_selection_or_document_changes() {
+        let mut project = Project::new();
+        let key = project.level_keys()[0];
+        let uid = project.add_layer("Sky", "Tiles", 16).unwrap();
+        project
+            .update_layer_properties(
+                uid,
+                &json!({"parallaxFactorX":0.5, "parallaxScaling":false}),
+            )
+            .unwrap();
+        project.layer_mut(key, 0).unwrap()["gridTiles"] = json!([
+            {"px":[0,0],"src":[0,0],"f":0,"t":0},
+            {"px":[16,0],"src":[0,0],"f":0,"t":0}
+        ]);
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        app.settings.value["emptySpaceSelection"] = json!(false);
+        app.viewport.center = [128., 128.];
+        app.capture_selection([0, 0, 1, 1]);
+        let ctx = egui::Context::default();
+        let draw = |app: &EditorApp| {
+            canvas::TILE_ANCHOR_READS.with(|n| n.set(0));
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.draw_selection_highlight(ui, ui.max_rect());
+                });
+            });
+            let image = output
+                .textures_delta
+                .set
+                .into_iter()
+                .find(|(id, _)| *id != egui::TextureId::default())
+                .map(|(_, delta)| delta.image);
+            (canvas::TILE_ANCHOR_READS.with(|n| n.get()), image)
+        };
+        let (reads, full) = draw(&app);
+        assert!(reads > 0);
+        app.viewport.center[0] -= 16.;
+        let (reads, clipped) = draw(&app);
+        assert_eq!(reads, 0, "panning re-read tile anchors");
+        assert_eq!(clipped.unwrap().width() + 8, full.unwrap().width());
+        app.capture_selection([1, 0, 1, 1]);
+        let (reads, next) = draw(&app);
+        assert!(reads > 0 && next.is_some());
+        app.project.as_mut().unwrap().layer_mut(key, 0).unwrap()["gridTiles"][1]["px"] =
+            json!([64, 0]);
+        let (reads, updated) = draw(&app);
+        assert!(
+            reads > 0 && updated.is_some(),
+            "moving a live tile must refresh the highlight"
+        );
+    }
+
+    #[test]
     fn sparse_selected_cells_leave_the_hole_unmarked_and_points_are_circles() {
         let mut p = Project::new();
         p.add_layer("Ground", "IntGrid", 16).unwrap();
@@ -818,7 +932,13 @@ mod tests {
         let group = p
             .copy_selection_group(key, &[grid_layer, entity_layer], [0, 0, 144, 96])
             .unwrap();
-        let marks = group_marks(&p, key, &Viewport::default(), &group);
+        let marks = group_marks(
+            &p,
+            key,
+            &Viewport::default(),
+            &group,
+            &mut SelectionCells::default(),
+        );
         assert!(marks.contains(&Mark::Rect(
             Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(16., 16.)),
             YELLOW
@@ -847,7 +967,7 @@ mod tests {
             center: [200., 100.],
             ..Viewport::default()
         };
-        let marks = group_marks(&p, key, &view, &group);
+        let marks = group_marks(&p, key, &view, &group, &mut SelectionCells::default());
         assert!(marks.contains(&Mark::Rect(
             Rect::from_min_max(egui::pos2(128., 70.), egui::pos2(136., 78.)),
             YELLOW
@@ -873,7 +993,7 @@ mod tests {
             ..Viewport::default()
         };
         assert_eq!(
-            group_marks(&p, key, &view, &group),
+            group_marks(&p, key, &view, &group, &mut SelectionCells::default()),
             vec![Mark::Rect(
                 Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(16., 8.)),
                 YELLOW

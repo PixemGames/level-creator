@@ -103,31 +103,21 @@ pub(super) fn entity_links(entity: &Value) -> impl Iterator<Item = EntityLink<'_
 
 impl EditorApp {
     pub(super) fn show_entity_inspector(&mut self, ctx: &egui::Context) {
-        if self
-            .selected
-            .and_then(|key| {
-                self.project.as_ref()?.layer(key, self.layer)?["entityInstances"]
-                    .get(self.entity_index?)
-            })
-            .is_none()
-        {
+        let Some(entity) = self.selected.and_then(|key| {
+            self.project.as_ref()?.layer(key, self.layer)?["entityInstances"]
+                .get(self.entity_index?)
+        }) else {
             self.show_panel(None);
             return;
-        }
+        };
         let mut state = ctx
             .data(|data| data.get_temp::<State>(state_id()))
             .unwrap_or_default();
-        let iid = self
-            .project
-            .as_ref()
-            .unwrap()
-            .layer(self.selected.unwrap(), self.layer)
-            .unwrap()["entityInstances"][self.entity_index.unwrap()]["iid"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
+        let iid = text(entity, "iid", "");
         let changed_entity = state.entity_iid != iid;
-        state.entity_iid = iid;
+        if changed_entity {
+            iid.clone_into(&mut state.entity_iid);
+        }
         let occupied = matches!(
             self.gesture,
             Some(
@@ -263,7 +253,6 @@ impl EditorApp {
         let Some(def) = project.json["defs"]["entities"]
             .as_array()
             .and_then(|defs| defs.iter().find(|d| d["uid"] == entity["defUid"]))
-            .cloned()
         else {
             return;
         };
@@ -300,7 +289,7 @@ impl EditorApp {
                         egui::vec2(ui.available_width().max(1.), edit.rect.height()),
                         Sense::hover(),
                     );
-                    let caption = definition_names::Caption::entity(&def, locale::tr(ui, "Entity"));
+                    let caption = definition_names::Caption::entity(def, locale::tr(ui, "Entity"));
                     let elided = caption.paint(
                         ui,
                         rect,
@@ -318,6 +307,22 @@ impl EditorApp {
         if locked {
             ui.colored_label(theme::ACCENT, locale::tr(ui, "Layer locked"));
         }
+        // Only these values outlive the immutable project borrow. A definition
+        // also owns all its field definitions, icons and default values.
+        let doc = def["doc"]
+            .as_str()
+            .filter(|doc| !doc.is_empty())
+            .map(str::to_owned);
+        let resize = [
+            ("resizableX", "minWidth", "maxWidth"),
+            ("resizableY", "minHeight", "maxHeight"),
+        ]
+        .map(|(enabled, min, max)| {
+            (
+                def[enabled] == true,
+                [number(def, min, 1.) as i32, number(def, max, 32767.) as i32],
+            )
+        });
         if edit {
             self.definition_uid = def["uid"].as_i64();
             self.show_panel(Some(Panel::Entities));
@@ -474,22 +479,14 @@ impl EditorApp {
                                     ui.label(if axis == 0 { "," } else { ";" });
                                 }
                                 for (axis, dimension) in size.iter_mut().enumerate() {
-                                    let (enabled, min, max) = if axis == 0 {
-                                        ("resizableX", "minWidth", "maxWidth")
-                                    } else {
-                                        ("resizableY", "minHeight", "maxHeight")
-                                    };
-                                    let bounds = [
-                                        number(&def, min, 1.) as i32,
-                                        number(&def, max, 32767.) as i32,
-                                    ];
+                                    let (enabled, bounds) = resize[axis];
                                     if let Some(v) = coordinate(
                                         ui,
                                         if axis == 0 { "w" } else { "h" },
                                         *dimension,
                                         unit,
                                         bounds,
-                                        !readonly && def[enabled] == true,
+                                        !readonly && enabled,
                                         24.,
                                     ) {
                                         *dimension = v;
@@ -563,7 +560,7 @@ impl EditorApp {
                 });
             ui.add_space(6.);
         }
-        if let Some(doc) = def["doc"].as_str().filter(|doc| !doc.is_empty()) {
+        if let Some(doc) = doc {
             egui::Frame::new()
                 .fill(Color32::from_rgb(39, 63, 47))
                 .stroke(Stroke::new(1_f32, Color32::from_rgb(94, 171, 107)))
