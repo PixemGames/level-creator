@@ -1598,15 +1598,19 @@ mod tests {
         };
         group_offsets(&mut app, 0.);
         group_offsets(&mut app, 1.);
-        let empty = group_offsets(&mut app, 2.);
-        assert_eq!(
-            empty,
-            if MAC_APP_STORE {
-                vec![112., 466.]
-            } else {
-                vec![112., 466., 536.]
+        let expected_offsets = |next: f32| {
+            let mut offsets = vec![112., next];
+            if !MAC_APP_STORE {
+                // The empty Playtest hint uses the system font. Only its line height varies.
+                let line_height = ctx
+                    .fonts_mut(|fonts| fonts.row_height(&FontId::proportional(14.)))
+                    .round();
+                let header_and_spacing = 28. + 2. * (1. + 4. + 4.) + 8.;
+                offsets.push(next + header_and_spacing + line_height);
             }
-        );
+            offsets
+        };
+        assert_eq!(group_offsets(&mut app, 2.), expected_offsets(466.));
 
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("Wide.png");
@@ -1623,14 +1627,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             app.assets.poll(&ctx);
         }
-        assert_eq!(
-            group_offsets(&mut app, 3.),
-            if MAC_APP_STORE {
-                vec![112., 516.]
-            } else {
-                vec![112., 516., 586.]
-            }
-        );
+        assert_eq!(group_offsets(&mut app, 3.), expected_offsets(516.));
     }
 
     #[test]
