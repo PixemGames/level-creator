@@ -78,9 +78,18 @@ impl EditorApp {
                 patch["identifier"] = json!(name);
             }
             let mut show = def["showName"].as_bool().unwrap_or(true);
-            if source_checkbox(ui, &mut show, "Show identifier").changed() {
+            if source_checkbox(ui, &mut show, "Show on canvas").changed() {
                 patch["showName"] = json!(show);
             }
+        });
+        let mut display_name = None;
+        row_width(ui, "Display name", 108., |ui| {
+            display_name = ui_fields::buffered_text_sized(
+                ui,
+                ("entity-display-name", uid),
+                definition_names::display_name(&def).unwrap_or_default(),
+                egui::vec2((ui.available_width() - 150.).max(80.), 33.),
+            );
         });
         ui.add_space(5.);
         let atlas = def["tilesetId"]
@@ -661,7 +670,7 @@ impl EditorApp {
             self.settings
                 .set_ui_state_int("extraEntityDetails", None, i64::from(settings_next));
         }
-        if (changed(&patch) || ui_atlas_choice.is_some())
+        if (changed(&patch) || ui_atlas_choice.is_some() || display_name.is_some())
             && self
                 .edit("Entity definition changed", |p| {
                     if let Some(choice) = editor_atlas_choice {
@@ -686,7 +695,13 @@ impl EditorApp {
                             |uid| json!({"tilesetUid":uid,"x":0,"y":0,"w":0,"h":0}),
                         );
                     }
-                    p.update_entity_definition(uid, &patch)
+                    if changed(&patch) {
+                        p.update_entity_definition(uid, &patch)?;
+                    }
+                    if let Some(name) = display_name.as_deref() {
+                        definition_names::set_display_name(p, "entities", uid, name)?;
+                    }
+                    Ok(())
                 })
                 .is_some()
         {

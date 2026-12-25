@@ -139,7 +139,7 @@ pub(super) fn status_element(
     let def = canvas::values(&project.json["defs"]["entities"])
         .iter()
         .find(|def| def["uid"] == entity["defUid"])?;
-    let name = def["identifier"].as_str()?;
+    let name = definition_names::label(def, def["identifier"].as_str()?);
     let label = if let Some(field) = field {
         let field = canvas::values(&def["fieldDefs"])
             .iter()

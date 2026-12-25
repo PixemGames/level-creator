@@ -112,7 +112,7 @@ impl EditorApp {
                         .filter_map(|layer| {
                             let uid = layer["uid"].as_i64()?;
                             (layer["type"] == "Entities" && uid != state.source)
-                                .then(|| (uid, layer_names::choice(layer, fallback)))
+                                .then(|| (uid, definition_names::choice(layer, fallback)))
                         })
                         .collect();
                     let current = choices

@@ -333,12 +333,12 @@ fn layer_ui_tags_create_and_rename_shared_tags_only_in_layer_ui() {
     let output = frame(&mut app, &ctx, vec![]);
     click(&mut app, &ctx, label(&output, "shared").center());
     frame(&mut app, &ctx, vec![]);
-    type_focused(&mut app, &ctx, "other area");
+    type_focused(&mut app, &ctx, "別の_区域");
     assert_eq!(layer(&app, uid)["uiFilterTags"], json!(["shared"]));
     let output = frame(&mut app, &ctx, vec![]);
     click(&mut app, &ctx, label(&output, "Rename everywhere").center());
-    assert_eq!(layer(&app, uid)["uiFilterTags"], json!(["other_area"]));
-    assert_eq!(layer(&app, other)["uiFilterTags"], json!(["other_area"]));
+    assert_eq!(layer(&app, uid)["uiFilterTags"], json!(["別の_区域"]));
+    assert_eq!(layer(&app, other)["uiFilterTags"], json!(["別の_区域"]));
     assert_eq!(layer(&app, other)["requiredTags"], json!(["shared"]));
     assert_eq!(
         app.project.as_ref().unwrap().json["defs"]["entities"][0]["tags"],
@@ -370,11 +370,10 @@ fn entity_layer_tag_filters_recall_entity_tags_and_exclude_either_current_filter
         .unwrap();
     click(&mut app, &ctx, empty.center());
     let output = frame(&mut app, &ctx, vec![]);
-    label(&output, "FROM_LAYER");
-    assert!(labels(&output, "LAYER_UI").is_empty());
-    assert!(labels(&output, "EXCLUDED_NOW").is_empty());
+    label(&output, "from_layer");
+    assert!(labels(&output, "layer_ui").is_empty());
     assert_eq!(labels(&output, "excluded_now").len(), 1);
-    click(&mut app, &ctx, label(&output, "FROM_ENTITY").center());
+    click(&mut app, &ctx, label(&output, "from_entity").center());
     assert_eq!(layer(&app, uid)["requiredTags"], json!(["from_entity"]));
     assert_eq!(layer(&app, uid)["excludedTags"], json!(["excluded_now"]));
 }

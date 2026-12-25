@@ -19,7 +19,7 @@ pub(super) fn reference_card(
     let target = found.level;
     let level = project.level(target).expect("level of a resolved entity");
     let entity = found.entity;
-    let name = text(entity, "__identifier", "Entity");
+    let name = definition_names::entity(project, entity);
     let level_name = text(level, "identifier", "");
     let location = if target.world != source.world
         && let Some(world) = target.world

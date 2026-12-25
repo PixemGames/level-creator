@@ -750,7 +750,7 @@ fn entity_reference_select(ui: &mut egui::Ui, project: &Project, value: &Value) 
             format!(
                 "{} / {} ({}, {})",
                 text(span.level, "identifier", "Level"),
-                text(entity, "__identifier", "Entity"),
+                definition_names::entity(project, entity),
                 entity["px"][0],
                 entity["px"][1]
             )

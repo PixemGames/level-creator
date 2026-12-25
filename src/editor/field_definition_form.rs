@@ -814,8 +814,7 @@ impl EditorApp {
                         let owner_name = entities
                             .iter()
                             .find(|entity| entity["uid"].as_i64() == self.field_owner)
-                            .and_then(|entity| entity["identifier"].as_str())
-                            .unwrap_or("");
+                            .map_or("", |entity| definition_names::label(entity, ""));
                         let same =
                             locale::format(ui, "Only another '{name}'s", &[("name", owner_name)]);
                         let policies = ["Any", "OnlySame", "OnlyTags", "OnlySpecificEntity"];
@@ -857,10 +856,12 @@ impl EditorApp {
                                 }
                             }
                             if policy == "OnlySpecificEntity" {
-                                let options: Vec<_> = entities
+                                let names: Vec<_> = entities
                                     .iter()
-                                    .map(|entity| text(entity, "identifier", "Entity"))
+                                    .map(|entity| definition_names::choice(entity, "Entity"))
                                     .collect();
+                                let options: Vec<_> =
+                                    names.iter().map(|name| name.as_ref()).collect();
                                 let current = entities.iter().position(|entity| {
                                     entity["uid"] == def["allowedRefsEntityUid"]
                                 });

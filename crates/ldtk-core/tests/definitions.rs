@@ -49,6 +49,11 @@ fn rename_entity_tags_can_update_related_filters_atomically() {
     .unwrap();
     p.update_field_definition(field, &json!({"allowedRefTags":["enemy"]}))
         .unwrap();
+    let level_field = p
+        .add_field_definition(None, "Target", "EntityRef", false)
+        .unwrap();
+    p.update_field_definition(level_field, &json!({"allowedRefTags":["enemy"]}))
+        .unwrap();
     p.json["defs"]["entities"][1]
         .as_object_mut()
         .unwrap()
@@ -58,11 +63,11 @@ fn rename_entity_tags_can_update_related_filters_atomically() {
         .unwrap()
         .remove("excludedTags");
     let before = p.json.clone();
-    p.rename_definition_tag("entities", first, "enemy", "red foe", false)
+    p.rename_definition_tag("entities", first, "enemy", "敌人_Elite", false)
         .unwrap();
     assert_eq!(
         p.json["defs"]["entities"][0]["tags"],
-        json!(["boss", "red_foe"])
+        json!(["boss", "敌人_Elite"])
     );
     assert_eq!(p.json["defs"]["entities"][1]["tags"], json!(["enemy"]));
     assert_eq!(
@@ -70,22 +75,26 @@ fn rename_entity_tags_can_update_related_filters_atomically() {
         json!(["enemy"])
     );
     p.json = before;
-    p.rename_definition_tag("entities", first, "enemy", "red foe", true)
+    p.rename_definition_tag("entities", first, "enemy", "敌人_Elite", true)
         .unwrap();
-    assert_eq!(p.json["defs"]["entities"][1]["tags"], json!(["red_foe"]));
+    assert_eq!(p.json["defs"]["entities"][1]["tags"], json!(["敌人_Elite"]));
     assert_eq!(
         p.layer_def(layer).unwrap()["requiredTags"],
-        json!(["red_foe"])
+        json!(["敌人_Elite"])
     );
     assert_eq!(
         p.json["defs"]["entities"][0]["fieldDefs"][0]["allowedRefTags"],
-        json!(["red_foe"])
+        json!(["敌人_Elite"])
+    );
+    assert_eq!(
+        p.json["defs"]["levelFields"][0]["allowedRefTags"],
+        json!(["敌人_Elite"])
     );
     assert!(p.json["defs"]["entities"][1].get("fieldDefs").is_none());
     assert!(p.json["defs"]["layers"][0].get("excludedTags").is_none());
     let before = p.json.clone();
     assert!(
-        p.rename_definition_tag("entities", first, "red_foe", "***", true)
+        p.rename_definition_tag("entities", first, "敌人_Elite", "***", true)
             .is_err()
     );
     assert_eq!(p.json, before);
@@ -520,4 +529,57 @@ fn tileset_import_accepts_partial_edge_cells_and_clamps_grid_like_source() {
         .add_tileset(Path::new("huge.png"), 2, i32::MAX, 2)
         .unwrap();
     assert_eq!(project.tileset(huge).unwrap()["__cWid"], 1_073_741_824i64);
+}
+
+#[test]
+fn tags_keep_unicode_without_relaxing_identifiers() {
+    for name in [
+        "角色",
+        "Quest",
+        "ABC_Def",
+        "équipe",
+        "Cafe\u{301}",
+        "नायक",
+        "敵_01",
+        "한글",
+        "Герой",
+        "العربية",
+        "A__B",
+    ] {
+        assert_eq!(Project::cleanup_tag(name).as_deref(), Some(name));
+    }
+    for bad in [
+        "",
+        "_",
+        " ",
+        "角色 甲",
+        "abc\tdef",
+        "A　B",
+        "abc ",
+        "a-b",
+        "hi!",
+        " A",
+        "🔑",
+    ] {
+        assert!(!Project::valid_tag(bad), "{bad}");
+    }
+    assert_eq!(Project::cleanup_int_grid_identifier("角色"), None);
+    assert_eq!(
+        Project::cleanup_int_grid_identifier("red foe").as_deref(),
+        Some("red_foe")
+    );
+    let mut p = Project::new();
+    let a = p.add_entity_def("Actor", 16, 16).unwrap();
+    p.update_entity_definition(a, &json!({"tags":["角色"]}))
+        .unwrap();
+    let before = p.json.clone();
+    assert!(
+        p.update_entity_definition(a, &json!({"tags":["角色 A"]}))
+            .is_err()
+    );
+    assert!(
+        p.rename_definition_tag("entities", a, "角色", "角色 A", true)
+            .is_err()
+    );
+    assert_eq!(p.json, before);
 }

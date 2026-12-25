@@ -266,7 +266,7 @@ impl FillPreview {
 }
 
 fn entity_title(project: &Project, entity: &Value) -> String {
-    let mut title = text(entity, "__identifier", "").to_owned();
+    let mut title = definition_names::entity(project, entity).to_owned();
     let fields = canvas::values(&entity["fieldInstances"]);
     // Prefer the enum used for the instance's icon, regardless of its name.
     let kind = canvas::values(search::entity_field_defs(project, entity))
@@ -430,7 +430,7 @@ impl EditorApp {
                 .and_then(|uid| project.layer_def(uid))
                 .map_or_else(
                     || identifier.to_owned(),
-                    |def| layer_names::choice(def, identifier).into_owned(),
+                    |def| definition_names::choice(def, identifier).into_owned(),
                 )
         };
         let current = project
@@ -509,7 +509,7 @@ impl EditorApp {
                     let all = locale::format_ctx(
                         ctx,
                         "All {name} instances",
-                        &[("name", text(e, "__identifier", ""))],
+                        &[("name", definition_names::entity(project, e))],
                     );
                     let mut similar = vec![Row::new(all, FindSimilar(None))];
                     for (i, field) in canvas::values(&e["fieldInstances"]).iter().enumerate() {
@@ -649,7 +649,7 @@ impl EditorApp {
             let title = locale::format_ctx(
                 ctx,
                 "Layer {name}",
-                &[("name", layer_names::instance(project, layer))],
+                &[("name", definition_names::layer(project, layer))],
             );
             rows.push(
                 Row::submenu(
@@ -724,7 +724,12 @@ impl EditorApp {
             if !library::entity_allowed(e, def) {
                 continue;
             }
-            let make = || Row::new(text(e, "identifier", ""), Command::Place(index, uid));
+            let make = || {
+                Row::new(
+                    definition_names::choice(e, "").into_owned(),
+                    Command::Place(index, uid),
+                )
+            };
             if let Some(i) = self.recent_entities.iter().position(|v| *v == uid) {
                 recent.push((i, make()));
             }

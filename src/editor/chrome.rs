@@ -12,7 +12,7 @@ pub(super) const WORLD_SWITCHER: &str = "world-switcher";
 struct SidebarLayer {
     index: usize,
     uid: i64,
-    caption: layer_names::Caption,
+    caption: definition_names::Caption,
     kind: String,
     color: Option<Color32>,
     auto: bool,
@@ -1411,9 +1411,9 @@ impl EditorApp {
                             Some(SidebarLayer {
                                 index: i,
                                 uid,
-                                caption: layer_names::Caption::new(
+                                caption: definition_names::Caption::new(
                                     identifier,
-                                    layer_names::display_name(d),
+                                    definition_names::display_name(d),
                                     text(d, "doc", ""),
                                 ),
                                 kind: kind.to_owned(),
@@ -3871,7 +3871,7 @@ mod tests {
             )
             .unwrap();
         if let Some(display) = display {
-            layer_names::set_display_name(&mut project, generated, display).unwrap();
+            definition_names::set_display_name(&mut project, "layers", generated, display).unwrap();
         }
         let mut app = EditorApp::empty();
         app.set_project(project);

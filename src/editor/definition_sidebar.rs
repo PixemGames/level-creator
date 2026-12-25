@@ -78,7 +78,7 @@ pub(in crate::app) fn compact_definition_body(
 // Row controls can edit the project. Snapshot the display data without copying rules or atlas caches.
 struct DefinitionRow {
     uid: i64,
-    caption: layer_names::Caption,
+    caption: definition_names::Caption,
     color: Color32,
     layer_color: Option<Color32>,
     layer_type: String,
@@ -89,12 +89,14 @@ struct DefinitionRow {
 impl DefinitionRow {
     fn from_definition(def: &Value, kind: &str) -> Self {
         let identifier = text(def, "identifier", "Definition");
-        let caption = if kind == "layers"
-            && let Some(display) = layer_names::display_name(def)
+        let caption = if kind == "entities" {
+            definition_names::Caption::entity(def, identifier)
+        } else if kind == "layers"
+            && let Some(display) = definition_names::display_name(def)
         {
-            layer_names::Caption::new(identifier, Some(display), text(def, "doc", ""))
+            definition_names::Caption::new(identifier, Some(display), text(def, "doc", ""))
         } else {
-            layer_names::Caption::new(identifier, None, "")
+            definition_names::Caption::new(identifier, None, "")
         };
         let color_key = if kind == "layers" { "uiColor" } else { "color" };
         let tile = if number(&def["uiTileRect"], "w", 0.) > 0. {
@@ -182,10 +184,11 @@ impl EditorApp {
             let filtering = !filter.is_empty();
             let matches_filter = |def: &Value| {
                 !filtering
-                    || text(def, "identifier", "").to_lowercase().contains(&filter)
-                    || kind == "layers"
-                        && layer_names::display_name(def)
-                            .is_some_and(|name| name.to_lowercase().contains(&filter))
+                    || if matches!(kind, "layers" | "entities") {
+                        definition_names::matches(def, &filter)
+                    } else {
+                        text(def, "identifier", "").to_lowercase().contains(&filter)
+                    }
             };
             let definitions = self
                 .project
@@ -394,7 +397,7 @@ impl EditorApp {
                     } else {
                         source_controls::ListGroup::Definition
                     };
-                    let heading = tag.unwrap_or_else(|| locale::tr(ui, "Untagged"));
+                    let heading = tag.unwrap_or_else(|| locale::tr(ui, "UNTAGGED"));
                     (open, hovered) = style.header(ui, &mut self.settings, &key, heading);
                 }
                 if open {
@@ -539,21 +542,52 @@ impl EditorApp {
                                                 - MENU_BUTTON_WIDTH
                                                 - ui.spacing().item_spacing.x)
                                                 .max(20.);
-                                            source_controls::add_sized_button(
-                                                ui,
-                                                [available, 32.],
-                                                egui::Button::new(
-                                                    RichText::new(label).size(14.).color(
-                                                        if selected {
-                                                            Color32::BLACK
-                                                        } else {
-                                                            tint(color, Color32::WHITE, 0.4)
-                                                        },
-                                                    ),
+                                            if def.caption.identifier.is_some() {
+                                                let (rect, response) = ui.allocate_exact_size(
+                                                    egui::vec2(available, 32.),
+                                                    Sense::click(),
+                                                );
+                                                let ink = if selected {
+                                                    Color32::BLACK
+                                                } else {
+                                                    tint(color, Color32::WHITE, 0.4)
+                                                };
+                                                let elided = def.caption.paint(
+                                                    ui,
+                                                    rect,
+                                                    FontId::proportional(14.),
+                                                    ink,
+                                                    fill,
+                                                );
+                                                if response.hovered() {
+                                                    def.caption.tooltip(&response, elided);
+                                                }
+                                                response.widget_info(|| {
+                                                    egui::WidgetInfo::selected(
+                                                        egui::WidgetType::SelectableLabel,
+                                                        true,
+                                                        selected,
+                                                        label,
+                                                    )
+                                                });
+                                                response
+                                            } else {
+                                                source_controls::add_sized_button(
+                                                    ui,
+                                                    [available, 32.],
+                                                    egui::Button::new(
+                                                        RichText::new(label).size(14.).color(
+                                                            if selected {
+                                                                Color32::BLACK
+                                                            } else {
+                                                                tint(color, Color32::WHITE, 0.4)
+                                                            },
+                                                        ),
+                                                    )
+                                                    .truncate()
+                                                    .frame(false),
                                                 )
-                                                .truncate()
-                                                .frame(false),
-                                            )
+                                            }
                                         };
                                         if response.clicked() {
                                             self.clipboard_focus(

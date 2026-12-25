@@ -561,15 +561,12 @@ impl ListGroup {
             open = !open;
             settings.set_ui_state_int(key, None, i64::from(open));
         }
-        let heading = match self {
-            Self::Palette(_) => title,
-            _ => &title.to_uppercase(),
-        };
+        // Tag identity is case sensitive. Match the spelling used by the palette and tag editor.
         if single_line_text(
             ui,
             rect.with_min_x(rect.left() + 24.),
             Align2::LEFT_CENTER,
-            heading,
+            title,
             FontId::new(font, egui::FontFamily::Name("panel-title".into())),
             if hovered { Color32::BLACK } else { color },
         ) {

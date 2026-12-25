@@ -948,7 +948,7 @@ impl EditorApp {
                 .any(|key| !matches!(key.as_str(), "uiColor" | "guideColor" | "guideOpacity"));
             let operation = |p: &mut Project| {
                 if let Some(name) = display_name.as_ref().and_then(Value::as_str) {
-                    layer_names::set_display_name(p, uid, name)?;
+                    definition_names::set_display_name(p, "layers", uid, name)?;
                 }
                 let mut patch = patch.clone();
                 if let Some(grid) = patch["gridSize"].as_i64() {
@@ -1052,7 +1052,7 @@ impl EditorApp {
                         "NineSlice",
                     ]),
                 ),
-                P("showName", "Show identifier", W::Bool),
+                P("showName", "Show on canvas", W::Bool),
                 P("keepAspectRatio", "Keep aspect ratio", W::Bool),
                 P("exportToToc", "Export to table of contents", W::Bool),
                 P("maxCount", "Max instance count", W::Int(0, 1_000_000)),

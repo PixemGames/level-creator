@@ -672,14 +672,14 @@ fn definition_search_reveals_folded_local_and_external_matches_then_restores_gro
     theme::configure(&ctx);
     for (panel, query, expected, hidden) in [
         (Panel::Entities, "enemy", "Enemy", "No matches"),
-        (Panel::Entities, "", "ACTORS", "Enemy"),
+        (Panel::Entities, "", "actors", "Enemy"),
         (Panel::Tilesets, "floor", "Floor", "Signs"),
-        (Panel::Tilesets, "", "TILES", "Floor"),
+        (Panel::Tilesets, "", "tiles", "Floor"),
         (Panel::Enums, "  LOCAL ", "LocalOak", "ImportedValue"),
         (Panel::Enums, "imported", "ImportedValue", "No matches"),
         (Panel::Enums, "missing", "No matches", "LocalFern"),
         (Panel::Enums, "", "LocalFern", "ImportedValue"),
-        (Panel::Enums, "   ", "TREES", "LocalOak"),
+        (Panel::Enums, "   ", "trees", "LocalOak"),
     ] {
         let out = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -710,7 +710,7 @@ fn definition_search_reveals_folded_local_and_external_matches_then_restores_gro
             );
         }
         if !query.trim().is_empty() {
-            for heading in ["ACTORS", "TREES", "PLANTS", "UNTAGGED", "TILES", "ICONS"] {
+            for heading in ["actors", "trees", "plants", "UNTAGGED", "tiles", "icons"] {
                 assert!(!visible(heading), "unexpected {heading} for {query:?}");
             }
         }
@@ -743,7 +743,7 @@ fn single_entity_group_never_hides_rows_behind_a_saved_fold() {
             .any(|s| text_center(&s.shape, label).is_some())
     };
     assert!(visible("Player"));
-    assert!(!visible("ACTORS"));
+    assert!(!visible("actors"));
     let center = out
         .shapes
         .iter()
@@ -810,7 +810,7 @@ fn entity_sidebars_keep_named_groups_independent_of_the_legacy_untagged_preferen
         };
         for (toggle, alone, literal_null) in [
             (None, false, true),
-            (Some(if palette { "null" } else { "NULL" }), false, false),
+            (Some("null"), false, false),
             (Some("UNTAGGED"), true, false),
         ] {
             if let Some(label) = toggle {
@@ -910,7 +910,7 @@ fn tileset_sidebar_uses_compact_rows_and_orders_untagged_before_named_groups() {
             .unwrap();
     }
     let tagged = draw(&mut app);
-    let headings = ["UNTAGGED", "CITY", "FOREST"].map(|name| {
+    let headings = ["UNTAGGED", "city", "Forest"].map(|name| {
         center(&tagged, name)
             .unwrap_or_else(|| panic!("missing group {name}"))
             .y
@@ -3516,6 +3516,38 @@ fn definition_list_background_requests_clipboard_on_secondary_click() {
             .commands
             .contains(&egui::ViewportCommand::RequestPaste)
     );
+}
+
+#[test]
+fn editing_entity_display_name_leaves_identifiers_and_instances_untouched() {
+    let mut project = Project::new();
+    let key = project.level_keys()[0];
+    project.add_layer("Actors", "Entities", 16).unwrap();
+    let uid = project.add_entity_def("Player", 16, 16).unwrap();
+    project.add_entity(key, 0, uid, 16, 16).unwrap();
+    let mut app = EditorApp::empty();
+    app.set_project(project);
+    app.panel = Some(Panel::Entities);
+    app.definition_uid = Some(uid);
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let before = app.project.as_ref().unwrap().json.clone();
+    draw_select_panel(&mut app, &ctx, vec![]);
+    let out = draw_select_panel(&mut app, &ctx, vec![]);
+    let label = out
+        .shapes
+        .iter()
+        .find_map(|s| text_center(&s.shape, "Display name"))
+        .unwrap();
+    click_form_at(&mut app, &ctx, label + egui::vec2(140., 0.));
+    draw_select_panel(&mut app, &ctx, vec![egui::Event::Text("  勇者  ".into())]);
+    press_form_keys(&mut app, &ctx, &[Key::Enter]);
+    let mut expected = before.clone();
+    expected["defs"]["entities"][0]["levelEditor"]["displayName"] = json!("勇者");
+    assert_eq!(app.project.as_ref().unwrap().json, expected);
+    assert!(app.history.undo(app.project.as_mut().unwrap()));
+    assert_eq!(app.project.as_ref().unwrap().json, before);
 }
 
 #[test]

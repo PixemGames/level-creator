@@ -1131,6 +1131,7 @@ impl Project {
         })
     }
     pub fn update_field_definition(&mut self, uid: i64, patch: &Value) -> Result<()> {
+        Self::validate_tag_patch(patch, &["allowedRefTags"])?;
         self.edit_document(|p| {
             let patch = patch
                 .as_object()
@@ -1572,6 +1573,7 @@ impl Project {
         refresh_fields(self)
     }
     pub fn update_enum_definition(&mut self, uid: i64, patch: &Value) -> Result<()> {
+        Self::validate_tag_patch(patch, &["tags"])?;
         self.edit_document(|p| {
             let fields = patch
                 .as_object()

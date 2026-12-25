@@ -61,11 +61,13 @@ impl EditorApp {
                 let Some(uid) = def["uid"].as_i64() else {
                     continue;
                 };
-                let mut option =
-                    Row::new(text(def, "identifier", ""), Command::CreateArea(index, uid));
+                let mut option = Row::new(
+                    definition_names::choice(def, "").into_owned(),
+                    Command::CreateArea(index, uid),
+                );
                 option.enabled = size == [w, h];
                 option.detail = Some(if option.enabled {
-                    format!("{} · {w} × {h} px", layer_names::instance(project, layer))
+                    format!("{} · {w} × {h} px", definition_names::layer(project, layer))
                 } else {
                     locale::tr_ctx(ctx, "Selection does not fit this area").into()
                 });

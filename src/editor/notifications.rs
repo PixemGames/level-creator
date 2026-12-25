@@ -15,7 +15,7 @@ pub(super) fn layer_notification(
         _ => egui::include_image!("../../assets/icons/tile.png"),
     };
     (
-        layer_names::instance(project, layer).to_owned(),
+        definition_names::layer(project, layer).to_owned(),
         Some(icon),
         Instant::now(),
     )

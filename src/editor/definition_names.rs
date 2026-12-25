@@ -1,4 +1,4 @@
-//! Layer captions belong to the definition. Instances and exports keep their identifiers.
+//! Layer and entity captions belong to the definition. Instances and exports keep their identifiers.
 use super::{chrome, panels::source_controls, theme};
 use chrome::ActionTooltip as _;
 use eframe::egui::{self, Align2, Color32, FontId, Rect};
@@ -12,13 +12,13 @@ pub(super) fn display_name(def: &Value) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-pub(super) fn label<'a>(def: &'a Value, fallback: &'a str) -> &'a str {
+pub(crate) fn label<'a>(def: &'a Value, fallback: &'a str) -> &'a str {
     display_name(def)
         .or_else(|| def["identifier"].as_str())
         .unwrap_or(fallback)
 }
 
-// Keep destinations unambiguous even when two layers have the same display name.
+// Keep destinations unambiguous even when two definitions have the same display name.
 pub(super) fn choice<'a>(def: &'a Value, fallback: &'a str) -> std::borrow::Cow<'a, str> {
     let id = def["identifier"].as_str().unwrap_or(fallback);
     match display_name(def) {
@@ -27,12 +27,37 @@ pub(super) fn choice<'a>(def: &'a Value, fallback: &'a str) -> std::borrow::Cow<
     }
 }
 
-pub(super) fn instance<'a>(project: &'a Project, layer: &'a Value) -> &'a str {
+pub(super) fn layer<'a>(project: &'a Project, layer: &'a Value) -> &'a str {
     let identifier = layer["__identifier"].as_str().unwrap_or_default();
     layer["layerDefUid"]
         .as_i64()
         .and_then(|uid| project.layer_def(uid))
         .map_or(identifier, |def| label(def, identifier))
+}
+
+pub(super) fn entity_def<'a>(project: &'a Project, entity: &Value) -> Option<&'a Value> {
+    entity_by_uid(project, entity["defUid"].as_i64()?)
+}
+
+pub(super) fn entity_by_uid(project: &Project, uid: i64) -> Option<&Value> {
+    project.json["defs"]["entities"]
+        .as_array()?
+        .iter()
+        .find(|def| def["uid"] == uid)
+}
+
+pub(crate) fn entity<'a>(project: &'a Project, instance: &'a Value) -> &'a str {
+    entity_def(project, instance)
+        .and_then(display_name)
+        .or_else(|| instance["__identifier"].as_str())
+        .unwrap_or("Entity")
+}
+
+pub(super) fn matches(def: &Value, query: &str) -> bool {
+    def["identifier"]
+        .as_str()
+        .is_some_and(|name| name.to_lowercase().contains(query))
+        || display_name(def).is_some_and(|name| name.to_lowercase().contains(query))
 }
 
 /// Keep the two names separate so the identifier never crowds out the primary label.
@@ -50,6 +75,15 @@ impl Caption {
             identifier: (name != id && !id.is_empty()).then(|| id.to_owned()),
             doc: doc.to_owned(),
         }
+    }
+
+    pub fn entity(def: &Value, fallback: &str) -> Self {
+        let doc = ldtk_core::ldtk_string::unescape(def["doc"].as_str().unwrap_or_default());
+        Self::new(
+            def["identifier"].as_str().unwrap_or(fallback),
+            display_name(def),
+            &doc,
+        )
     }
 
     pub fn paint(
@@ -125,11 +159,16 @@ impl Caption {
 }
 
 // A caption edit must not run the layer conversion or auto-tiling paths.
-pub(super) fn set_display_name(project: &mut Project, uid: i64, name: &str) -> Result<()> {
-    let def = project.json["defs"]["layers"]
+pub(super) fn set_display_name(
+    project: &mut Project,
+    kind: &str,
+    uid: i64,
+    name: &str,
+) -> Result<()> {
+    let def = project.json["defs"][kind]
         .as_array_mut()
         .and_then(|defs| defs.iter_mut().find(|def| def["uid"] == uid))
-        .ok_or_else(|| Error::Invalid("Layer definition not found".into()))?;
+        .ok_or_else(|| Error::Invalid(format!("Missing definition {kind}/{uid}")))?;
     if def.get("levelEditor").is_some_and(|meta| !meta.is_object()) {
         return Err(Error::Invalid("Invalid level editor metadata".into()));
     }
@@ -168,6 +207,19 @@ mod tests {
         project
             .update_layer_properties(uid, &json!({"levelEditor":{"extra":true}}))
             .unwrap();
+        project.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = project.add_entity_def("Beacon", 16, 16).unwrap();
+        project
+            .update_entity_definition(actor, &json!({"tags":["案内_01"]}))
+            .unwrap();
+        let key = project.level_keys()[0];
+        let index = project.level(key).unwrap()["layerInstances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|layer| layer["__type"] == "Entities")
+            .unwrap();
+        project.add_entity(key, index, actor, 16, 16).unwrap();
         project.set_external_levels(true).unwrap();
         project.save(&path).unwrap();
         let level = dir.path().join(
@@ -176,15 +228,29 @@ mod tests {
                 .unwrap(),
         );
         let original = std::fs::read(&level).unwrap();
-        set_display_name(&mut project, uid, "装饰 · Grass").unwrap();
+        set_display_name(&mut project, "layers", uid, "装饰 · Grass").unwrap();
+        set_display_name(&mut project, "entities", actor, "  信标  ").unwrap();
         project.save(&path).unwrap();
         let mut loaded = Project::load(&path).unwrap();
         let def = loaded.layer_def(uid).unwrap();
         assert_eq!(label(def, ""), "装饰 · Grass");
         assert_eq!(choice(def, ""), "装饰 · Grass (Details)");
         assert_eq!(def["identifier"], "Details");
+        let instance = loaded.iter_entities().next().unwrap().entity;
+        assert_eq!(entity(&loaded, instance), "信标");
+        assert_eq!(instance["__identifier"], "Beacon");
+        assert_eq!(instance["__tags"], json!(["案内_01"]));
         assert_eq!(std::fs::read(&level).unwrap(), original);
-        set_display_name(&mut loaded, uid, "").unwrap();
+        set_display_name(&mut loaded, "entities", actor, " ").unwrap();
+        let instance = loaded.iter_entities().next().unwrap().entity;
+        assert_eq!(entity(&loaded, instance), "Beacon");
+        assert!(
+            entity_def(&loaded, instance)
+                .unwrap()
+                .get("levelEditor")
+                .is_none()
+        );
+        set_display_name(&mut loaded, "layers", uid, "").unwrap();
         let def = loaded.layer_def(uid).unwrap();
         assert_eq!(label(def, ""), "Details");
         assert_eq!(def["levelEditor"], json!({"extra":true}));

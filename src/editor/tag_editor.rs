@@ -217,8 +217,20 @@ pub(super) fn show(
             if escape {
                 return true;
             }
+            if !draft.value.is_empty() && !Project::valid_tag(&draft.value) {
+                ui.colored_label(
+                    theme::FIELD_ERROR,
+                    locale::tr(ui, "Use letters, numbers or underscores. No spaces."),
+                );
+                if commit && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    response.request_focus();
+                    return false;
+                }
+                return commit;
+            }
             if commit {
-                if let Some(next) = Project::cleanup_tag(&draft.value) {
+                if !draft.value.is_empty() {
+                    let next = draft.value.clone();
                     if let Some(old) = draft.old.as_ref() {
                         if *old != next {
                             let uses = definitions
@@ -376,7 +388,7 @@ pub(super) fn show(
                 if response.clicked() || egui::Popup::is_id_open(ui.ctx(), popup) {
                     let options: Vec<_> = recalled
                         .iter()
-                        .map(|tag| (tag.to_uppercase(), Color32::WHITE))
+                        .map(|tag| ((*tag).to_owned(), Color32::WHITE))
                         .collect();
                     if let Some(index) = source_controls::select_popup_with_max_width(
                         response,
@@ -647,12 +659,9 @@ mod tests {
         theme::configure(&ctx);
         click_action(&ctx, &mut p, uid, "recall");
         let out = frame(&ctx, &mut p, uid, vec![]);
-        let display_name = name.to_uppercase();
         assert!(out.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Text(t) =>
-                t.galley.text() == display_name
-                    && t.galley.elided
-                    && t.galley.size().x <= FIELD_WIDTH,
+                t.galley.text() == name && t.galley.elided && t.galley.size().x <= FIELD_WIDTH,
             _ => false,
         }));
         for key in [Key::End, Key::Enter] {
@@ -674,14 +683,19 @@ mod tests {
     }
 
     #[test]
-    fn adding_tag_cleans_input_and_removing_it_updates_definition() {
+    fn adding_tag_rejects_spaces_and_preserves_unicode_and_case() {
         let mut p = Project::new();
         let uid = p.add_entity_def("Actor", 16, 16).unwrap();
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         click(&ctx, &mut p, uid, "(No tag)");
         input(&ctx, &mut p, uid, " red foe ");
-        assert_eq!(p.json["defs"]["entities"][0]["tags"], json!(["red_foe"]));
+        assert_eq!(p.json["defs"]["entities"][0]["tags"], json!([]));
+        input(&ctx, &mut p, uid, "角色_Quest_日本語");
+        assert_eq!(
+            p.json["defs"]["entities"][0]["tags"],
+            json!(["角色_Quest_日本語"])
+        );
         click_action(&ctx, &mut p, uid, ("remove", 0_usize));
         assert_eq!(p.json["defs"]["entities"][0]["tags"], json!([]));
     }
@@ -724,20 +738,22 @@ mod tests {
         let layer = p.add_layer("Actors", "Entities", 16).unwrap();
         let uid = p.add_entity_def("First", 16, 16).unwrap();
         let other = p.add_entity_def("Second", 16, 16).unwrap();
-        p.update_entity_definition(other, &json!({"tags":["boss"]}))
+        p.update_entity_definition(other, &json!({"tags":["boss", "Boss"]}))
             .unwrap();
         p.update_layer_properties(layer, &json!({"requiredTags":["enemy"]}))
             .unwrap();
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         click_action(&ctx, &mut p, uid, "recall");
-        click(&ctx, &mut p, uid, "ENEMY");
+        click(&ctx, &mut p, uid, "enemy");
         assert_eq!(p.json["defs"]["entities"][0]["tags"], json!(["enemy"]));
         click_action(&ctx, &mut p, uid, "recall");
-        click(&ctx, &mut p, uid, "BOSS");
+        click(&ctx, &mut p, uid, "boss");
+        click_action(&ctx, &mut p, uid, "recall");
+        click(&ctx, &mut p, uid, "Boss");
         assert_eq!(
             p.json["defs"]["entities"][0]["tags"],
-            json!(["enemy", "boss"])
+            json!(["enemy", "boss", "Boss"])
         );
     }
 
@@ -836,7 +852,7 @@ mod tests {
             frame(
                 app,
                 vec![
-                    egui::Event::Text("world terrain".into()),
+                    egui::Event::Text("世界_terrain".into()),
                     key(Key::Enter, Default::default()),
                 ],
             );
@@ -862,8 +878,8 @@ mod tests {
             ctx.read_response(recall_id).unwrap().rect.center(),
         );
         let recall = frame(&mut app, vec![]);
-        assert!(position(&recall, "ENTITY_ONLY").is_none());
-        assert!(position(&recall, "EXTERNAL_ONLY").is_none());
+        assert!(position(&recall, "entity_only").is_none());
+        assert!(position(&recall, "external_only").is_none());
         frame(
             &mut app,
             vec![egui::Event::Key {
@@ -880,17 +896,17 @@ mod tests {
             &mut app,
             ctx.read_response(recall_id).unwrap().rect.center(),
         );
-        click(&mut app, "SHARED");
+        click(&mut app, "shared");
         assert_eq!(tags(&app, "enums", 0), json!(["shared"]));
 
         rename(&mut app, "Rename only here");
-        assert_eq!(tags(&app, "enums", 0), json!(["world_terrain"]));
+        assert_eq!(tags(&app, "enums", 0), json!(["世界_terrain"]));
         assert_eq!(tags(&app, "enums", 1), json!(["shared"]));
         assert!(app.history.undo(app.project.as_mut().unwrap()));
 
         rename(&mut app, "Rename everywhere");
-        assert_eq!(tags(&app, "enums", 0), json!(["world_terrain"]));
-        assert_eq!(tags(&app, "enums", 1), json!(["world_terrain"]));
+        assert_eq!(tags(&app, "enums", 0), json!(["世界_terrain"]));
+        assert_eq!(tags(&app, "enums", 1), json!(["世界_terrain"]));
         assert_eq!(tags(&app, "entities", 0), json!(["shared", "entity_only"]));
         assert_eq!(
             tags(&app, "externalEnums", 0),

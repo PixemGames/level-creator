@@ -905,6 +905,7 @@ impl Project {
         mode: TilesetRemap,
         allow_loss: bool,
     ) -> Result<usize> {
+        Self::validate_tag_patch(patch, &["tags"])?;
         self.edit_document(|p| {
             let old_def = p
                 .tileset(uid)

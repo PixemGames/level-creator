@@ -370,7 +370,7 @@ impl EditorApp {
                 ] {
                     layer_row(ui, label, |ui| {
                         let current = if key == "displayName" {
-                            layer_names::display_name(def).unwrap_or_default()
+                            definition_names::display_name(def).unwrap_or_default()
                         } else {
                             text(def, key, "")
                         };
@@ -659,7 +659,7 @@ impl EditorApp {
                             .filter_map(|layer| {
                                 Some((
                                     Some(layer["uid"].as_i64()?),
-                                    layer_names::choice(layer, locale::tr(ui, "Layer")),
+                                    definition_names::choice(layer, locale::tr(ui, "Layer")),
                                 ))
                             }),
                     );
@@ -871,7 +871,7 @@ fn auto_layer_blockers(
         .then(|| {
             (
                 Some(other),
-                layer_names::choice(layer, locale::tr(ui, "Layer")),
+                definition_names::choice(layer, locale::tr(ui, "Layer")),
             )
         })
     }));
@@ -913,7 +913,7 @@ fn auto_layer_blockers(
                                 ui.set_min_width(215.);
                                 source_controls::truncated_label(
                                     ui,
-                                    layer_names::choice(layer, "Layer").as_ref(),
+                                    definition_names::choice(layer, "Layer").as_ref(),
                                 )
                             },
                         );

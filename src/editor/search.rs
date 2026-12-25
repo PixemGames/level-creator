@@ -19,7 +19,7 @@ enum Category {
     Level,
     LevelField,
     Layer,
-    Entity,
+    Entity(Option<i64>),
     EntityField,
 }
 
@@ -31,7 +31,7 @@ impl Category {
             Self::Level => "level",
             Self::LevelField => "level field",
             Self::Layer => "layer",
-            Self::Entity => "entity",
+            Self::Entity(_) => "entity",
             Self::EntityField => "entity field",
         }
     }
@@ -58,7 +58,7 @@ impl Category {
                 Color32::from_rgb(0x82, 0x4c, 0xff),
                 egui::include_image!("../../assets/icons/layer.png"),
             ),
-            Self::Entity => (
+            Self::Entity(_) => (
                 "ENTITY",
                 Color32::from_rgb(0xff, 0x95, 0x54),
                 egui::include_image!("../../assets/icons/entity.png"),
@@ -251,7 +251,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
     for entity in values(&defs["entities"]) {
         entity_fields
             .entry(&entity["uid"])
-            .or_insert_with(|| searchable_fields(&entity["fieldDefs"]));
+            .or_insert_with(|| (entity, searchable_fields(&entity["fieldDefs"])));
     }
     for (kind, panel) in [
         ("layers", Panel::Layers),
@@ -262,8 +262,8 @@ fn search_index(project: &Project) -> Vec<Entry> {
     ] {
         for def in values(&defs[kind]) {
             if let (Some(name), Some(uid)) = (def["identifier"].as_str(), def["uid"].as_i64()) {
-                let display = if panel == Panel::Layers {
-                    layer_names::display_name(def)
+                let display = if matches!(panel, Panel::Layers | Panel::Entities) {
+                    definition_names::display_name(def)
                 } else {
                     None
                 };
@@ -327,7 +327,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
             }
             let layers = values(&level["layerInstances"]);
             for (layer_index, layer) in layers.iter().enumerate() {
-                let layer_name = layer_names::instance(project, layer);
+                let layer_name = definition_names::layer(project, layer);
                 add(
                     Category::Layer,
                     layer_name.into(),
@@ -347,10 +347,13 @@ fn search_index(project: &Project) -> Vec<Entry> {
                 let Some(iid) = entity["iid"].as_str() else {
                     continue;
                 };
-                let name = text(entity, "__identifier", "Entity");
-                let display_values = entity_fields
-                    .get(&entity["defUid"])
-                    .map(|fields| {
+                let identifier = text(entity, "__identifier", "Entity");
+                let definition = entity_fields.get(&entity["defUid"]);
+                let name = definition
+                    .and_then(|(def, _)| definition_names::display_name(def))
+                    .unwrap_or(identifier);
+                let display_values = definition
+                    .map(|(_, fields)| {
                         searchable_values(project, &references, &entity["fieldInstances"], fields)
                             .collect::<Vec<_>>()
                     })
@@ -361,10 +364,10 @@ fn search_index(project: &Project) -> Vec<Entry> {
                     title.push_str(display);
                 }
                 add(
-                    Category::Entity,
+                    Category::Entity(entity["defUid"].as_i64()),
                     title,
                     level_name,
-                    &[name, iid],
+                    &[name, identifier, iid],
                     Destination::Entity(iid.into()),
                 );
                 for display in display_values {
@@ -402,10 +405,7 @@ pub(super) fn enum_value(field: &Value) -> Option<&str> {
 }
 
 pub(super) fn entity_field_defs<'a>(project: &'a Project, entity: &Value) -> &'a Value {
-    values(&project.json["defs"]["entities"])
-        .iter()
-        .find(|def| def["uid"] == entity["defUid"])
-        .map_or(&Value::Null, |def| &def["fieldDefs"])
+    definition_names::entity_def(project, entity).map_or(&Value::Null, |def| &def["fieldDefs"])
 }
 
 pub(super) fn related_entities(
@@ -413,7 +413,7 @@ pub(super) fn related_entities(
     entity: &Value,
     field: Option<&Value>,
 ) -> SearchIndex {
-    let name = text(entity, "__identifier", "Entity");
+    let name = definition_names::entity(project, entity);
     let mut title = name.to_owned();
     if let Some(field) = field {
         title.push_str(&format!(
@@ -465,16 +465,17 @@ pub(super) fn related_entities(
         }
         label.push_str(&format!("  ({}, {})", e["__grid"][0], e["__grid"][1]));
         let mut terms = format!(
-            "{context} {label} {iid} {} {}",
+            "{context} {label} {iid} {} {} {}",
+            text(e, "__identifier", ""),
             text(layer, "__identifier", ""),
-            layer_names::instance(project, layer)
+            definition_names::layer(project, layer)
         );
         for value in searchable_values(project, &references, &e["fieldInstances"], &definitions) {
             terms.push(' ');
             terms.push_str(&value);
         }
         entries.push(Entry {
-            category: Category::Entity,
+            category: Category::Entity(e["defUid"].as_i64()),
             keywords: keywords(&terms),
             context,
             title: label,
@@ -605,17 +606,27 @@ fn result_labels(
     (layout, context)
 }
 
-fn layer_hint(project: &Project, entry: &Entry) -> Option<layer_names::Caption> {
-    let uid = match entry.destination {
-        Destination::Definition(Panel::Layers, uid) => uid,
-        Destination::Layer(key, index) => project.layer(key, index)?["layerDefUid"].as_i64()?,
+fn definition_hint(project: &Project, entry: &Entry) -> Option<definition_names::Caption> {
+    let def = match &entry.destination {
+        Destination::Definition(Panel::Layers, uid) => project.layer_def(*uid)?,
+        Destination::Layer(key, index) => {
+            project.layer_def(project.layer(*key, *index)?["layerDefUid"].as_i64()?)?
+        }
+        Destination::Definition(Panel::Entities, uid) => {
+            definition_names::entity_by_uid(project, *uid)?
+        }
+        Destination::Entity(_) => {
+            let Category::Entity(Some(uid)) = entry.category else {
+                return None;
+            };
+            definition_names::entity_by_uid(project, uid)?
+        }
         _ => return None,
     };
-    let def = project.layer_def(uid)?;
-    Some(layer_names::Caption::new(
+    Some(definition_names::Caption::new(
         text(def, "identifier", ""),
-        Some(layer_names::display_name(def)?),
-        text(def, "doc", ""),
+        Some(definition_names::display_name(def)?),
+        &ldtk_core::ldtk_string::unescape(text(def, "doc", "")),
     ))
 }
 
@@ -962,7 +973,7 @@ impl EditorApp {
                                 if response.hovered()
                                     && let Some(project) = &self.project
                                     && let Some(hint) =
-                                        layer_hint(project, &index.entries[layout.entry])
+                                        definition_hint(project, &index.entries[layout.entry])
                                 {
                                     hint.tooltip(&response, false);
                                 }
@@ -1330,7 +1341,7 @@ mod tests {
         let a = project.add_layer("Trees", "Tiles", 16).unwrap();
         let b = project.add_layer("Flowers", "Tiles", 16).unwrap();
         for uid in [a, b] {
-            layer_names::set_display_name(&mut project, uid, "前景").unwrap();
+            definition_names::set_display_name(&mut project, "layers", uid, "前景").unwrap();
         }
         let mut app = EditorApp::empty();
         app.set_project(project);
@@ -1349,12 +1360,44 @@ mod tests {
             for row in rows {
                 assert_eq!(row.title, "前景");
                 assert_eq!(
-                    layer_hint(app.project.as_ref().unwrap(), &row)
+                    definition_hint(app.project.as_ref().unwrap(), &row)
                         .unwrap()
                         .identifier
                         .as_deref(),
                     Some(id)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn entity_names_find_definitions_and_instances_without_merging_shared_labels() {
+        let mut project = Project::new();
+        let key = project.level_keys()[0];
+        project.add_layer("Actors", "Entities", 16).unwrap();
+        for (x, id) in [(16, "Beacon"), (64, "Lantern")] {
+            let uid = project.add_entity_def(id, 16, 16).unwrap();
+            project.add_entity(key, 0, uid, x, 16).unwrap();
+            definition_names::set_display_name(&mut project, "entities", uid, "灯光").unwrap();
+        }
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        assert_eq!(app.search_results("灯光").len(), 4);
+        for id in ["Beacon", "Lantern"] {
+            let rows = app.search_results(&id.to_lowercase());
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|e| matches!(e.destination, Destination::Entity(_)))
+            );
+            assert!(
+                rows.iter()
+                    .any(|e| matches!(e.destination, Destination::Definition(Panel::Entities, _)))
+            );
+            for row in rows {
+                assert_eq!(row.title, "灯光");
+                let hint = definition_hint(app.project.as_ref().unwrap(), &row).unwrap();
+                assert_eq!(hint.identifier.as_deref(), Some(id));
             }
         }
     }
@@ -1394,7 +1437,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         let entry = Entry {
-            category: Category::Entity,
+            category: Category::Entity(None),
             title: "Player".into(),
             context: "VeryLongLevelIdentifier".repeat(10),
             keywords: "player".into(),

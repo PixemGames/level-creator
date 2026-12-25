@@ -50,6 +50,14 @@ fn palette_group(
     }
 }
 
+fn palette_fill(color: Color32, selected: bool) -> Color32 {
+    if selected {
+        color.lerp_to_gamma(Color32::WHITE, 0.66)
+    } else {
+        color.lerp_to_gamma(Color32::from_rgb(49, 56, 67), 0.72)
+    }
+}
+
 fn palette_item(
     painter: &egui::Painter,
     rect: Rect,
@@ -58,11 +66,7 @@ fn palette_item(
     hovered: bool,
     list: bool,
 ) -> Color32 {
-    let fill = if selected {
-        color.lerp_to_gamma(Color32::WHITE, 0.66)
-    } else {
-        color.lerp_to_gamma(Color32::from_rgb(49, 56, 67), 0.72)
-    };
+    let fill = palette_fill(color, selected);
     painter.rect_filled(rect, 0., fill);
     if list {
         painter.rect_filled(
@@ -662,7 +666,7 @@ impl EditorApp {
                                 let grouped = groups.len() > 1;
                                 for (tag, mut group) in groups {
                                     if !search.is_empty() {
-                                        group.retain(|def| text(def, "identifier", "").to_lowercase().contains(&search));
+                                        group.retain(|def| definition_names::matches(def, &search));
                                     }
                                     if group.is_empty() {
                                         continue;
@@ -722,17 +726,19 @@ impl EditorApp {
                                                     def,
                                                     &mut self.assets,
                                                 );
-                                                let name = text(def, "identifier", locale::tr(ui, "Entity"));
-                                                let elided = palette_caption(ui, rect, columns == 1, name, text_color);
+                                                let caption = definition_names::Caption::entity(def, locale::tr(ui, "Entity"));
+                                                let elided = if columns == 1 {
+                                                    caption.paint(ui, rect.with_min_x(rect.left() + 58.).with_max_x(rect.right() - 4.),
+                                                        egui::TextStyle::Body.resolve(ui.style()), text_color, palette_fill(color, selected))
+                                                } else {
+                                                    palette_caption(ui, rect, false, &caption.name, text_color)
+                                                };
                                                 if response.clicked() {
                                                     self.entity_uid = Some(uid);
                                                     brush_picked = true;
                                                 }
-                                                let doc = text(def, "doc", "");
-                                                if elided && !doc.is_empty() {
-                                                    response.clone().detail_tooltip(format!("{name}\n{doc}"));
-                                                } else {
-                                                    response.clone().detail_tooltip(if elided { name } else { doc });
+                                                if response.hovered() {
+                                                    caption.tooltip(&response, elided);
                                                 }
                                                 egui::Popup::context_menu(&response)
                                                     .frame(panels::source_controls::context_menu_frame(ui.style()))

@@ -276,7 +276,34 @@ pub(crate) fn remap_field_refs(
     }
 }
 impl Project {
+    // Tags are user-facing strings, independent of the project's identifier style.
+    pub fn valid_tag(input: &str) -> bool {
+        static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\A_*[\p{L}\p{Nd}][\p{L}\p{M}\p{Nd}_]*\z").unwrap()
+        });
+        TAG.is_match(input)
+    }
+
     pub fn cleanup_tag(input: &str) -> Option<String> {
+        Self::valid_tag(input).then(|| input.to_owned())
+    }
+
+    pub(crate) fn validate_tag_patch(patch: &Value, fields: &[&str]) -> Result<()> {
+        for key in fields {
+            if let Some(tags) = patch.get(*key)
+                && !tags.as_array().is_some_and(|tags| {
+                    tags.iter().all(|t| t.as_str().is_some_and(Self::valid_tag))
+                })
+            {
+                return Err(invalid(
+                    "Tags must contain only letters, numbers and underscores.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cleanup_int_grid_identifier(input: &str) -> Option<String> {
         let tag = crate::naming::cleanup(input, "Free");
         (!tag.is_empty() && tag != "_").then_some(tag)
     }
@@ -829,6 +856,7 @@ impl Project {
         })
     }
     pub fn update_layer_properties(&mut self, uid: i64, patch: &Value) -> Result<()> {
+        Self::validate_tag_patch(patch, &["uiFilterTags", "requiredTags", "excludedTags"])?;
         self.edit_document(|p| {
             let fields = patch
                 .as_object()
@@ -1441,6 +1469,15 @@ impl Project {
                 }
             }
             if everywhere && kind == "entities" {
+                for field in p.json["defs"]["levelFields"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(tags) = field.get_mut("allowedRefTags") {
+                        rename(tags, old, &new);
+                    }
+                }
                 for layer in p.json["defs"]["layers"]
                     .as_array_mut()
                     .into_iter()
@@ -1462,6 +1499,7 @@ impl Project {
     }
 
     pub fn update_entity_definition(&mut self, uid: i64, patch: &Value) -> Result<()> {
+        Self::validate_tag_patch(patch, &["tags"])?;
         self.edit_document(|p| {
             let old = p
                 .definition("entities", uid)

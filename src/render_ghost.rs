@@ -82,7 +82,7 @@ impl Scene<'_> {
         path.stroke_closed(0., &Stroke::new(scale, theme::ACCENT).into(), &mut outline);
         painter.add(egui::Shape::mesh(outline));
 
-        let label = text(def, "identifier", "");
+        let label = crate::app::definition_names::label(def, "");
         let color = self.smart_color(entity, def);
         hover_label(
             painter,

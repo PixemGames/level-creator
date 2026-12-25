@@ -304,7 +304,7 @@ impl EditorApp {
                             ui.set_min_width(width);
                             source_controls::truncated_label(
                                 ui,
-                                RichText::new(text(&def, "identifier", "Entity"))
+                                RichText::new(definition_names::choice(&def, "Entity"))
                                     .font(theme::TextRole::StrongBody.font())
                                     .color(theme::ACCENT),
                             );

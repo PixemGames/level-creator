@@ -258,9 +258,8 @@ impl Scene<'_> {
                     .iter()
                     .find(|d| d["uid"] == target["defUid"])
                     .unwrap_or(&Value::Null);
-                let name = text(
+                let name = crate::app::definition_names::label(
                     target_def,
-                    "identifier",
                     text(target, "__identifier", "Entity"),
                 );
                 let wrong = match text(fd, "allowedRefs", "OnlySame") {
@@ -347,7 +346,7 @@ impl Scene<'_> {
                         match self.entity_index.target(iid) {
                             Some((key, _, entity)) => format!(
                                 "@({} in {})",
-                                text(entity, "__identifier", "Entity"),
+                                crate::app::definition_names::entity(self.project, entity),
                                 self.project
                                     .level_summary(key)
                                     .map(|l| text(l, "identifier", "Level"))
@@ -745,10 +744,11 @@ impl Scene<'_> {
         text_painter.multiply_opacity(alpha);
         let mut name_height = 0.;
         if def["showName"] == true && rect.expand(60.).intersects(self.canvas) {
-            let name = text(def, "identifier", text(entity, "__identifier", "Entity"))
-                .chars()
-                .take(16)
-                .collect::<String>();
+            let name =
+                crate::app::definition_names::label(def, text(entity, "__identifier", "Entity"))
+                    .chars()
+                    .take(16)
+                    .collect::<String>();
             name_height = super::caption(
                 &text_painter,
                 &name,

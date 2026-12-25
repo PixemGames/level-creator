@@ -251,7 +251,7 @@ impl EditorApp {
                                             remove = Some(IntGridRemoval::Value(value, anchor));
                                         }
                                         if let Some(name) = name {
-                                            let cleaned = Project::cleanup_tag(&name);
+                                            let cleaned = Project::cleanup_int_grid_identifier(&name);
                                             if name.trim().is_empty() {
                                                 values[index]["identifier"] = Value::Null;
                                             } else if let Some(name) = cleaned.filter(|name| !values.iter().enumerate().any(|(i, v)| i != index && v["identifier"] == *name)) {
@@ -447,7 +447,7 @@ impl EditorApp {
                 response
             });
             if let Some(name) = draft {
-                group["identifier"] = json!(Project::cleanup_tag(&name));
+                group["identifier"] = json!(Project::cleanup_int_grid_identifier(&name));
             }
             ui.data_mut(|data| {
                 if close {
