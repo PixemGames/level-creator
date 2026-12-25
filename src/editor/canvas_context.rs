@@ -301,8 +301,12 @@ impl EditorApp {
         let project = self.project.as_ref().unwrap();
         let mut hits = Vec::new();
         let mut interiors = Vec::new();
+        let in_level = entity_tools::placement_in_level(project, key, local);
         for &index in layers {
             let layer = project.layer(key, index).unwrap();
+            if !in_level && selection_click::is_parallax_grid(project, layer) {
+                continue;
+            }
             let (pos, cell) = cell_at(project, key, index, &self.viewport, local);
             let start = hits.len();
             let inner_start = interiors.len();

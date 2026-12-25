@@ -92,7 +92,7 @@ impl EditorApp {
             (0..number(layer, "__cWid", 0.0) as i32).contains(&cell[0])
                 && (0..number(layer, "__cHei", 0.0) as i32).contains(&cell[1])
         };
-        if !inside {
+        if !inside || selection_click::clipped_at(project, key, layer, world) {
             return;
         }
         if let Some(group) = group {

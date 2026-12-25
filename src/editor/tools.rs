@@ -2005,6 +2005,9 @@ impl EditorApp {
             && (entity_hit.is_some() || self.selection_contains_world(local_world));
         let entity_brush = kind == "Entities" && !pick && self.stamp.is_none();
         let in_level = entity_tools::placement_in_level(project, key, local_world);
+        if self.stamp.is_some() && !in_level && selection_click::is_parallax_grid(project, layer) {
+            return;
+        }
         let entity_placement = entity_brush && pressed && !erase && in_level;
         let grid_tool = matches!(kind.as_str(), "IntGrid" | "Tiles");
         let grid_stroke = grid_tool && self.stamp.is_none();
@@ -2111,8 +2114,14 @@ impl EditorApp {
             let was_waiting = self.stroke_waiting_for_level;
             self.stroke_waiting_for_level &= !in_level;
             if !self.stroke_waiting_for_level && (was_waiting || self.last_cell != Some(cell)) {
-                let cells = stroke_cells(self.last_cell.unwrap_or(cell), cell);
-                self.paint_cells(&cells, self.stroke_erase);
+                let mut cells = stroke_cells(self.last_cell.unwrap_or(cell), cell);
+                if let Some([xs, ys]) = canvas::parallax_cells(project, key, layer, &self.viewport)
+                {
+                    cells.retain(|[x, y]| xs.contains(x) && ys.contains(y));
+                }
+                if !cells.is_empty() {
+                    self.paint_cells(&cells, self.stroke_erase);
+                }
             }
         }
         self.last_cell = Some(cell);
@@ -2267,8 +2276,19 @@ impl EditorApp {
             to_screen([x + width, y + height]).into(),
         );
         let scale = screen.width() / (width as f32 * grid);
+        let clip = if selection_click::is_parallax_grid(project, layer) {
+            let [_, _, width, height] = canvas::bounds(project, key, false);
+            let screen = |p| {
+                self.viewport
+                    .to_screen(p, origin, rect.size().into())
+                    .into()
+            };
+            rect.intersect(Rect::from_min_max(screen([0.; 2]), screen([width, height])))
+        } else {
+            rect
+        };
         preview::paint_pick_grid(
-            &ui.painter().with_clip_rect(rect),
+            &ui.painter().with_clip_rect(clip),
             screen,
             scale,
             color,

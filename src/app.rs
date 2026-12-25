@@ -3945,6 +3945,62 @@ mod tests {
     }
 
     #[test]
+    fn parallax_strokes_stop_at_the_visible_edge_and_undo_together() {
+        // The left edge is at screen x=64. Parallax hides the first two columns.
+        let start = egui::pos2(104., 56.);
+        let end = egui::pos2(40., 56.);
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+                let mut app = brush_editor();
+                app.viewport.center[0] = 64.;
+                let key = app.selected.unwrap();
+                let project = app.project.as_mut().unwrap();
+                let uid = project.layer(key, 0).unwrap()["layerDefUid"]
+                    .as_i64()
+                    .unwrap();
+                project
+                    .update_layer_properties(
+                        uid,
+                        &serde_json::json!({
+                            "parallaxFactorX":0.5,"parallaxScaling":false
+                        }),
+                    )
+                    .unwrap();
+                let initial = i32::from(button == egui::PointerButton::Secondary);
+                for x in 0..5 {
+                    project.paint_int_grid(key, 0, x, 3, initial).unwrap();
+                }
+                let ctx = egui::Context::default();
+                let press = |pos, pressed| egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                };
+                let mut frame = |events| canvas_frame(&mut app, &ctx, events, modifiers);
+                frame(vec![egui::Event::PointerMoved(start)]);
+                frame(vec![press(start, true)]);
+                frame(vec![egui::Event::PointerMoved(end)]);
+                frame(vec![press(end, false)]);
+                let row = |app: &EditorApp| {
+                    let layer = app.project.as_ref().unwrap().layer(key, 0).unwrap();
+                    std::array::from_fn::<_, 5, _>(|x| {
+                        layer["intGridCsv"][3 * 16 + x].as_i64().unwrap() as i32
+                    })
+                };
+                let edited = 1 - initial;
+                assert_eq!(
+                    row(&app),
+                    [initial, initial, edited, edited, edited],
+                    "{button:?} {modifiers:?}"
+                );
+                app.undo_action(false);
+                assert_eq!(row(&app), [initial; 5]);
+            }
+        }
+    }
+
+    #[test]
     fn free_brush_enters_from_outside_the_level_and_interpolates_the_boundary_cells() {
         let start = egui::pos2(40., 56.);
         let end = egui::pos2(118., 104.);

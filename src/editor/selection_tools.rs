@@ -240,6 +240,9 @@ impl EditorApp {
                     return false;
                 };
                 let layer = project.layer(key, index).unwrap();
+                if selection_click::clipped_at(project, key, layer, world) {
+                    return false;
+                }
                 let grid = number(layer, "__gridSize", 16.0);
                 let p = canvas::world_to_layer(project, key, index, &self.viewport, world);
                 let cell = p.map(|v| (v / grid).floor() as i64);
@@ -448,19 +451,21 @@ impl EditorApp {
         let regions = json!(
             self.pick_layers(key, self.single_layer)
                 .into_iter()
-                .filter(|&index| project
-                    .layer(key, index)
-                    .is_some_and(|l| l["__type"] != "AutoLayer"))
-                .map(|index| {
-                    let layer = project.layer(key, index).unwrap();
+                .filter_map(|index| {
+                    let layer = project.layer(key, index)?;
+                    if layer["__type"] == "AutoLayer" {
+                        return None;
+                    }
                     let grid = number(layer, "__gridSize", 16.0);
                     let left = canvas::pointer_to_layer(project, key, index, &self.viewport, a);
                     let right = canvas::pointer_to_layer(project, key, index, &self.viewport, b);
-                    let x = (left[0] / grid) as i32;
-                    let y = (left[1] / grid) as i32;
-                    let w = (right[0] / grid) as i32 - x + 1;
-                    let h = (right[1] / grid) as i32 - y + 1;
-                    json!({"layerIndex":index,"rect":[x,y,w,h],"geometry":geometries[index]})
+                    let [x,y,end_x,end_y] = canvas::clip_cell_region(project, key, layer, &self.viewport, [
+                        (left[0] / grid) as i32,
+                        (left[1] / grid) as i32,
+                        (right[0] / grid) as i32 + 1,
+                        (right[1] / grid) as i32 + 1,
+                    ])?;
+                    Some(json!({"layerIndex":index,"rect":[x,y,end_x-x,end_y-y],"geometry":geometries[index]}))
                 })
                 .collect::<Vec<_>>()
         );

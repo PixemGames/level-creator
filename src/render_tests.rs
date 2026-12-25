@@ -1230,6 +1230,65 @@ fn neighbor_distances_match_64_installed_original_js_vectors() {
 }
 
 #[test]
+fn panning_moves_parallax_tiles_but_clips_them_to_the_fixed_level_edges() {
+    use serde_json::json;
+    let mut project = Project::new();
+    project.json["defs"]["layers"] = json!([{
+        "uid":1, "type":"Tiles", "gridSize":32, "parallaxFactorX":0.5, "parallaxFactorY":0.25
+    }]);
+    project.json["defs"]["tilesets"] = json!([{"uid":2,"relPath":"sky.png","tileGridSize":32}]);
+    project.json["levels"] = json!([{
+        "pxWid":32, "pxHei":32, "worldX":320, "worldY":-64,
+        "layerInstances":[{
+            "layerDefUid":1,"__type":"Tiles","__gridSize":32,"__cWid":1,"__cHei":1,
+            "__tilesetDefUid":2, "gridTiles":[{"px":[0,0],"src":[0,0],"t":0,"f":0,"a":1}]
+        }]
+    }]);
+    let ctx = egui::Context::default();
+    let path = asset_path(&project, "sky.png");
+    let mut assets = Assets::default();
+    assets
+        .store_file_image(
+            &ctx,
+            &path,
+            image::RgbaImage::from_pixel(32, 32, image::Rgba([255; 4])),
+        )
+        .unwrap();
+    let texture = assets.texture(&ctx, &path).unwrap().id();
+    let hidden = HashSet::new();
+    let mut options = options(&hidden, project.level_keys()[0]);
+    options.grid = false;
+    options.details = false;
+    for (center, scaling, shift, side) in [
+        ([24., 24.], false, [4., 2.], 32.),
+        ([8., 8.], false, [-4., -2.], 32.),
+        ([40., -8.], true, [20., -2.], 16.),
+    ] {
+        project.json["defs"]["layers"][0]["parallaxScaling"] = json!(scaling);
+        let view = Viewport { center, zoom: 1.5 };
+        let (_, out) = frame(&ctx, &project, &view, &options, &mut assets);
+        let (tile, clip) = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
+                    Some((mesh.calc_bounds(), s.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("partially visible parallax tile");
+        let origin = egui::pos2(500., 350.) - egui::Vec2::from(center) * view.zoom;
+        let level = Rect::from_min_size(origin, egui::Vec2::splat(32. * view.zoom));
+        let moved = Rect::from_min_size(
+            origin + egui::Vec2::from(shift) * view.zoom,
+            egui::Vec2::splat(side * view.zoom),
+        );
+        assert_eq!(tile, moved);
+        assert_eq!(tile.intersect(clip), moved.intersect(level));
+    }
+}
+
+#[test]
 fn offset_tiles_follow_the_layer_mask_in_level_view_and_the_grid_in_world_view() {
     let mut project = Project::new();
     project.json["defs"]["layers"] = serde_json::json!([

@@ -470,6 +470,17 @@ fn layer_pixel_size(level: &Value, layer: &Value) -> [i64; 2] {
     })
 }
 
+fn parallax_factors(def: &Value) -> [f32; 2] {
+    [
+        number(def, "parallaxFactorX", 0.),
+        number(def, "parallaxFactorY", 0.),
+    ]
+}
+
+pub(super) fn is_parallax_grid(layer: &Value, def: &Value) -> bool {
+    layer["__type"] != "Entities" && parallax_factors(def) != [0.; 2]
+}
+
 fn layer_transform_for(
     level: &Value,
     layer: &Value,
@@ -478,10 +489,7 @@ fn layer_transform_for(
     view: &Viewport,
     parallax: bool,
 ) -> Transform {
-    let factor = [
-        number(def, "parallaxFactorX", 0.),
-        number(def, "parallaxFactorY", 0.),
-    ];
+    let factor = parallax_factors(def);
     let scaling = def["parallaxScaling"].as_bool().unwrap_or(false);
     let scale = if scaling && parallax {
         (1. - factor[0]).max(0.01)
@@ -515,13 +523,57 @@ pub(super) fn editing_transform(
     let level = project.level(key)?;
     let layer = project.layer(key, index)?;
     let def = project.layer_def(layer["layerDefUid"].as_i64()?)?;
-    Some(
-        layer_transform_for(level, layer, def, [0.; 2], view, true).offset([
-            number(layer, "__pxTotalOffsetX", 0.),
-            number(layer, "__pxTotalOffsetY", 0.),
-        ]),
-    )
+    Some(local_transform(level, layer, def, view))
 }
+
+fn local_transform(level: &Value, layer: &Value, def: &Value, view: &Viewport) -> Transform {
+    layer_transform_for(level, layer, def, [0.; 2], view, true).offset([
+        number(layer, "__pxTotalOffsetX", 0.),
+        number(layer, "__pxTotalOffsetY", 0.),
+    ])
+}
+
+/// Project the fixed level edges into grid space once per operation. A partially
+/// visible cell remains editable, even when its anchor is outside the level.
+pub(super) fn parallax_cells(
+    project: &Project,
+    key: LevelKey,
+    layer: &Value,
+    view: &Viewport,
+) -> Option<[std::ops::Range<i32>; 2]> {
+    let def = project.layer_def(layer["layerDefUid"].as_i64()?)?;
+    if !is_parallax_grid(layer, def) {
+        return None;
+    }
+    let level = project.level(key)?;
+    let transform = local_transform(level, layer, def, view);
+    let grid = number(layer, "__gridSize", 16.).max(1.) * transform.scale;
+    let size = [number(level, "pxWid", 256.), number(level, "pxHei", 256.)];
+    Some(std::array::from_fn(|axis| {
+        let start = -transform.origin[axis] / grid;
+        let end = (size[axis] - transform.origin[axis]) / grid;
+        start.floor() as i32..end.ceil() as i32
+    }))
+}
+
+/// Rectangle brushes and selection marquees must include the same edge cells.
+/// Right and bottom are exclusive.
+pub(super) fn clip_cell_region(
+    project: &Project,
+    key: LevelKey,
+    layer: &Value,
+    view: &Viewport,
+    [mut left, mut top, mut right, mut bottom]: [i32; 4],
+) -> Option<[i32; 4]> {
+    if let Some([xs, ys]) = parallax_cells(project, key, layer, view) {
+        left = left.max(xs.start);
+        top = top.max(ys.start);
+        right = right.min(xs.end);
+        bottom = bottom.min(ys.end);
+    }
+    (left < right && top < bottom).then_some([left, top, right, bottom])
+}
+
 pub fn world_to_layer(
     project: &Project,
     key: LevelKey,
@@ -1982,6 +2034,13 @@ pub fn draw(
                     number(layer, "__pxTotalOffsetX", 0.),
                     number(layer, "__pxTotalOffsetY", 0.),
                 ]);
+                // The layer mask moves with parallax. Keep both the tiles and their
+                // single-layer blur inside the stationary level boundary.
+                let viewport = if options.parallax && is_parallax_grid(layer, def) {
+                    clip
+                } else {
+                    canvas
+                };
                 let first = blur::begin(painter);
                 if kind == "Entities" {
                     let entities = options
@@ -2016,7 +2075,10 @@ pub fn draw(
                     let mask =
                         Rect::from_min_size(Pos2::ZERO, egui::vec2(width as f32, height as f32));
                     let layer_painter =
-                        canvas_painter.with_clip_rect(scene.screen(base.rect(mask)));
+                        painter.with_clip_rect(viewport.intersect(scene.screen(base.rect(mask))));
+                    if !layer_painter.clip_rect().is_positive() {
+                        continue;
+                    }
                     let autotile = kind != "Tiles" && visible_in_tiles_only;
                     if kind == "IntGrid" && (!autotile || !options.render_auto) {
                         count += scene.intgrid(&layer_painter, layer, def, transform, draw_alpha);
@@ -2038,7 +2100,7 @@ pub fn draw(
                     blur::finish(
                         painter,
                         first,
-                        canvas,
+                        viewport,
                         options.single_layer_intensity,
                         ((number(level, "uid", 0.) as u64) << 32) ^ (uid as u64 + 1),
                         blur::LayerRaster {
@@ -2237,6 +2299,7 @@ pub fn draw_group_ghost(
         next_tile_change_ms: None,
     };
     let painter = painter.with_clip_rect(canvas);
+    let level_painter = painter.with_clip_rect(scene.screen(bounds(project, key, false)));
     let origin = pair(&group["origin"], [0.; 2]);
     let size = pair(&group["size"], [0.; 2]);
     for entry in values(&group["layers"]).iter().rev() {
@@ -2309,6 +2372,11 @@ pub fn draw_group_ghost(
             std::array::from_fn(|axis| moved_axis(axis, point[axis], extent[axis]))
         };
 
+        let grid_painter = if is_parallax_grid(layer, def) {
+            &level_painter
+        } else {
+            &painter
+        };
         let cells = values(&clipboard["intGridCsv"]);
         if width > 0 && !cells.is_empty() {
             let brush = mode == GhostMode::Brush;
@@ -2317,7 +2385,7 @@ pub fn draw_group_ghost(
             } else {
                 0.
             };
-            let clip = painter.clip_rect();
+            let clip = grid_painter.clip_rect();
             let min: [f32; 2] = clip.min.into();
             let max: [f32; 2] = clip.max.into();
             let screen_size: [f32; 2] = scene.canvas.size().into();
@@ -2355,20 +2423,20 @@ pub fn draw_group_ghost(
                             Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
                         let color = cell_color(value);
                         if brush {
-                            painter.rect_stroke(
+                            grid_painter.rect_stroke(
                                 rect.shrink(2. * radius),
                                 0.,
                                 Stroke::new(2. * radius, Color32::BLACK),
                                 StrokeKind::Middle,
                             );
-                            painter.rect_stroke(
+                            grid_painter.rect_stroke(
                                 rect,
                                 0.,
                                 Stroke::new(2. * radius, color),
                                 StrokeKind::Middle,
                             );
                         } else {
-                            painter.rect_filled(rect, 0., color);
+                            grid_painter.rect_filled(rect, 0., color);
                         }
                     }
                 }
@@ -2378,7 +2446,7 @@ pub fn draw_group_ghost(
         if !tiles.is_empty() {
             let flip_mask = i64::from(flips[0]) | (i64::from(flips[1]) << 1);
             scene.ghost_tiles(
-                &painter,
+                grid_painter,
                 layer,
                 def,
                 tiles,

@@ -80,6 +80,12 @@ fn group_marks(project: &Project, key: LevelKey, view: &Viewport, group: &Value)
             .flatten()
             .filter_map(|entity| entity["iid"].as_str().map(|iid| (iid, entity)))
             .collect::<std::collections::HashMap<_, _>>();
+        let clip = if selection_click::is_parallax_grid(project, layer) {
+            let [_, _, w, h] = canvas::bounds(project, key, false);
+            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))
+        } else {
+            Rect::EVERYTHING
+        };
         for [x, y] in cells {
             let has_value = x >= 0
                 && y >= 0
@@ -93,13 +99,14 @@ fn group_marks(project: &Project, key: LevelKey, view: &Viewport, group: &Value)
             } else {
                 [BLUE[0], BLUE[1], BLUE[2], 0.6]
             };
-            marks.push(Mark::Rect(
-                Rect::from_two_pos(
-                    at([x as f32 * grid, y as f32 * grid]),
-                    at([(x + 1) as f32 * grid, (y + 1) as f32 * grid]),
-                ),
-                color,
-            ));
+            let rect = Rect::from_two_pos(
+                at([x as f32 * grid, y as f32 * grid]),
+                at([(x + 1) as f32 * grid, (y + 1) as f32 * grid]),
+            )
+            .intersect(clip);
+            if rect.is_positive() {
+                marks.push(Mark::Rect(rect, color));
+            }
         }
         for selected in entry["clipboard"]["entityInstances"]
             .as_array()
@@ -849,6 +856,29 @@ mod tests {
             Rect::from_min_max(egui::pos2(10., 20.), egui::pos2(30., 40.)),
             BLUE
         )));
+    }
+    #[test]
+    fn parallax_selection_highlight_stops_at_level_edges() {
+        let mut p = Project::new();
+        let uid = p.add_layer("Sky", "IntGrid", 16).unwrap();
+        let key = p.level_keys()[0];
+        p.update_layer_properties(uid, &json!({"parallaxFactorY":0.5,"parallaxScaling":false}))
+            .unwrap();
+        for y in 0..2 {
+            p.paint_int_grid(key, 0, 0, y, 1).unwrap();
+        }
+        let group = p.select_all_group(key, &[0]).unwrap();
+        let view = Viewport {
+            center: [128., 80.],
+            ..Viewport::default()
+        };
+        assert_eq!(
+            group_marks(&p, key, &view, &group),
+            vec![Mark::Rect(
+                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(16., 8.)),
+                YELLOW
+            )]
+        );
     }
     #[test]
     fn four_neighbour_outline_has_no_diagonal_and_partial_knockout_precedes_black() {

@@ -728,23 +728,30 @@ impl EditorApp {
     }
 
     pub(super) fn paint_rectangle(&mut self, rect: [i32; 4], erase: bool) {
-        let Some(layer) = self
-            .selected
-            .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
-        else {
+        let (Some(project), Some(key)) = (&self.project, self.selected) else {
             return;
         };
-        let left = rect[0].max(0);
-        let top = rect[1].max(0);
-        let right = rect[0]
-            .saturating_add(rect[2])
-            .min(number(layer, "__cWid", 0.) as i32);
-        let bottom = rect[1]
-            .saturating_add(rect[3])
-            .min(number(layer, "__cHei", 0.) as i32);
-        if left >= right || top >= bottom {
+        let Some(layer) = project.layer(key, self.layer) else {
             return;
-        }
+        };
+        let Some([left, top, right, bottom]) = canvas::clip_cell_region(
+            project,
+            key,
+            layer,
+            &self.viewport,
+            [
+                rect[0].max(0),
+                rect[1].max(0),
+                rect[0]
+                    .saturating_add(rect[2])
+                    .min(number(layer, "__cWid", 0.) as i32),
+                rect[1]
+                    .saturating_add(rect[3])
+                    .min(number(layer, "__cHei", 0.) as i32),
+            ],
+        ) else {
+            return;
+        };
         let cells = || (top..bottom).flat_map(|y| (left..right).map(move |x| [x, y]));
         if layer["__type"] == "IntGrid" {
             self.paint_cells(&cells().collect::<Vec<_>>(), erase);

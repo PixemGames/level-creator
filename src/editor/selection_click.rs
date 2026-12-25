@@ -104,6 +104,18 @@ pub(super) fn tile_stack_label(ctx: &egui::Context, layer: &Value, cell: [i32; 2
     locale::format_ctx(ctx, format, &[(key, &tiles.join(", "))])
 }
 
+pub(super) fn is_parallax_grid(project: &Project, layer: &Value) -> bool {
+    layer["layerDefUid"]
+        .as_i64()
+        .and_then(|uid| project.layer_def(uid))
+        .is_some_and(|def| canvas::is_parallax_grid(layer, def))
+}
+
+// Outside the level, a shifted grid can still map the pointer to a valid but clipped tile.
+pub(super) fn clipped_at(project: &Project, key: LevelKey, layer: &Value, point: [f32; 2]) -> bool {
+    !entity_tools::placement_in_level(project, key, point) && is_parallax_grid(project, layer)
+}
+
 pub(super) fn cell_at(
     project: &Project,
     key: LevelKey,
@@ -214,10 +226,14 @@ impl EditorApp {
     ) -> Option<(usize, [i32; 2], Element)> {
         let key = self.selected?;
         let project = self.project.as_ref()?;
+        let in_level = entity_tools::placement_in_level(project, key, world);
         self.pick_layers(key, active_only)
             .into_iter()
             .find_map(|index| {
                 let layer = project.layer(key, index)?;
+                if !in_level && is_parallax_grid(project, layer) {
+                    return None;
+                }
                 let (local, cell) =
                     cell_at(project, key, index, &self.viewport, world.map(f32::round));
                 layer_hit(project, layer, local, cell).map(|element| (index, cell, element))
@@ -1058,6 +1074,51 @@ mod tests {
                 .unwrap()
                 .len(),
             4
+        );
+    }
+    #[test]
+    fn clipped_parallax_cell_only_picks_on_the_visible_side_of_the_edge() {
+        let mut p = Project::new();
+        let uid = p.add_layer("Sky", "IntGrid", 16).unwrap();
+        p.update_layer_properties(
+            uid,
+            &json!({"parallaxFactorX":0.5, "parallaxScaling":false}),
+        )
+        .unwrap();
+        p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
+        let mut a = app(p);
+        let [_, _, w, h] = canvas::bounds(a.project.as_ref().unwrap(), K, false);
+        a.viewport.center = [w * 0.5 - 16., h * 0.5];
+        // The same cell now spans x = -8..8 in level coordinates.
+        assert_eq!(a.generic_element_at([-1., 4.], false), None);
+        assert_eq!(
+            a.generic_element_at([0., 4.], false),
+            Some((0, [0, 0], Element::Grid))
+        );
+        a.cycle_canvas_pick(K, [-1., 4.]);
+        assert!(a.selection_group.is_none());
+    }
+    #[test]
+    fn parallax_marquee_delete_preserves_fully_clipped_cells() {
+        let mut p = Project::new();
+        let uid = p.add_layer("Sky", "IntGrid", 16).unwrap();
+        p.update_layer_properties(uid, &json!({"parallaxFactorX":0.5,"parallaxScaling":false}))
+            .unwrap();
+        for x in 0..4 {
+            p.paint_int_grid(K, 0, x, 0, 1).unwrap();
+        }
+        let mut a = app(p);
+        // Two cells are fully clipped and the third straddles the level edge.
+        a.viewport.center = [48., 128.];
+        a.capture_selection_rectangle([0, 0, 4, 1], false);
+        assert_eq!(a.selection_group.as_ref().unwrap()["elementCount"], 2);
+        assert!(!a.selection_contains_world([-1., 4.]));
+        assert!(a.selection_contains_world([1., 4.]));
+        a.delete_selection();
+        let layer = a.project.as_ref().unwrap().layer(K, 0).unwrap();
+        assert_eq!(
+            &layer["intGridCsv"].as_array().unwrap()[..4],
+            &[json!(1), json!(1), json!(0), json!(0)]
         );
     }
     #[test]
