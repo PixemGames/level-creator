@@ -170,7 +170,7 @@ fn write_tile(tile: &mut Value, px: [i32; 2], id: i32, src: [i32; 2], flips: i32
 impl Project {
     pub fn remove_entity(&mut self, key: LevelKey, layer: usize, index: usize) -> Result<bool> {
         if self
-            .layer(key, layer)
+            .layer_summary(key, layer)
             .is_none_or(|l| l["__type"] != "Entities")
         {
             return Err(invalid("entity removal requires an Entities layer"));
@@ -1097,7 +1097,7 @@ impl Project {
         area_size: Option<[i32; 2]>,
     ) -> Result<EntityPlacement> {
         let layer = self
-            .layer(key, layer_index)
+            .layer_summary(key, layer_index)
             .ok_or_else(|| invalid("layer not found"))?;
         if layer["__type"] != "Entities" {
             return Err(invalid("entity placement requires an Entities layer"));
@@ -1111,7 +1111,7 @@ impl Project {
             .definition("entities", def_uid)
             .ok_or_else(|| invalid("entity definition not found"))?
             .clone();
-        let level = self.level(key).expect("validated level");
+        let level = self.level_summary(key).expect("validated level");
         let width = integer(level, "pxWid")?;
         let height = integer(level, "pxHei")?;
         if width <= 0 || height <= 0 {
@@ -1147,8 +1147,10 @@ impl Project {
                 }
                 "MoveLastOne" => {
                     let &(old_key, li, ei) = matches.last().expect("positive max reached");
-                    entity = self.layer(old_key, li).expect("matched layer")["entityInstances"][ei]
-                        .clone();
+                    entity =
+                        self.layer_summary(old_key, li).expect("matched layer")["entityInstances"]
+                            [ei]
+                            .clone();
                 }
                 "DiscardOldOnes" => {}
                 _ => return Err(invalid("unknown entity limit behavior")),
@@ -1194,25 +1196,32 @@ impl Project {
             entity["__worldY"] = json!(integer(level, "worldY").unwrap_or(0) + i64::from(y));
         }
         // Validate everything above before removing or inserting any existing instance.
+        let mut edited = Vec::new();
+        let mut removed = std::collections::BTreeSet::new();
         if limit_reached {
+            edited.push(key);
             let removals = if behavior == "MoveLastOne" {
                 &matches[matches.len() - 1..]
             } else {
                 &matches[..matches.len() - max as usize + 1]
             };
             for &(old_key, li, ei) in removals.iter().rev() {
-                self.layer_mut(old_key, li).expect("matched layer")["entityInstances"]
-                    .as_array_mut()
-                    .expect("matched entity array")
-                    .remove(ei);
+                edited.push(old_key);
+                let old =
+                    self.layer_summary_mut(old_key, li).expect("matched layer")["entityInstances"]
+                        .as_array_mut()
+                        .expect("matched entity array")
+                        .remove(ei);
+                removed.extend(old["iid"].as_str().map(str::to_owned));
             }
         }
-        self.layer_mut(key, layer_index).expect("validated layer")["entityInstances"]
+        self.layer_summary_mut(key, layer_index)
+            .expect("validated layer")["entityInstances"]
             .as_array_mut()
             .expect("validated entity array")
             .push(entity);
         if limit_reached {
-            self.refresh_derived_data()?;
+            self.refresh_entity_edits(edited, removed)?;
         } else {
             self.refresh_level_entities(key)?;
         }

@@ -83,6 +83,8 @@ impl<D> From<Tile<D>> for WorldTile {
 pub(super) struct Revision {
     pub summary: Value,
     source: Option<Arc<Vec<WorldLayer>>>,
+    // Shared with undo and background save snapshots until the metadata changes.
+    targets: OnceLock<Arc<BTreeSet<String>>>,
 }
 
 impl Revision {
@@ -90,6 +92,7 @@ impl Revision {
         Arc::new(Self {
             summary,
             source: None,
+            targets: OnceLock::new(),
         })
     }
 
@@ -130,6 +133,20 @@ impl Revision {
 }
 
 impl Project {
+    pub(crate) fn reference_targets(&self, key: LevelKey) -> Cow<'_, BTreeSet<String>> {
+        let stub = self.level_stub(key).expect("enumerated level");
+        if let Some(rel) = stub["externalRelPath"].as_str() {
+            let revision = &self.external_levels.0[rel].revision;
+            Cow::Borrowed(
+                revision.targets.get_or_init(|| {
+                    Arc::new(crate::workflow::reference_targets(&revision.summary))
+                }),
+            )
+        } else {
+            Cow::Owned(crate::workflow::reference_targets(stub))
+        }
+    }
+
     pub(crate) fn auto_order(&self, key: LevelKey, index: usize) -> Option<&RuleOrder> {
         let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
         self.external_levels
@@ -205,7 +222,11 @@ impl Project {
             if doc.journal.get().is_some_and(Journal::full) {
                 doc.journal.take();
             }
-            Some(doc.edit_grid())
+            doc.expand_for_edit();
+            Some((
+                &mut Arc::make_mut(&mut doc.revision).summary,
+                doc.journal.get_mut(),
+            ))
         } else {
             Some((self.level_stub_mut(key)?, None))
         }
@@ -322,6 +343,7 @@ pub(super) fn index(
     Some(Arc::new(Revision {
         summary,
         source: Some(Arc::new(buffers)),
+        targets: OnceLock::new(),
     }))
 }
 
@@ -401,7 +423,9 @@ impl Document {
     // Restricted to passes which preserve layer order and all three buffers.
     pub fn summary_mut(&mut self) -> &mut Value {
         self.decoded.take();
-        &mut Arc::make_mut(&mut self.revision).summary
+        let revision = Arc::make_mut(&mut self.revision);
+        revision.targets.take();
+        &mut revision.summary
     }
 
     // Serialization should not populate the UI cache when a migration or
@@ -417,10 +441,11 @@ impl Document {
     pub fn edit(&mut self) -> &mut Value {
         self.journal.take();
         self.auto_orders.clear();
-        self.edit_grid().0
+        self.expand_for_edit();
+        self.summary_mut()
     }
 
-    fn edit_grid(&mut self) -> (&mut Value, Option<&mut Journal>) {
+    fn expand_for_edit(&mut self) {
         if self.revision.deferred() {
             let full = self
                 .decoded
@@ -429,10 +454,6 @@ impl Document {
                 .unwrap_or_else(|| self.revision.expand(true));
             self.revision = Revision::plain(full);
         }
-        (
-            &mut Arc::make_mut(&mut self.revision).summary,
-            self.journal.get_mut(),
-        )
     }
 
     pub fn into_value(mut self) -> Value {
@@ -552,6 +573,56 @@ mod tests {
             }
             assert_eq!(p.json, expected.json);
             assert_eq!(p.external_levels, expected.external_levels);
+        }
+    }
+
+    #[test]
+    fn transfer_and_delete_refresh_only_edited_levels_and_incoming_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        let idle = p.add_level(None, "Idle", 256, 256).unwrap();
+        let middle = LevelKey { level: 1, ..FIRST };
+        let uid = p
+            .add_field_definition(None, "Link", "EntityRef", false)
+            .unwrap();
+        p.update_field_definition(uid, &json!({"canBeNull": true, "allowedRefs": "Any"}))
+            .unwrap();
+        let target = p.layer_summary(LAST, 0).unwrap()["entityInstances"][0]["iid"].clone();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        assert!(p.reference_targets(FIRST).is_empty());
+        // An unrelated derived value should not be normalized on a local edit.
+        p.level_summary_mut(idle).unwrap()["__bgColor"] = json!("#ABCDEF");
+        let revision = p.level_revision(idle);
+        p.set_field_editor_value(FIRST, None, uid, target.clone())
+            .unwrap();
+        assert!(
+            p.reference_targets(FIRST)
+                .contains(target.as_str().unwrap())
+        );
+        assert!(p.level_revision(idle) == revision);
+        p.transfer_entity(LAST, 0, 0, middle, 0, 48, 32).unwrap();
+        let link = &p.level_summary(FIRST).unwrap()["fieldInstances"][0]["__value"];
+        assert_eq!(link["entityIid"], target);
+        assert_eq!(link["levelIid"], p.level_summary(middle).unwrap()["iid"]);
+        assert_eq!(link["layerIid"], p.layer_summary(middle, 0).unwrap()["iid"]);
+        let mut clipped = p.clone();
+        let group = clipped
+            .copy_selection_group(middle, &[0], [48, 32, 16, 16])
+            .unwrap();
+        clipped
+            .move_selection_group(middle, &group, [512, 0], false, false)
+            .unwrap();
+        assert!(clipped.level_summary(FIRST).unwrap()["fieldInstances"][0]["__value"].is_null());
+        assert!(clipped.level_revision(idle) == revision);
+        assert!(p.remove_entity(middle, 0, 1).unwrap());
+        assert!(p.level_summary(FIRST).unwrap()["fieldInstances"][0]["__value"].is_null());
+        assert!(p.reference_targets(FIRST).is_empty());
+        assert!(p.level_revision(idle) == revision);
+        for key in [FIRST, idle, middle, LAST] {
+            assert!(document(&p, key).revision.deferred());
+            assert!(document(&p, key).decoded.get().is_none());
         }
     }
 
@@ -879,6 +950,50 @@ mod tests {
         assert_eq!(entity["px"], json!([48, 32]));
         assert_eq!(entity["__grid"], json!([3, 2]));
         assert_eq!(reopened.layer(LAST, 1).unwrap()["intGridCsv"][1], 1);
+    }
+
+    #[test]
+    fn guarded_backup_reports_all_conflicts_before_writing_or_rotating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let (mut p, snapshot) = Project::load_with_snapshot(&path).unwrap();
+        p.json["backupOnSave"] = json!(true);
+        let original = fs::read(&path).unwrap();
+        let mut changed = [FIRST, LAST].map(|key| dir.path().join(rel(&p, key)));
+        changed.sort();
+        for file in &changed {
+            let mut bytes = fs::read(file).unwrap();
+            bytes[0] ^= 1;
+            fs::write(file, bytes).unwrap();
+        }
+        let backups = p.list_backups().unwrap().len();
+        assert!(matches!(
+            p.save_with_snapshot_and_progress(&path, Some(&snapshot), |_, _, _, _| {}),
+            Err(Error::FilesChanged(files)) if files == changed
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(p.list_backups().unwrap().len(), backups);
+    }
+
+    #[test]
+    fn guarded_save_rechecks_untouched_files_after_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let (mut p, snapshot) = Project::load_with_snapshot(&path).unwrap();
+        p.json["backupOnSave"] = json!(true);
+        p.set_playtest_position(FIRST, Some([24, 24])).unwrap();
+        let first = dir.path().join(rel(&p, FIRST));
+        let original = fs::read(&first).unwrap();
+        let target = dir.path().join(rel(&p, LAST));
+        let changed = fs::read_to_string(&target).unwrap().replace("Last", "Lost");
+        let result = p.save_with_snapshot_and_progress(&path, Some(&snapshot), |stage, _, _, _| {
+            if matches!(stage, crate::SaveStage::WriteProject) {
+                fs::write(&target, &changed).unwrap();
+            }
+        });
+        assert!(matches!(result, Err(Error::FilesChanged(files)) if files == [target.clone()]));
+        assert_eq!(fs::read_to_string(target).unwrap(), changed);
+        assert_eq!(fs::read(first).unwrap(), original);
     }
 
     #[test]

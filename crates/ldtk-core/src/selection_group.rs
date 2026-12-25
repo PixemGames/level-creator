@@ -530,7 +530,7 @@ impl Project {
         self.edit_document(|p| {
             let group = p.copy_selection_group(key, layers, rect_px)?;
             delete(p, key, &group, true)?;
-            refresh_selection_level(p, key)?;
+            refresh_selection_level(p, key, &group, Some(BTreeSet::new()), selected_ids(&group))?;
             Ok(group)
         })
     }
@@ -538,7 +538,7 @@ impl Project {
         self.edit_document(|p| {
             let group = p.refresh_selection_group(key, group)?;
             let count = delete(p, key, &group, true)?;
-            refresh_selection_level(p, key)?;
+            refresh_selection_level(p, key, &group, Some(BTreeSet::new()), selected_ids(&group))?;
             Ok(count)
         })
     }
@@ -647,7 +647,7 @@ fn apply_deferred(
     duplicate: bool,
     provided_remaps: Option<&BTreeMap<String, Value>>,
     move_originals: &BTreeSet<String>,
-    finish: bool,
+    deferred_removals: Option<&mut BTreeSet<String>>,
 ) -> Result<(usize, Value, Vec<String>)> {
     if group["type"] != "SelectionGroup" {
         return Err(invalid("not a selection group"));
@@ -708,10 +708,7 @@ fn apply_deferred(
             }
         }
     }
-    let defs = p.json["defs"]["entities"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let mut removed = BTreeSet::new();
     let mut count = 0;
     let mut out_of_bounds = vec![];
     for entry in material["layers"]
@@ -914,8 +911,10 @@ fn apply_deferred(
                         dst[1] += ((2. * pivot[1] - 1.) * h as f64) as i64;
                     }
                     let local = [dst[0] - offset[0], dst[1] - offset[1]];
-                    let def = defs
-                        .iter()
+                    let def = p.json["defs"]["entities"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
                         .find(|d| d["uid"] == e["defUid"])
                         .ok_or_else(|| invalid("clipboard entity definition missing"))?;
                     e["px"] = json!(local);
@@ -967,7 +966,11 @@ fn apply_deferred(
                                 count += 1;
                                 true
                             }
-                            Some(None) => false,
+                            Some(None) => {
+                                // Only an original entity dragged out of bounds loses its IID.
+                                removed.extend(entity["iid"].as_str().map(str::to_owned));
+                                false
+                            }
                             None => true,
                         }
                     });
@@ -1024,17 +1027,48 @@ fn apply_deferred(
             count += 1;
         }
     }
-    if finish {
-        refresh_selection_level(p, key)?;
+    if let Some(batch) = deferred_removals {
+        batch.extend(removed);
+    } else {
+        refresh_selection_level(p, key, group, Some(BTreeSet::new()), removed)?;
     }
     let result = selection_result(p, key, group, &material, target, flips, duplicate, &remaps)?;
     Ok((count, result, out_of_bounds))
 }
 
-// References can cross levels, but a selection only changes tile rules' inputs here.
-fn refresh_selection_level(p: &mut Project, key: LevelKey) -> Result<()> {
-    p.rebuild_auto_layers(key)?;
-    p.refresh_derived_data()
+// A layer can both generate tiles and block rules on another layer. Use the
+// same dependency filter for cut/paste as for interactive drag previews.
+fn refresh_selection_level(
+    p: &mut Project,
+    key: LevelKey,
+    group: &Value,
+    mut sources: Option<BTreeSet<i64>>,
+    targets: BTreeSet<String>,
+) -> Result<()> {
+    let mut entities = false;
+    for entry in group["layers"].as_array().into_iter().flatten() {
+        match entry["clipboard"]["type"].as_str() {
+            Some("IntGrid" | "Tiles") => {
+                if let Some(changed) = sources.as_mut()
+                    && let Some(uid) = entry["layerDefUid"].as_i64()
+                {
+                    changed.insert(uid);
+                }
+            }
+            Some("Entities") => entities |= layer_element_count(entry) > 0,
+            _ => {}
+        }
+    }
+    if let Some(changed) = sources {
+        p.update_auto_layers_after_selection(key, &changed, None)?;
+    }
+    if !targets.is_empty() {
+        return p.refresh_entity_edits([key], targets);
+    }
+    if entities {
+        return p.refresh_level_entities(key);
+    }
+    Ok(())
 }
 
 fn element_count(group: &Value) -> usize {
@@ -1328,7 +1362,7 @@ fn apply(
         duplicate,
         None,
         &BTreeSet::new(),
-        true,
+        None,
     )
     .map(|(count, group, _)| (count, group))
 }
@@ -1834,7 +1868,7 @@ impl Project {
                         .then_some(uid)
                 })
                 .collect();
-            candidate.update_auto_layers_after_selection(key, &changed, pending)?;
+            candidate.update_auto_layers_after_selection(key, &changed, Some(pending))?;
         }
         *self = candidate;
         Ok((next, report))
@@ -1929,6 +1963,7 @@ fn clear_arrival_rectangles(
     group: &Value,
     delta: [f64; 2],
     geometries: &Value,
+    mut sources: Option<&mut BTreeSet<i64>>,
 ) -> Result<Value> {
     let mut rects = match group.get("originalRects") {
         Some(value) => value
@@ -1974,6 +2009,7 @@ fn clear_arrival_rectangles(
         let width = n(layer, "__cWid");
         let height = n(layer, "__cHei");
         let is_int_grid = layer["__type"] == "IntGrid";
+        let mut cleared = false;
         for rect in &rects {
             let left = ((rect["leftPx"].as_f64().unwrap() - offset[0]) / grid).trunc() as i64;
             let right =
@@ -1989,6 +2025,7 @@ fn clear_arrival_rectangles(
                     for y in top.max(0)..bottom.min(height) {
                         for x in left.max(0)..right.min(width) {
                             if let Some(value) = csv.get_mut((y * width + x) as usize) {
+                                cleared |= *value != 0;
                                 presence.write((y * width + x) as usize, value, json!(0));
                             }
                         }
@@ -1998,12 +2035,20 @@ fn clear_arrival_rectangles(
             } else if let Some(tiles) =
                 p.layer_mut(key, index).expect("validated layer")["gridTiles"].as_array_mut()
             {
+                let before = tiles.len();
                 tiles.retain(|tile| {
                     let x = tile["px"][0].as_i64().unwrap_or(0) / grid as i64;
                     let y = tile["px"][1].as_i64().unwrap_or(0) / grid as i64;
                     x < left || x >= right || y < top || y >= bottom
                 });
+                cleared |= before != tiles.len();
             }
+        }
+        if cleared
+            && let Some(sources) = sources.as_deref_mut()
+            && let Some(uid) = geo["layerDefUid"].as_i64()
+        {
+            sources.insert(uid);
         }
     }
     Ok(json!(rects))
@@ -2028,7 +2073,7 @@ fn apply_geometry(
     transfer: Transfer,
     free_entities: bool,
     drag_warnings: Option<&mut Vec<(i64, String)>>,
-    rebuild_all_rules: bool,
+    immediate: bool,
 ) -> Result<(Value, Vec<String>)> {
     if delta
         .iter()
@@ -2080,8 +2125,11 @@ fn apply_geometry(
         delete(p, key, group, false)?;
     }
     let mut out = group.clone();
+    let mut sources = immediate.then(BTreeSet::new);
+    let mut removed = BTreeSet::new();
     if group["emptySpace"] == true && !free_entities {
-        out["originalRects"] = clear_arrival_rectangles(p, key, group, delta, geometries)?;
+        out["originalRects"] =
+            clear_arrival_rectangles(p, key, group, delta, geometries, sources.as_mut())?;
     }
     let mut entries = vec![];
     let mut out_of_bounds = vec![];
@@ -2129,7 +2177,7 @@ fn apply_geometry(
             duplicate,
             Some(&remaps),
             &move_originals,
-            false,
+            Some(&mut removed),
         )?;
         let mut entry = result["layers"][0].clone();
         let mut point_entry = original.clone();
@@ -2164,7 +2212,7 @@ fn apply_geometry(
             duplicate,
             Some(&remaps),
             &move_originals,
-            false,
+            Some(&mut removed),
         )?;
         out_of_bounds.extend(removed_entities);
         out_of_bounds.extend(removed_points);
@@ -2184,11 +2232,13 @@ fn apply_geometry(
             .remove("pointTranslation");
         entries.push(entry);
     }
-    if rebuild_all_rules {
-        refresh_selection_level(p, key)?;
+    // Cut/paste preserves IIDs and may change their level or layer.
+    let targets = if transfer == Transfer::Cut {
+        ids.clone()
     } else {
-        p.refresh_derived_data()?;
-    }
+        removed
+    };
+    refresh_selection_level(p, key, group, sources, targets)?;
     out["layers"] = json!(entries);
     out["origin"] = json!([
         group["origin"][0].as_f64().unwrap_or(0.) + delta[0],

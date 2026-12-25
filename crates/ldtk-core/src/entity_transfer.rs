@@ -73,7 +73,7 @@ fn plan(
     let mut count = 0;
     for key in project.iter_level_keys() {
         let level = project
-            .level(key)
+            .level_summary(key)
             .ok_or_else(|| invalid("every external level must be loaded"))?;
         let layers = level["layerInstances"]
             .as_array()
@@ -133,10 +133,14 @@ impl Project {
             return Ok(0);
         }
         self.edit_document(|p| {
+            let mut edited = Vec::with_capacity(transfers.len());
+            let mut targets = BTreeSet::new();
             for transfer in transfers {
-                let layers = p.level_mut(transfer.key).expect("validated level")["layerInstances"]
-                    .as_array_mut()
-                    .expect("validated layers");
+                edited.push(transfer.key);
+                let layers =
+                    p.level_summary_mut(transfer.key).expect("validated level")["layerInstances"]
+                        .as_array_mut()
+                        .expect("validated layers");
                 let entities = std::mem::take(
                     layers[transfer.source]["entityInstances"]
                         .as_array_mut()
@@ -147,6 +151,7 @@ impl Project {
                 for (index, entity) in entities.into_iter().enumerate() {
                     if selected.peek() == Some(&index) {
                         selected.next();
+                        targets.extend(entity["iid"].as_str().map(str::to_owned));
                         moved.push(entity);
                     } else {
                         retained.push(entity);
@@ -158,7 +163,7 @@ impl Project {
                     .expect("validated destination")
                     .extend(moved);
             }
-            p.refresh_derived_data()?;
+            p.refresh_entity_edits(edited, targets)?;
             Ok(count)
         })
     }

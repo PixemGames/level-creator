@@ -542,14 +542,6 @@ pub(crate) fn refresh_field_values(
     }
     Ok(())
 }
-fn refresh_instance(p: &mut Project, key: LevelKey, entity: Option<&str>) -> Result<()> {
-    if entity.is_some() {
-        p.refresh_level_entities(key)
-    } else {
-        p.refresh_derived_data()
-    }
-}
-
 fn refresh_fields(p: &mut Project) -> Result<()> {
     p.refresh_derived_data()
 }
@@ -559,7 +551,7 @@ fn fields_at_mut<'a>(
     entity: Option<&str>,
 ) -> Result<&'a mut Vec<Value>> {
     let level = p
-        .level_mut(key)
+        .level_summary_mut(key)
         .ok_or_else(|| invalid("level not loaded"))?;
     if let Some(iid) = entity {
         let layers = level["layerInstances"]
@@ -734,7 +726,7 @@ impl Project {
             {
                 symmetry(p, source, &d, &old, &f)?;
             }
-            refresh_instance(p, key, entity)
+            p.refresh_level_entities(key)
         })
     }
 
@@ -750,7 +742,7 @@ impl Project {
             let d = field_def(p, uid)?;
             let wrappers = p.field_wrappers(key, entity, &d, value, enforce_length)?;
             p.write_field_wrappers(key, entity, &d, wrappers)?;
-            refresh_instance(p, key, entity)
+            p.refresh_level_entities(key)
         })
     }
 
@@ -765,7 +757,7 @@ impl Project {
         self.edit_document(|p| {
             let changed = p.apply_field_values(key, entity, fields)?;
             if changed {
-                refresh_instance(p, key, entity)?;
+                p.refresh_level_entities(key)?;
             }
             Ok(changed)
         })
@@ -1111,7 +1103,7 @@ impl Project {
         self.edit_document(|p| {
             let d = field_def(p, uid)?;
             p.write_field_wrappers(key, entity, &d, Vec::new())?;
-            refresh_instance(p, key, entity)
+            p.refresh_level_entities(key)
         })
     }
     pub fn add_field_definition(

@@ -264,6 +264,15 @@ impl Project {
             .get_mut("layerInstances")?
             .get_mut(layer)
     }
+    // Entity-only edits must not decode or replace the layer's tile buffers.
+    pub(crate) fn layer_summary(&self, key: LevelKey, layer: usize) -> Option<&Value> {
+        self.level_summary(key)?.get("layerInstances")?.get(layer)
+    }
+    pub(crate) fn layer_summary_mut(&mut self, key: LevelKey, layer: usize) -> Option<&mut Value> {
+        self.level_summary_mut(key)?
+            .get_mut("layerInstances")?
+            .get_mut(layer)
+    }
     pub fn layer_def(&self, uid: i64) -> Option<&Value> {
         self.definition("layers", uid)
     }

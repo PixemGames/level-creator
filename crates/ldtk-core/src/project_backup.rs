@@ -216,11 +216,33 @@ fn read_backup_metadata(path: &Path) -> Result<BackupMetadata> {
         let length = bytes.len();
         reader.consume(length);
     };
-    // Valid non-object JSON must not trigger the corrupt-backup fallback. Still
-    // consume it fully so malformed arrays/strings or trailing data remain errors.
-    if object {
+    // Rotation reads each backup in turn. Parse small manifests from a slice
+    // to avoid the per-byte reader overhead. Large inline worlds still stream.
+    const SLICE_LIMIT: u64 = 2 * 1024 * 1024;
+    if object
+        && let Ok(meta) = reader.get_ref().metadata()
+        && meta.len() <= SLICE_LIMIT
+    {
+        let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+        reader
+            .by_ref()
+            .take(meta.len() + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| Error::Io {
+                path: path.into(),
+                source,
+            })?;
+        if bytes.len() as u64 > meta.len() {
+            // The file grew after stat. Validate the rest before accepting it.
+            serde_json::from_reader(bytes.as_slice().chain(reader))
+        } else {
+            serde_json::from_slice(&bytes)
+        }
+    } else if object {
         serde_json::from_reader(reader)
     } else {
+        // Valid non-object JSON must not trigger the corrupt-backup fallback.
+        // Consume it fully so trailing data and malformed values remain errors.
         serde_json::from_reader::<_, serde::de::IgnoredAny>(reader)
             .map(|_| BackupMetadata::default())
     }
@@ -588,7 +610,7 @@ impl Project {
         // Capture the original before any replacement, independently of the backed-up settings.
         let mut safety = restored.clone();
         safety.path = Some(original.clone());
-        let safety_copy = safety.write_backup(&mut |_, _, _| {})?;
+        let safety_copy = safety.write_backup(None, &mut |_, _, _| {})?;
         let saved = restored.save_document(&original, false);
         // Keep the recovery source on failure and keep at least the pre-restore copy on success.
         let rotation = if safety_copy.is_some() {

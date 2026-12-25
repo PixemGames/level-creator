@@ -195,6 +195,8 @@ pub struct Project {
 struct ExternalLevelCache {
     settings: [Value; 4],
     layer_defs: Option<Value>,
+    // Only successfully saved revisions have been projected with these settings.
+    projection: Option<OutputCompatibility>,
     fingerprints: BTreeMap<PathBuf, ExternalLevelFingerprint>,
 }
 
@@ -235,48 +237,48 @@ impl ExternalLevelCache {
         root: &Value,
         fingerprints: BTreeMap<PathBuf, ExternalLevelFingerprint>,
         validated: bool,
+        projection: Option<OutputCompatibility>,
     ) -> Option<Arc<Self>> {
         (!fingerprints.is_empty()).then(|| {
             Arc::new(Self {
                 settings: external_level_save_settings(root).map(Value::clone),
                 layer_defs: validated.then(|| root["defs"]["layers"].clone()),
+                projection,
                 fingerprints,
             })
         })
     }
+}
 
+impl ExternalLevelFingerprint {
     fn verified_file(
         &self,
         path: &Path,
-        level: &Value,
-        revision: &Arc<Revision>,
+        compare: Option<&Value>,
         same_path: bool,
         checked_fingerprint: Option<u64>,
-    ) -> Option<(Option<Vec<u8>>, &ExternalLevelFingerprint)> {
-        let cached = self.fingerprints.get(path)?;
-        let unchanged = Arc::as_ptr(revision) == cached.level.as_ptr();
-        if same_path && !unchanged {
-            return None;
-        }
+    ) -> Option<(Option<Vec<u8>>, &Self)> {
         let metadata = fs::symlink_metadata(path).ok()?;
-        if !metadata.is_file() || metadata.len() != cached.length as u64 {
+        if !metadata.is_file() || metadata.len() != self.length as u64 {
             return None;
         }
-        if same_path && checked_fingerprint == Some(cached.bytes) {
+        if same_path && checked_fingerprint == Some(self.bytes) {
             // The guarded save verifies all destinations immediately before publication.
-            return Some((None, cached));
+            return Some((None, self));
         }
         let mut bytes = Vec::new();
         fs::File::open(path)
             .ok()?
-            .take((cached.length as u64).saturating_add(1))
+            .take((self.length as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .ok()?;
-        if bytes.len() == cached.length
-            && bytes_fingerprint(&bytes) == cached.bytes
-            && (unchanged || serde_json::from_slice::<Value>(&bytes).ok().as_ref() == Some(level))
+        if bytes.len() == self.length
+            && bytes_fingerprint(&bytes) == self.bytes
+            && compare.is_none_or(|level| {
+                serde_json::from_slice::<Value>(&bytes).ok().as_ref() == Some(level)
+            })
         {
-            Some(((!same_path).then_some(bytes), cached))
+            Some(((!same_path).then_some(bytes), self))
         } else {
             None
         }
@@ -521,7 +523,7 @@ impl Project {
         }
         if !project.repaired_external_paths {
             project.external_level_cache =
-                ExternalLevelCache::capture(&project.json, fingerprints, true);
+                ExternalLevelCache::capture(&project.json, fingerprints, true, None);
         }
         project.path = Some(path);
         Ok(project)
@@ -825,10 +827,19 @@ impl Project {
                 return Err(Error::FilesChanged(occupied));
             }
         }
-        let verify_files = || -> Result<()> {
+        // A normal backup already reads the previous external documents. Check
+        // those exact bytes there instead of reading every level a third time.
+        let verify_files = |defer_levels: bool| -> Result<()> {
             if let Some(snapshot) = verified_snapshot {
-                let changed = snapshot.changed_files_matching(|path| {
-                    verify_all_files || paths.contains(path) || watched_retired.contains(path)
+                let changed = snapshot.changed_files_matching(|file| {
+                    let backed_up = defer_levels
+                        && file != path
+                        && watched_retired.contains(file)
+                        && snapshot.document_fingerprint(file).is_some();
+                    !backed_up
+                        && (verify_all_files
+                            || paths.contains(file)
+                            || watched_retired.contains(file))
                 })?;
                 if !changed.is_empty() {
                     return Err(Error::FilesChanged(changed));
@@ -837,11 +848,27 @@ impl Project {
             Ok(())
         };
         if make_backup && candidate.json["backupOnSave"].as_bool().unwrap_or(false) {
-            verify_files()?;
+            let backup_snapshot = verified_snapshot.filter(|snapshot| {
+                preserve_identical_levels
+                    && snapshot
+                        .loaded_external_paths
+                        .as_ref()
+                        .is_some_and(|(root, _)| root == &path)
+            });
             candidate.path = Some(path.clone());
-            candidate.backup_with_progress(&mut |done, total, label| {
-                progress(SaveStage::Backup, done, total, label);
-            })?;
+            let backup = verify_files(backup_snapshot.is_some()).and_then(|()| {
+                candidate.backup_with_progress(backup_snapshot, &mut |done, total, label| {
+                    progress(SaveStage::Backup, done, total, label);
+                })
+            });
+            if let Err(error) = backup {
+                // A deferred check can stop on the first conflict. Report the
+                // full set together, just as on a save without a backup.
+                if backup_snapshot.is_some() && matches!(error, Error::FilesChanged(_)) {
+                    verify_files(false)?;
+                }
+                return Err(error);
+            }
         }
         progress(SaveStage::WriteProject, 0, 1, None);
         let root_bytes = if let Some(compatibility) = &compatibility {
@@ -887,6 +914,9 @@ impl Project {
                 .0
                 .values()
                 .any(|doc| doc.revision.deferred());
+        let same_projection = source_cache.is_some_and(|(_, cache)| {
+            cache.projection.is_some() && cache.projection == compatibility
+        });
         let total = external.len();
         for (done, (key, rel, target)) in external.into_iter().enumerate() {
             let document = &candidate.external_levels.0[&rel];
@@ -903,23 +933,27 @@ impl Project {
             let cached = source_cache.and_then(|(base, cache)| {
                 let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
                 let source = base.join(rel);
-                let level = if document.revision.deferred() && can_reuse_buffers && source == target
-                {
-                    document.summary()
-                } else {
-                    document.value()
-                };
-                let output = compatibility.as_ref()?;
-                if output.needs_level_projection(level) {
+                let fingerprint = cache.fingerprints.get(&source)?;
+                let same_path = source == target;
+                // Even a metadata-only edit detaches this weak reference.
+                let unchanged = fingerprint.level.as_ptr() == Arc::as_ptr(&document.revision);
+                if same_path && !unchanged {
                     return None;
                 }
-                cache.verified_file(
-                    &source,
-                    level,
-                    &document.revision,
-                    source == target,
-                    checked,
-                )
+                if !same_projection || !unchanged {
+                    let level = if same_path && can_reuse_buffers {
+                        document.summary()
+                    } else {
+                        document.value()
+                    };
+                    if compatibility.as_ref()?.needs_level_projection(level) {
+                        return None;
+                    }
+                }
+                // A relocated document with a new revision requires a full
+                // comparison before the source bytes can be copied verbatim.
+                let compare = (!unchanged).then(|| document.value());
+                fingerprint.verified_file(&source, compare, same_path, checked)
             });
             let mut revision = Some(&document.revision);
             let (bytes, cached) = match cached {
@@ -1012,12 +1046,14 @@ impl Project {
                 Some((target, fingerprint))
             })
             .collect();
-        verify_files()?;
+        // Always hash the files again at publication, including untouched
+        // levels and files changed while the backup was being prepared.
+        verify_files(false)?;
         staged.publish()?;
         self.external_levels = candidate.external_levels;
         self.json = candidate.json;
         self.external_level_cache =
-            ExternalLevelCache::capture(&self.json, fingerprints, can_reuse_buffers);
+            ExternalLevelCache::capture(&self.json, fingerprints, can_reuse_buffers, compatibility);
         self.repaired_external_paths = false;
         self.path = Some(path);
         if !retired.is_empty()
@@ -1281,6 +1317,7 @@ fn parse_json_at(path: &Path, bytes: &[u8]) -> Result<Value> {
     })
 }
 
+#[derive(PartialEq)]
 struct OutputCompatibility {
     multiline: bool,
     legacy_int_grid: bool,
@@ -2641,14 +2678,15 @@ impl Project {
 
     /// Copy the currently saved project and external documents, retaining backupLimit copies.
     pub fn backup(&self) -> Result<Option<PathBuf>> {
-        self.backup_with_progress(&mut |_, _, _| {})
+        self.backup_with_progress(None, &mut |_, _, _| {})
     }
 
     fn backup_with_progress(
         &self,
+        snapshot: Option<&FilesystemSnapshot>,
         progress: &mut impl FnMut(usize, usize, Option<&str>),
     ) -> Result<Option<PathBuf>> {
-        let Some((directory, rotation_lock, total)) = self.write_backup(progress)? else {
+        let Some((directory, rotation_lock, total)) = self.write_backup(snapshot, progress)? else {
             return Ok(None);
         };
         self.rotate_backups(0, None)?;
@@ -2659,6 +2697,7 @@ impl Project {
 
     fn write_backup(
         &self,
+        snapshot: Option<&FilesystemSnapshot>,
         progress: &mut impl FnMut(usize, usize, Option<&str>),
     ) -> Result<Option<(PathBuf, fs::File, usize)>> {
         let Some(path) = &self.path else {
@@ -2740,8 +2779,15 @@ impl Project {
                     total,
                     source.file_name().and_then(|name| name.to_str()),
                 );
+                let expected = snapshot.and_then(|s| s.document_fingerprint(&source));
                 let (bytes, repaired) = match fs::read(&source) {
+                    Ok(bytes) if expected.is_some_and(|hash| hash != bytes_fingerprint(&bytes)) => {
+                        return Err(Error::FilesChanged(vec![source]));
+                    }
                     Ok(bytes) => (bytes, None),
+                    Err(e) if expected.is_some() && e.kind() == io::ErrorKind::NotFound => {
+                        return Err(Error::FilesChanged(vec![source]));
+                    }
                     Err(source_error) => {
                         let error = Error::Io {
                             path: source.clone(),

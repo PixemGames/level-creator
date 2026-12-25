@@ -270,8 +270,11 @@ impl Project {
         &mut self,
         key: LevelKey,
         changed: &BTreeSet<i64>,
-        pending: &mut DeferredAutoLayers,
+        pending: Option<&mut DeferredAutoLayers>,
     ) -> Result<()> {
+        if changed.is_empty() {
+            return Ok(());
+        }
         let mut delayed = Vec::new();
         self.rebuild_auto_selected(key, |project, uid, def, source| {
             if !source.is_some_and(|uid| changed.contains(&uid))
@@ -279,16 +282,18 @@ impl Project {
             {
                 return None;
             }
-            if auto_render_is_deferred(project, def, source) {
+            if pending.is_some() && auto_render_is_deferred(project, def, source) {
                 delayed.push(uid);
                 None
             } else {
                 Some(None)
             }
         })?;
-        pending
-            .targets
-            .extend(delayed.into_iter().map(|uid| (uid, None)));
+        if let Some(pending) = pending {
+            pending
+                .targets
+                .extend(delayed.into_iter().map(|uid| (uid, None)));
+        }
         Ok(())
     }
 

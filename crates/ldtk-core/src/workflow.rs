@@ -3,7 +3,7 @@ use crate::grid_presence::{GridPresence, update_presence};
 use crate::{Error, LevelKey, Project, Result};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 pub(crate) const MAX_LAYER_CELLS: i64 = 16_777_216;
@@ -19,39 +19,52 @@ enum RefreshScope {
     All,
     Local(LevelKey),
     Removal(Option<LevelKey>),
+    Entities {
+        edited: HashSet<LevelKey>,
+        targets: BTreeSet<String>,
+    },
+}
+
+// Both editor wrappers and exported fields can hold an incoming link. Index
+// level fields as well as entity fields, including arrays and nullable values.
+pub(crate) fn reference_targets(level: &Value) -> BTreeSet<String> {
+    let entities = level["layerInstances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|l| l["entityInstances"].as_array().into_iter().flatten());
+    let mut targets = BTreeSet::new();
+    for owner in std::iter::once(level).chain(entities) {
+        for field in owner["fieldInstances"].as_array().into_iter().flatten() {
+            if !field["__type"]
+                .as_str()
+                .is_some_and(|ty| ty.contains("EntityRef"))
+            {
+                continue;
+            }
+            let value = &field["__value"];
+            let values = value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice);
+            let wrappers = field["realEditorValues"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(field.get("realEditorValue"))
+                .map(|v| &v["params"][0]);
+            targets.extend(
+                values
+                    .iter()
+                    .chain(wrappers)
+                    .filter_map(ref_iid)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    targets
 }
 
 impl EntityReferences {
-    // Levels that did not lose a target keep their derived field values.
-    // Both the editor wrappers and the exported values can hold references.
-    fn has_missing_target(&self, level: &Value) -> bool {
-        fn fields(owner: &Value) -> impl Iterator<Item = &Value> {
-            owner["fieldInstances"].as_array().into_iter().flatten()
-        }
-        let entities = level["layerInstances"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|l| l["entityInstances"].as_array().into_iter().flatten());
-        let missing = |v: &Value| ref_iid(v).is_some_and(|id| !self.contains_key(id));
-        fields(level).chain(entities.flat_map(fields)).any(|field| {
-            field["__type"]
-                .as_str()
-                .is_some_and(|kind| kind.contains("EntityRef"))
-                && (missing(&field["__value"])
-                    || field["__value"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(missing)
-                    || field["realEditorValues"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|v| missing(&v["params"][0])))
-        })
-    }
-
     pub(crate) fn get(&self, iid: &str) -> Option<&Value> {
         let (location, reference) = self.by_iid.get(iid)?;
         Some(reference.get_or_init(|| {
@@ -688,7 +701,7 @@ impl Project {
     ) -> Result<()> {
         self.edit_document(|p| {
             let entity = p
-                .layer_mut(key, layer)
+                .layer_summary_mut(key, layer)
                 .and_then(|l| l["entityInstances"].get_mut(index))
                 .ok_or_else(|| invalid("entity not found"))?;
             entity["px"] = json!([x, y]);
@@ -705,7 +718,7 @@ impl Project {
     ) -> Result<()> {
         self.edit_document(|p| {
             let entity = p
-                .layer(key, layer)
+                .layer_summary(key, layer)
                 .and_then(|l| l["entityInstances"].get(index))
                 .ok_or_else(|| invalid("entity not found"))?;
             let d = p
@@ -725,7 +738,7 @@ impl Project {
             }
             let [width, height] = constrained_entity_size(d, [width, height], initial, None);
             let e =
-                &mut p.layer_mut(key, layer).expect("validated layer")["entityInstances"][index];
+                &mut p.layer_summary_mut(key, layer).expect("validated layer")["entityInstances"][index];
             e["width"] = json!(width);
             e["height"] = json!(height);
             p.refresh_level_entities(key)
@@ -737,18 +750,27 @@ impl Project {
         layer: usize,
         index: usize,
     ) -> Result<bool> {
-        self.edit_document(|p| {
-            let entities = p
-                .layer_mut(key, layer)
-                .and_then(|l| l["entityInstances"].as_array_mut())
-                .ok_or_else(|| invalid("entity layer not found"))?;
-            if index >= entities.len() {
-                return Ok(false);
-            }
-            entities.remove(index);
-            p.refresh_derived_data()?;
-            Ok(true)
-        })
+        self.edit_document(|p| p.remove_and_refresh(key, layer, index))
+    }
+
+    fn remove_and_refresh(&mut self, key: LevelKey, layer: usize, index: usize) -> Result<bool> {
+        let entities = self
+            .layer_summary_mut(key, layer)
+            .and_then(|l| l["entityInstances"].as_array_mut())
+            .ok_or_else(|| invalid("entity layer not found"))?;
+        if index >= entities.len() {
+            return Ok(false);
+        }
+        let removed = entities.remove(index);
+        self.refresh_entity_edits(
+            [key],
+            removed["iid"]
+                .as_str()
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+        )?;
+        Ok(true)
     }
     pub fn rename_definition(&mut self, kind: &str, uid: i64, name: &str) -> Result<()> {
         if !valid_identifier(name) {
@@ -1100,24 +1122,35 @@ impl Project {
         self.refresh_derived_levels(RefreshScope::All)
     }
 
-    /// For local additions, transforms and field edits. Deletions and transfers
-    /// still need the global pass to repair incoming entity references.
+    /// Local additions and translations keep incoming reference locations intact.
     pub fn refresh_level_entities(&mut self, key: LevelKey) -> Result<()> {
-        if self.external_levels.is_empty() || self.json["jsonVersion"] != "1.5.4" {
-            return self.refresh_derived_data();
-        }
         self.refresh_derived_levels(RefreshScope::Local(key))
     }
 
+    /// Removing or relocating an IID also invalidates its incoming links,
+    /// but entity edits never change world layout or adjacency.
+    pub(crate) fn refresh_entity_edits(
+        &mut self,
+        edited: impl IntoIterator<Item = LevelKey>,
+        targets: BTreeSet<String>,
+    ) -> Result<()> {
+        self.refresh_derived_levels(RefreshScope::Entities {
+            edited: edited.into_iter().collect(),
+            targets,
+        })
+    }
+
     fn refresh_after_removal(&mut self, resized: Option<LevelKey>) -> Result<()> {
-        if self.external_levels.is_empty() || self.json["jsonVersion"] != "1.5.4" {
-            return self.refresh_derived_data();
-        }
         self.refresh_derived_levels(RefreshScope::Removal(resized))
     }
 
     fn refresh_derived_levels(&mut self, scope: RefreshScope) -> Result<()> {
-        let layout_changed = !matches!(scope, RefreshScope::Local(_));
+        let scope = if self.external_levels.is_empty() || self.json["jsonVersion"] != "1.5.4" {
+            RefreshScope::All
+        } else {
+            scope
+        };
+        let layout_changed = matches!(scope, RefreshScope::All | RefreshScope::Removal(_));
         if layout_changed {
             self.refresh_level_names()?;
         }
@@ -1129,8 +1162,13 @@ impl Project {
             RefreshScope::Removal(resized) => keys.retain(|&key| {
                 Some(key) == resized
                     || self
-                        .level_summary(key)
-                        .is_some_and(|level| refs.has_missing_target(level))
+                        .reference_targets(key)
+                        .iter()
+                        .any(|iid| !refs.contains_key(iid))
+            }),
+            RefreshScope::Entities { edited, targets } => keys.retain(|&key| {
+                edited.contains(&key)
+                    || (!targets.is_empty() && !self.reference_targets(key).is_disjoint(&targets))
             }),
         }
         crate::field_edit::refresh_field_values(self, &refs, &keys)?;
@@ -1793,12 +1831,12 @@ impl Project {
     ) -> Result<()> {
         self.edit_document(|p| {
             let mut entity = p
-                .layer(from, from_layer)
+                .layer_summary(from, from_layer)
                 .and_then(|l| l["entityInstances"].get(index))
                 .cloned()
                 .ok_or_else(|| invalid("entity not found"))?;
             let destination = p
-                .layer(to, to_layer)
+                .layer_summary(to, to_layer)
                 .ok_or_else(|| invalid("destination layer not found"))?;
             if destination["__type"] != "Entities" {
                 return Err(invalid("destination requires an Entities layer"));
@@ -1827,16 +1865,23 @@ impl Project {
                     return Err(invalid("destination layer excludes this entity's tags"));
                 }
             }
+            let targets = entity["iid"]
+                .as_str()
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
             entity["px"] = json!([x, y]);
-            p.layer_mut(from, from_layer).expect("validated source")["entityInstances"]
+            p.layer_summary_mut(from, from_layer)
+                .expect("validated source")["entityInstances"]
                 .as_array_mut()
                 .expect("validated source array")
                 .remove(index);
-            p.layer_mut(to, to_layer).expect("validated destination")["entityInstances"]
+            p.layer_summary_mut(to, to_layer)
+                .expect("validated destination")["entityInstances"]
                 .as_array_mut()
                 .expect("validated destination array")
                 .push(entity);
-            p.refresh_derived_data()
+            p.refresh_entity_edits([from, to], targets)
         })
     }
 }
@@ -2101,7 +2146,7 @@ impl Project {
     ) -> Result<bool> {
         self.edit_document(|p| {
             let layer = p
-                .layer(key, layer_index)
+                .layer_summary(key, layer_index)
                 .ok_or_else(|| invalid("entity layer missing"))?;
             let entity = layer["entityInstances"]
                 .get(index)
@@ -2109,31 +2154,22 @@ impl Project {
             let def = p
                 .definition("entities", entity["defUid"].as_i64().unwrap_or(-1))
                 .ok_or_else(|| invalid("entity definition missing"))?;
-            let remove =
-                def["allowOutOfBounds"] != true && entity_out_of_layer_bounds(p, layer, entity);
-            if remove {
-                p.layer_mut(key, layer_index).expect("validated layer")["entityInstances"]
-                    .as_array_mut()
-                    .expect("entity array")
-                    .remove(index);
-            } else {
-                let mut touched = json!({"entityInstances":[entity.clone()]});
-                crate::field_edit::offset_point_fields(
-                    &mut touched,
-                    0,
-                    0,
-                    layer["__cWid"].as_i64().unwrap_or(0),
-                    layer["__cHei"].as_i64().unwrap_or(0),
-                )?;
-                p.layer_mut(key, layer_index).expect("validated layer")["entityInstances"][index] =
-                    touched["entityInstances"][0].take();
+            if def["allowOutOfBounds"] != true && entity_out_of_layer_bounds(p, layer, entity) {
+                return p.remove_and_refresh(key, layer_index, index);
             }
-            if remove {
-                p.refresh_derived_data()?;
-            } else {
-                p.refresh_level_entities(key)?;
-            }
-            Ok(remove)
+            let mut touched = json!({"entityInstances":[entity.clone()]});
+            crate::field_edit::offset_point_fields(
+                &mut touched,
+                0,
+                0,
+                layer["__cWid"].as_i64().unwrap_or(0),
+                layer["__cHei"].as_i64().unwrap_or(0),
+            )?;
+            p.layer_summary_mut(key, layer_index)
+                .expect("validated layer")["entityInstances"][index] =
+                touched["entityInstances"][0].take();
+            p.refresh_level_entities(key)?;
+            Ok(false)
         })
     }
 }

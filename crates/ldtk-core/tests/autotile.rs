@@ -1233,9 +1233,13 @@ fn preview_154_multiple_tile_and_intgrid_blockers_update_incrementally() {
     ]);
     p.rebuild_auto_layers(k).unwrap();
     assert_eq!(tiles(&p, k).as_array().unwrap().len(), 1);
+    let mut cut = p.clone();
+    cut.cut_region(k, 2, [2, 0, 1, 1]).unwrap();
+    cut.cut_region(k, 1, [0, 0, 1, 1]).unwrap();
     p.paint_int_grid(k, 2, 2, 0, 0).unwrap();
     assert_eq!(tiles(&p, k).as_array().unwrap().len(), 2);
     p.paint_tile(k, 1, 0, 0, 0, [0, 0], 0, true).unwrap();
+    assert_eq!(tiles(&cut, k), tiles(&p, k));
     assert_eq!(tiles(&p, k).as_array().unwrap().len(), 3);
     let mut full = p.clone();
     full.rebuild_auto_layers(k).unwrap();

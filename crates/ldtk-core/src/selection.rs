@@ -99,7 +99,7 @@ fn within(px: &Value, rect: [i32; 4], g: i64) -> bool {
 }
 fn erase_region(p: &mut Project, key: LevelKey, layer: usize, rect: [i32; 4]) -> Result<()> {
     let instance = p
-        .layer(key, layer)
+        .layer_summary(key, layer)
         .ok_or_else(|| invalid("layer not found"))?;
     let (w, h, g) = dims(instance)?;
     match instance["__type"].as_str() {
@@ -129,7 +129,7 @@ fn erase_region(p: &mut Project, key: LevelKey, layer: usize, rect: [i32; 4]) ->
             ts.retain(|t| !within(&t["px"], rect, g));
         }
         Some("Entities") => {
-            let es = p.layer_mut(key, layer).expect("validated layer")["entityInstances"]
+            let es = p.layer_summary_mut(key, layer).expect("validated layer")["entityInstances"]
                 .as_array_mut()
                 .ok_or_else(|| invalid("entities missing"))?;
             es.retain(|e| !within(&e["px"], rect, g));
@@ -156,7 +156,7 @@ fn paste(
     duplicate: bool,
 ) -> Result<usize> {
     let layer = p
-        .layer(key, index)
+        .layer_summary(key, index)
         .ok_or_else(|| invalid("layer not found"))?;
     let (w, h, g) = dims(layer)?;
     let cw = clip["width"]
@@ -335,16 +335,39 @@ fn paste(
                     .clone();
             }
             count = additions.len();
-            p.layer_mut(key, index).expect("validated layer")["entityInstances"]
+            p.layer_summary_mut(key, index).expect("validated layer")["entityInstances"]
                 .as_array_mut()
                 .ok_or_else(|| invalid("destination entities missing"))?
                 .extend(additions);
         }
         _ => return Err(invalid("unsupported clipboard type")),
     }
-    p.rebuild_auto_layers(key)?;
-    p.refresh_derived_data()?;
+    refresh_region(p, key, index, clip, false)?;
     Ok(count)
+}
+fn refresh_region(
+    p: &mut Project,
+    key: LevelKey,
+    index: usize,
+    clip: &Value,
+    cut: bool,
+) -> Result<()> {
+    if clip["type"] == "Entities" {
+        if cut {
+            let removed = clip["entityInstances"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["iid"].as_str().map(str::to_owned))
+                .collect();
+            return p.refresh_entity_edits([key], removed);
+        }
+        return p.refresh_level_entities(key);
+    }
+    let uid = p.layer_summary(key, index).expect("selected layer")["layerDefUid"]
+        .as_i64()
+        .ok_or_else(|| invalid("missing layer definition UID"))?;
+    p.update_auto_layers_after_selection(key, &BTreeSet::from([uid]), None)
 }
 impl Project {
     pub fn copy_region(&self, key: LevelKey, index: usize, rect: [i32; 4]) -> Result<Value> {
@@ -360,8 +383,13 @@ impl Project {
     ) -> Result<Value> {
         rect_valid(rect)?;
         let layer = self
-            .layer(key, index)
+            .layer_summary(key, index)
             .ok_or_else(|| invalid("layer not found"))?;
+        let layer = if layer["__type"] == "Entities" {
+            layer
+        } else {
+            self.layer(key, index).expect("selected layer")
+        };
         let (w, h, g) = dims(layer)?;
         if !["Tiles", "Entities", "IntGrid"].contains(&layer["__type"].as_str().unwrap_or("")) {
             return Err(invalid("selection requires a manual layer"));
@@ -422,8 +450,7 @@ impl Project {
         self.edit_document(|p| {
             let clip = p.copy_region(key, index, rect)?;
             erase_region(p, key, index, rect)?;
-            p.rebuild_auto_layers(key)?;
-            p.refresh_derived_data()?;
+            refresh_region(p, key, index, &clip, true)?;
             Ok(clip)
         })
     }
@@ -472,7 +499,7 @@ pub(crate) fn validate_entity_clipboard(
     entities: &[Value],
 ) -> Result<()> {
     let layer = p
-        .layer(key, layer_index)
+        .layer_summary(key, layer_index)
         .ok_or_else(|| invalid("layer not found"))?;
     let ld = p.layer_def(layer["layerDefUid"].as_i64().unwrap_or(-1));
     let mut checked = HashSet::new();

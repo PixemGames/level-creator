@@ -906,14 +906,22 @@ fn geometry_copy_clears_visible_unselectable_layers_but_not_hidden_layers() {
     p.add_layer("Hidden", "IntGrid", 16).unwrap();
     let inactive = p.add_layer("Inactive", "IntGrid", 16).unwrap();
     p.add_layer("Small", "IntGrid", 8).unwrap();
-    p.json["defs"]["layers"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|d| d["uid"] == inactive)
-        .unwrap()["canSelectWhenInactive"] = json!(false);
+    let def = &mut p.json["defs"]["layers"][1];
+    assert_eq!(def["uid"], inactive);
+    def["canSelectWhenInactive"] = json!(false);
+    def["tilesetDefUid"] = json!(ts);
+    def["autoRuleGroups"] = json!([{"uid":800,"rules":[
+        {"uid":801,"size":1,"pattern":[1],"tileRectsIds":[[1]],"chance":1}
+    ]}]);
     p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
     p.paint_int_grid(K, 1, 2, 0, 1).unwrap();
+    assert_eq!(
+        p.layer(K, 1).unwrap()["autoLayerTiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     p.paint_int_grid(K, 2, 2, 0, 1).unwrap();
     p.paint_tile(K, 3, 2, 0, 0, [0, 0], 0, false).unwrap();
     let geometry = json!((0..4).map(|i| json!({"layerDefUid":p.layer(K,i).unwrap()["layerDefUid"],"origin":[100.,50.],"scale":0.5,"visible":i!=2})).collect::<Vec<_>>());
@@ -927,6 +935,7 @@ fn geometry_copy_clears_visible_unselectable_layers_but_not_hidden_layers() {
     p.paste_selection_group_with_geometry(K, &group, [32., 0.], &geometry, false, false, false)
         .unwrap();
     assert_eq!(p.layer(K, 1).unwrap()["intGridCsv"][2], 0);
+    assert_eq!(p.layer(K, 1).unwrap()["autoLayerTiles"], json!([]));
     assert_eq!(p.layer(K, 2).unwrap()["intGridCsv"][2], 1);
     assert!(
         p.layer(K, 3).unwrap()["gridTiles"]
