@@ -111,9 +111,9 @@ else:
         self.env.pop("CARGO_HOME", None)
         self.env["PATH"] = str(self.tools) + os.pathsep + self.env["PATH"]
 
-    def run_build(self, *args):
+    def run_build(self, *args, umask=-1):
         return subprocess.run(["just", "build", *args], cwd=self.root, env=self.env,
-                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, umask=umask)
 
     def archive(self, platform, arch, mode):
         prefix = f"{platform}-{arch}-{mode}-"
@@ -142,6 +142,20 @@ else:
                 self.assertIn(binary, archive.namelist())
         self.assertEqual(len(timestamps), 1)
         self.assertEqual(len(list((self.root / "dist").iterdir())), 3)
+
+    def test_mac_bundle_permissions_are_independent_of_build_umask(self):
+        icon = self.root / "assets/icon.png"
+        icon.chmod(0o600)
+        result = self.run_build("-t", "mac", umask=0o077)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        with ZipFile(self.archive("mac", "arm64", "release")) as archive:
+            for entry, mode in [
+                ("Level Creator.app/Contents/MacOS/", 0o755),
+                (MAC_EXECUTABLE, 0o755),
+                ("Level Creator.app/Contents/Resources/assets/icon.png", 0o644),
+            ]:
+                self.assertEqual((archive.getinfo(entry).external_attr >> 16) & 0o777, mode, entry)
+        self.assertEqual(icon.stat().st_mode & 0o777, 0o600)
 
     def test_explicit_mac_architectures_have_separate_outputs(self):
         for arch, target in [("arm64", None), ("x86_64", "x86_64-apple-darwin")]:

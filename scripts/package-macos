@@ -46,6 +46,10 @@ app_version=$(python3 -c 'import pathlib,re; print(re.search(r"^version = \"([^\
 plutil -replace CFBundleShortVersionString -string "$app_version" "$staged_bundle/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$app_version" "$staged_bundle/Contents/Info.plist"
 plutil -lint "$staged_bundle/Contents/Info.plist"
+# A private checkout or build umask must not restrict the distributed app
+# to the build user. Normalize the staged copy and any new signature files.
+chmod -R a+rX,go-w "$staged_bundle"
+umask 022
 codesign --force --deep --sign - "$staged_bundle"
 codesign --verify --deep --strict "$staged_bundle"
 if [ -e "$bundle" ]; then
