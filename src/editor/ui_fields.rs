@@ -703,11 +703,16 @@ impl<'a> EntityMenu<'a> {
                 .position(|e| e["iid"] == iid)
                 .map(|i| span.start + i)
         };
-        self.spans
-            .iter()
-            .find(|s| s.layer["iid"] == value["layerIid"])
-            .and_then(find)
-            .or_else(|| self.spans.iter().find_map(find))
+        let preferred = value["layerIid"]
+            .as_str()
+            .and_then(|id| self.spans.iter().position(|s| s.layer["iid"] == id));
+        preferred.and_then(|i| find(&self.spans[i])).or_else(|| {
+            self.spans
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != preferred)
+                .find_map(|(_, span)| find(span))
+        })
     }
 
     fn reference(&self, project: &Project, index: usize) -> Option<Value> {
@@ -1014,13 +1019,12 @@ fn enum_icon(project: &Project, definition: &Value, value: &Value) -> Option<egu
     )
 }
 
-pub(super) fn reference_target<'a>(
-    project: &'a Project,
-    reference: &Value,
-) -> Option<(LevelKey, &'a Value, &'a Value)> {
-    let iid = reference["entityIid"].as_str()?;
-    let found = project.entity_by_iid(iid)?;
-    Some((found.level, project.level(found.level)?, found.entity))
+fn reference_target<'a>(project: &'a Project, reference: &Value) -> Option<&'a Value> {
+    Some(
+        project
+            .entity_by_iid(reference["entityIid"].as_str()?)?
+            .entity,
+    )
 }
 
 pub(super) fn reference_preview<'a>(
@@ -1363,7 +1367,7 @@ pub(super) fn field_value_editor(
             let moved = field_tools::sortable_array_field_rows(ui, len, |ui, index| {
                 let item = &values[index];
                 if inner == "EntityRef"
-                    && let Some((_, _, entity)) = reference_target(project, item)
+                    && let Some(entity) = reference_target(project, item)
                     && let Some((def, tile)) = reference_preview(project, entity)
                 {
                     let tile =
@@ -1609,7 +1613,7 @@ mod tests {
         p.json["defs"]["entities"][0]["tileRect"] = tile.clone();
         let reference = json!({"entityIid":iid});
         let override_tile = |project: &Project| {
-            let (_, _, entity) = reference_target(project, &reference).unwrap();
+            let entity = reference_target(project, &reference).unwrap();
             reference_preview(project, entity).unwrap().1
         };
         assert_eq!(override_tile(&p), None);
@@ -2179,6 +2183,14 @@ mod tests {
         let moved = EntityMenu::new(&p);
         assert_eq!(moved.selected(&target, Some(3)), Some(2));
         assert_eq!(moved.reference(&p, 2).unwrap(), target);
+        assert_eq!(
+            moved.selected(&json!({"entityIid":"c","layerIid":"base"}), Some(1)),
+            Some(2)
+        );
+        assert_eq!(
+            moved.selected(&json!({"entityIid":"b","layerIid":"other"}), None),
+            Some(1)
+        );
         assert_eq!(
             moved.selected(&json!({"entityIid":"missing"}), Some(2)),
             None

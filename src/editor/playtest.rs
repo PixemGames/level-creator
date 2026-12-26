@@ -51,7 +51,7 @@ struct Reply {
 }
 
 enum Feedback {
-    Waiting(Instant),
+    Waiting { next: Instant, resume_view: bool },
     Ready,
     Failed,
 }
@@ -215,6 +215,26 @@ impl MacWindow {
     }
 }
 
+// The client can replace a file between the metadata check and open. Limit
+// the actual read as well, including one byte to detect an oversized file.
+fn read_client_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    limit: usize,
+) -> std::io::Result<T> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(std::io::Error::other("Invalid or oversized report"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+    std::fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::other("Invalid or oversized report"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 // The project can opt into a known preset, never provide a program or raw arguments.
 // A missing preset does not disable revision checks for manually configured profiles.
 fn checked_playtest_client(
@@ -223,18 +243,11 @@ fn checked_playtest_client(
 ) -> Result<Option<PackageArguments>, &'static str> {
     const PROJECT: &str = "Invalid project playtest manifest. Check the .playtest.json file.";
     const CLIENT: &str = "Missing or invalid client manifest. Extract the whole playtest package.";
-    fn read(path: &Path) -> Option<Value> {
-        let metadata = path.symlink_metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > 4096 {
-            return None;
-        }
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-    }
     let file = project.with_extension("playtest.json");
     if !file.try_exists().map_err(|_| PROJECT)? {
         return Ok(None);
     }
-    let required = read(&file).ok_or(PROJECT)?;
+    let required: Value = read_client_json(&file, 4096).map_err(|_| PROJECT)?;
     let name = required["client"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -255,7 +268,8 @@ fn checked_playtest_client(
     {
         return Ok(None);
     }
-    let info = read(&package.with_extension("playtest.json")).ok_or(CLIENT)?;
+    let info: Value =
+        read_client_json(&package.with_extension("playtest.json"), 4096).map_err(|_| CLIENT)?;
     let revision = info["revision"].as_u64().ok_or(CLIENT)?;
     if info["version"] != 1 || info["client"] != name || !(1..=u32::MAX as u64).contains(&revision)
     {
@@ -320,6 +334,17 @@ struct Session {
 }
 
 impl Session {
+    fn can_resume_view(&self) -> bool {
+        self.view.supported
+            || matches!(
+                self.feedback,
+                Feedback::Waiting {
+                    resume_view: true,
+                    ..
+                }
+            )
+    }
+
     // A rename keeps the same level. Never transfer a click to a different
     // level (including a deleted level recreated with the same name).
     fn matches_level(&self, level: &Value) -> bool {
@@ -332,6 +357,25 @@ impl Session {
         } else {
             level["identifier"] == self.level
         }
+    }
+
+    // The level can be cropped without changing its identity or saved start.
+    // Only reuse a click while it is still a local pixel of this level.
+    fn reload_point(&self, level: &Value, default_point: Option<[i32; 2]>) -> Option<[i32; 2]> {
+        let point = self.point?;
+        if self.default_point != default_point || !self.matches_level(level) {
+            return None;
+        }
+        for (value, dimension) in point.into_iter().zip(["pxWid", "pxHei"]) {
+            if value < 0
+                || level[dimension]
+                    .as_i64()
+                    .is_some_and(|n| i64::from(value) >= n)
+            {
+                return None;
+            }
+        }
+        Some(point)
     }
 
     fn path(&self) -> PathBuf {
@@ -347,7 +391,7 @@ impl Session {
     // A client may ignore feedback. Check only outstanding requests, at most
     // five times per second, and once on exit before dropping the temp folder.
     fn poll_reply(&mut self, ctx: &egui::Context, exiting: bool) -> Option<Reply> {
-        let Feedback::Waiting(next) = &mut self.feedback else {
+        let Feedback::Waiting { next, resume_view } = &mut self.feedback else {
             return None;
         };
         let now = Instant::now();
@@ -356,25 +400,21 @@ impl Session {
             return None;
         }
         *next = now + Duration::from_millis(200);
+        let resume_view = *resume_view;
         ctx.request_repaint_after(Duration::from_millis(200));
-        let path = self.reply_path();
-        let metadata = path.symlink_metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > 65536 {
-            return None;
-        }
-        let file = std::fs::File::open(path).ok()?;
-        let reply: Reply =
-            serde_json::from_reader(std::io::BufReader::new(file.take(65537))).ok()?;
+        let reply: Reply = read_client_json(&self.reply_path(), 65536).ok()?;
         if reply.version != 1
             || reply.revision != self.revision
             || (!reply.ok && reply.message.is_empty())
         {
             return None;
         }
+        // A failed reload may leave the previous scene running. The client
+        // must have opted in on a successful launch and confirm it again.
+        if !exiting && reply.viewport_supported && (reply.ok || resume_view) {
+            self.enable_view_feedback(ctx);
+        }
         self.feedback = if reply.ok {
-            if reply.viewport_supported && !exiting {
-                self.enable_view_feedback(ctx);
-            }
             Feedback::Ready
         } else {
             Feedback::Failed
@@ -590,15 +630,7 @@ impl Profile {
         // The playtest shortcut and the toolbar both reload the running session. A new "Play
         // from here" click replaces its point, including at pixel (0, 0).
         let default_point = level.and_then(Project::playtest_position);
-        let point = point.or_else(|| {
-            let last = previous?;
-            if last.matches_level(level?) && last.default_point == default_point {
-                last.point
-            } else {
-                None
-            }
-        });
-        // A temporary click survives reloads until the level default changes.
+        let point = point.or_else(|| previous?.reload_point(level?, default_point));
         let [x, y] = point.or(default_point).unwrap_or([-1, -1]);
         let tokens = [
             ("x", x.to_string().into()),
@@ -706,7 +738,10 @@ impl Profile {
                 view: Default::default(),
                 folder,
                 revision,
-                feedback: Feedback::Waiting(Instant::now()),
+                feedback: Feedback::Waiting {
+                    next: Instant::now(),
+                    resume_view: previous.is_some_and(Session::can_resume_view),
+                },
                 profile: self.clone(),
                 project: path.into(),
                 level: id.into(),
@@ -829,7 +864,7 @@ impl EditorApp {
         let profile = &profiles.entries[profiles.active];
         let level = self
             .selected
-            .and_then(|key| self.project.as_ref()?.level(key));
+            .and_then(|key| self.project.as_ref()?.level_summary(key));
         let previous = self
             .playtest
             .running
@@ -1028,7 +1063,7 @@ impl EditorApp {
     fn locate_issue(&mut self, location: &Location, target: search::Destination) {
         if let search::Destination::Level(key) = target
             && let Some(point) = location.position
-            && let Some(level) = self.project.as_ref().and_then(|p| p.level(key))
+            && let Some(level) = self.project.as_ref().and_then(|p| p.level_summary(key))
             && point[0] >= 0
             && i64::from(point[0]) < level["pxWid"].as_i64().unwrap_or(0)
             && point[1] >= 0
@@ -1044,15 +1079,19 @@ impl Location {
     fn destination(&self, project: &Project) -> Option<search::Destination> {
         if !self.entity.is_empty()
             && let Some(found) = project.entity_by_iid(&self.entity)
-            && (self.level.is_empty() || project.level(found.level)?["identifier"] == self.level)
+            && (self.level.is_empty()
+                || project.level_summary(found.level)?["identifier"] == self.level)
         {
             return Some(search::Destination::Entity(self.entity.clone()));
+        }
+        if self.level.is_empty() {
+            return None;
         }
         project
             .iter_level_keys()
             .find(|&key| {
                 project
-                    .level(key)
+                    .level_summary(key)
                     .is_some_and(|level| level["identifier"] == self.level)
             })
             .map(search::Destination::Level)

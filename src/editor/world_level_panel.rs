@@ -439,13 +439,8 @@ impl EditorApp {
             return;
         };
         let mut depths = project
-            .level_keys_in_world(key.world)
-            .filter_map(|other| {
-                Some((
-                    other,
-                    project.level(other)?["worldDepth"].as_i64().unwrap_or(0),
-                ))
-            })
+            .level_summaries_in_world(key.world)
+            .map(|(other, level)| (other, level["worldDepth"].as_i64().unwrap_or(0)))
             .collect::<Vec<_>>();
         let Some(selected) = depths.iter().position(|(other, _)| *other == key) else {
             return;
@@ -461,7 +456,9 @@ impl EditorApp {
             self.select_world_depth(current);
             return;
         }
-        let target = current + delta;
+        let Some(target) = current.checked_add(delta) else {
+            return;
+        };
         depths[selected].1 = target;
         // Moving further keeps depth zero occupied by shifting every depth
         // down until the nearest positive one reaches zero.
@@ -475,6 +472,14 @@ impl EditorApp {
         } else {
             0
         };
+        // Validate the whole shift before editing any level.
+        if shift != 0
+            && depths
+                .iter()
+                .any(|&(_, depth)| depth.checked_sub(shift).is_none())
+        {
+            return;
+        }
         if self
             .edit("Level depth changed", |project| {
                 for (other, depth) in depths {
@@ -715,7 +720,7 @@ impl EditorApp {
         let Some(key) = self.selected else {
             return;
         };
-        let Some(level) = self.project.as_ref().and_then(|p| p.level(key)) else {
+        let Some(level) = self.project.as_ref().and_then(|p| p.level_summary(key)) else {
             return;
         };
         let enabled = level["worldDepth"].as_i64().unwrap_or(0) == self.world_depth
@@ -1816,6 +1821,24 @@ mod tests {
         assert_eq!(
             (level["worldX"].clone(), level["worldY"].clone()),
             (json!(-1), json!(-1))
+        );
+    }
+
+    #[test]
+    fn unrepresentable_depth_shift_keeps_the_whole_world_intact() {
+        let (mut app, _) = editor();
+        let key = app.selected.unwrap();
+        let p = app.project.as_mut().unwrap();
+        let other = p.add_level(None, "Other", 256, 256).unwrap();
+        let third = p.add_level(None, "Third", 256, 256).unwrap();
+        p.level_mut(key).unwrap()["worldDepth"] = json!(0);
+        p.level_mut(other).unwrap()["worldDepth"] = json!(i64::MIN);
+        p.level_mut(third).unwrap()["worldDepth"] = json!(1);
+        app.move_selected_level_world_depth(1);
+        assert!(!app.dirty);
+        assert_eq!(
+            app.project.as_ref().unwrap().level(key).unwrap()["worldDepth"],
+            0
         );
     }
 

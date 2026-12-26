@@ -286,3 +286,76 @@ fn playtest_position_follows_content_across_resize_split_merge_and_duplicate() {
     );
     assert_eq!(position(&p, duplicate), Some([160, 10]));
 }
+
+#[test]
+fn coarse_cuts_check_external_grid_and_tiles_without_unpacking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("map.ldtk");
+    for kind in ["Tiles", "IntGrid"] {
+        let mut p = Project::new();
+        p.add_layer("Coarse", kind, 64).unwrap();
+        let east = p.add_level(None, "East", 256, 256).unwrap();
+        if kind == "Tiles" {
+            p.layer_mut(east, 0).unwrap()["gridTiles"] =
+                json!([{"px":[64,64],"d":[5],"src":[0,0],"t":0,"f":0}]);
+        } else {
+            p.paint_int_grid(east, 0, 1, 1, 1).unwrap();
+        }
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let mut loaded = Project::load(&path).unwrap();
+        assert!(loaded.split_conflicts(FIRST, true, 48).unwrap().is_empty());
+        assert!(loaded.split_conflicts(east, true, 48).is_err());
+        // One idle sweep marks recently accessed documents, the next evicts them.
+        assert_eq!(
+            loaded.external_levels.release_unused() + loaded.external_levels.release_unused(),
+            0
+        );
+    }
+}
+
+#[test]
+fn damaged_point_data_cannot_be_silently_removed_or_panic_during_a_split() {
+    for field in [
+        json!({"__type":"Array<Point>","__value":{"cx":1,"cy":2}}),
+        json!({"__type":"Point","__value":{"cx":1,"cy":2},"realEditorValues":[{"id":"V_String","params":[]}]}),
+    ] {
+        let mut p = Project::new();
+        p.level_mut(FIRST).unwrap()["fieldInstances"] = json!([field]);
+        let original = p.json.clone();
+        assert!(p.split_level(FIRST, true, 128, false, "Right").is_err());
+        assert_eq!(p.json, original);
+    }
+}
+
+#[test]
+fn corrupt_offsets_and_entity_extents_do_not_break_cut_preview() {
+    let mut p = Project::new();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    let def = p.add_entity_def("Guard", 16, 16).unwrap();
+    p.add_entity(FIRST, 0, def, 48, 32).unwrap();
+    let layer = p.layer_mut(FIRST, 0).unwrap();
+    layer["__pxTotalOffsetX"] = json!(i64::MAX);
+    assert!(p.split_conflicts(FIRST, true, 128).is_err());
+    let layer = p.layer_mut(FIRST, 0).unwrap();
+    layer["__pxTotalOffsetX"] = json!(0);
+    layer["entityInstances"][0]["width"] = json!(-1);
+    assert!(p.split_conflicts(FIRST, true, 128).is_err());
+    let mut p = Project::new();
+    p.add_layer("Coarse", "Tiles", 64).unwrap();
+    p.layer_mut(FIRST, 0).unwrap()["pxOffsetX"] = json!(i64::MIN);
+    assert!(p.split_conflicts(FIRST, true, 48).is_err());
+}
+
+#[test]
+fn zero_width_cannot_hide_a_negative_grid_height() {
+    let mut p = Project::new();
+    p.add_layer("Floor", "IntGrid", 16).unwrap();
+    let grid = p.layer_mut(FIRST, 0).unwrap();
+    grid["__cWid"] = json!(0);
+    grid["__cHei"] = json!(-1);
+    grid["intGridCsv"] = json!([]);
+    let before = p.json.clone();
+    assert!(p.split_level(FIRST, true, 128, false, "East").is_err());
+    assert_eq!(p.json, before);
+}

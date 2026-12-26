@@ -43,9 +43,8 @@ fn definition_removal_warning(project: &Project, kind: &str, uid: i64) -> Option
         }
         "entities"
             if project
-                .level_keys()
-                .into_iter()
-                .filter_map(|key| project.level(key))
+                .iter_level_keys()
+                .filter_map(|key| project.level_summary(key))
                 .flat_map(|level| level["layerInstances"].as_array().into_iter().flatten())
                 .filter(|layer| layer["__type"] == "Entities")
                 .flat_map(|layer| layer["entityInstances"].as_array().into_iter().flatten())
@@ -1092,8 +1091,18 @@ mod tests {
         let spare = project.add_entity_def("Spare", 16, 16).unwrap();
         let key = project.level_keys()[0];
         project.add_entity(key, 0, used, 16, 16).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.ldtk");
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let mut project = Project::load(&path).unwrap();
         assert!(definition_removal_warning(&project, "entities", used).is_some());
         assert!(definition_removal_warning(&project, "entities", spare).is_none());
+        // One idle sweep marks recently accessed documents, the next evicts them.
+        assert_eq!(
+            project.external_levels.release_unused() + project.external_levels.release_unused(),
+            0
+        );
 
         let entity_enum = project
             .add_enum_definition("Direction", &["North"])

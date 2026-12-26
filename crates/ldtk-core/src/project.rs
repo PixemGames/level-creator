@@ -1824,11 +1824,17 @@ fn format_json(
 
 /// Staging and rollback copies are adjacent to their destination, so publication
 /// and recovery can each rename within the same filesystem.
-struct TemporaryFile(PathBuf);
+struct TemporaryFile {
+    path: PathBuf,
+    cleanup: bool,
+}
 
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        let Err(_error) = fs::remove_file(&self.0) else {
+        if !self.cleanup {
+            return;
+        }
+        let Err(_error) = fs::remove_file(&self.path) else {
             return;
         };
         // A staging copy can inherit the destination's read-only bit.
@@ -1838,13 +1844,13 @@ impl Drop for TemporaryFile {
             reason = "Only clears the Windows read-only file attribute"
         )]
         if _error.kind() == std::io::ErrorKind::PermissionDenied
-            && let Ok(metadata) = fs::metadata(&self.0)
+            && let Ok(metadata) = fs::metadata(&self.path)
             && metadata.permissions().readonly()
         {
             let mut permissions = metadata.permissions();
             permissions.set_readonly(false);
-            if fs::set_permissions(&self.0, permissions).is_ok() {
-                let _ = fs::remove_file(&self.0);
+            if fs::set_permissions(&self.path, permissions).is_ok() {
+                let _ = fs::remove_file(&self.path);
             }
         }
     }
@@ -1858,6 +1864,20 @@ struct StagedFile {
 }
 
 impl StagedFile {
+    fn rollback(&mut self) -> io::Result<()> {
+        let Some(original) = &mut self.original else {
+            return fs::remove_file(&self.target);
+        };
+        fs::rename(&original.path, &self.target).map_err(|error| {
+            // Rollback failed. This may be the only copy of the last good level.
+            original.cleanup = false;
+            io::Error::new(
+                error.kind(),
+                format!("{error}. Recovery copy at {}", original.path.display()),
+            )
+        })
+    }
+
     /// The final rename can never need rollback after a later rename fails.
     fn final_replacement(target: PathBuf, bytes: &[u8]) -> Result<Self> {
         let io_error = |source| Error::Io {
@@ -1889,13 +1909,13 @@ impl StagedFile {
 
     fn publish(&self) -> Result<()> {
         let result = if self.create_new {
-            tempfile::TempPath::try_from_path(&self.staged.0).and_then(|staged| {
+            tempfile::TempPath::try_from_path(&self.staged.path).and_then(|staged| {
                 staged
                     .persist_noclobber(&self.target)
                     .map_err(|error| error.error)
             })
         } else {
-            fs::rename(&self.staged.0, &self.target)
+            fs::rename(&self.staged.path, &self.target)
         };
         result.map_err(|source| {
             if self.create_new && source.kind() == io::ErrorKind::AlreadyExists {
@@ -1961,7 +1981,7 @@ fn stage_file_with(
     })();
     drop(file);
     written.map_err(|source| Error::Io {
-        path: staged.0.clone(),
+        path: staged.path.clone(),
         source,
     })?;
     Ok(staged)
@@ -1974,7 +1994,13 @@ fn open_staging_file(target: &Path) -> io::Result<(fs::File, TemporaryFile)> {
         .write(true)
         .create_new(true)
         .open(&staged)?;
-    Ok((file, TemporaryFile(staged)))
+    Ok((
+        file,
+        TemporaryFile {
+            path: staged,
+            cleanup: true,
+        },
+    ))
 }
 
 fn sync_staged_file(file: &fs::File, permissions: Option<fs::Permissions>) -> io::Result<()> {
@@ -2118,7 +2144,7 @@ impl StagedSave {
         };
         let prepared = (|| {
             let write_error = |source| Error::Io {
-                path: staged.0.clone(),
+                path: staged.path.clone(),
                 source,
             };
             file.write_all(&pending).map_err(write_error)?;
@@ -2155,16 +2181,12 @@ impl StagedSave {
         Ok(())
     }
 
-    pub(crate) fn publish(self) -> Result<()> {
+    pub(crate) fn publish(mut self) -> Result<()> {
         for (index, file) in self.files.iter().enumerate() {
             if let Err(failure) = file.publish() {
                 let mut rollback_errors = Vec::new();
-                for file in self.files[..index].iter().rev() {
-                    let rollback = match &file.original {
-                        Some(original) => fs::rename(&original.0, &file.target),
-                        None => fs::remove_file(&file.target),
-                    };
-                    if let Err(error) = rollback {
+                for file in self.files[..index].iter_mut().rev() {
+                    if let Err(error) = file.rollback() {
                         rollback_errors.push(format!("{}: {error}", file.target.display()));
                     }
                 }
@@ -2569,6 +2591,26 @@ mod save_transaction_tests {
     }
 
     #[test]
+    fn blocked_rollback_preserves_and_reports_the_original_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("level.ldtkl");
+        fs::write(&target, b"last saved level").unwrap();
+        let mut staged = StagedSave::default();
+        staged.add(target.clone(), b"new level", false).unwrap();
+        let file = &mut staged.files[0];
+        let copy = file.original.as_ref().unwrap().path.clone();
+        file.publish().unwrap();
+        // Another process changed the destination before a later file failed.
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        let error = file.rollback().unwrap_err();
+        drop(staged);
+        assert!(target.is_dir());
+        assert_eq!(fs::read(&copy).unwrap(), b"last saved level");
+        assert!(error.to_string().contains(&copy.display().to_string()));
+    }
+
+    #[test]
     fn a_late_rename_failure_restores_existing_files_and_removes_new_ones() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("existing.ldtkl");
@@ -2605,7 +2647,7 @@ mod save_transaction_tests {
         staged
             .files
             .push(StagedFile::final_replacement(last.clone(), b"new project").unwrap());
-        fs::remove_file(&staged.files.last().unwrap().staged.0).unwrap();
+        fs::remove_file(&staged.files.last().unwrap().staged.path).unwrap();
 
         assert!(staged.publish().is_err());
         assert_eq!(fs::read(map).unwrap(), original_map);

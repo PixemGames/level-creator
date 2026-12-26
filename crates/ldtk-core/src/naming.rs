@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(crate) fn cleanup(input: &str, style: &str) -> String {
-    let mut clean = String::new();
+    let mut clean = String::with_capacity(input.len());
     for ch in input.trim().chars() {
         let ch = if ch.is_ascii_alphanumeric() || ch == '_' {
             ch
@@ -20,10 +20,9 @@ pub(crate) fn cleanup(input: &str, style: &str) -> String {
     }
     let leading = clean.bytes().take_while(u8::is_ascii_digit).count();
     if leading > 0 {
-        clean.replace_range(..leading, "_");
-    }
-    while clean.contains("__") {
-        clean = clean.replace("__", "_");
+        // Separators have already been collapsed in the scan above.
+        let end = leading + usize::from(clean[leading..].starts_with('_'));
+        clean.replace_range(..end, "_");
     }
     match style {
         "Uppercase" => clean.make_ascii_uppercase(),
@@ -327,7 +326,7 @@ impl Project {
                 );
                 let grid_value = |value: i64, axis: usize| {
                     if layout == "GridVania" {
-                        ((value - origin[axis]) / grid[axis]).to_string()
+                        (value.abs_diff(origin[axis]) / grid[axis] as u64).to_string()
                     } else {
                         String::new()
                     }
@@ -339,19 +338,25 @@ impl Project {
                         String::new()
                     }
                 };
+                // Most templates contain one token. Avoid formatting unused
+                // values and allocating nine copies of each generated name.
                 let mut name = pattern.clone();
-                for (token, value) in [
-                    ("%depth", depth.to_string()),
-                    ("%world", world_name.clone()),
-                    ("%idx1", (index + 1).to_string()),
-                    ("%idx", index.to_string()),
-                    ("%gx", grid_value(x, 0)),
-                    ("%gy", grid_value(y, 1)),
-                    ("%x", position(x)),
-                    ("%y", position(y)),
-                    ("%d", depth.to_string()),
+                for token in [
+                    "%depth", "%world", "%idx1", "%idx", "%gx", "%gy", "%x", "%y", "%d",
                 ] {
-                    name = name.replace(token, &value);
+                    if name.contains(token) {
+                        let value = match token {
+                            "%world" => world_name.clone(),
+                            "%idx1" => (index + 1).to_string(),
+                            "%idx" => index.to_string(),
+                            "%gx" => grid_value(x, 0),
+                            "%gy" => grid_value(y, 1),
+                            "%x" => position(x),
+                            "%y" => position(y),
+                            _ => depth.to_string(),
+                        };
+                        name = name.replace(token, &value);
+                    }
                 }
                 let name = available_name(
                     &name,

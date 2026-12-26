@@ -86,17 +86,32 @@ struct Entry {
     destination: Destination,
 }
 
-fn keywords(raw: &str) -> String {
-    raw.to_lowercase()
-        .chars()
-        .map(|c| {
+fn push_keywords(result: &mut String, raw: &str) {
+    // IDs, paths and categories are typically ASCII. Keep Unicode's
+    // context-sensitive lowercase conversion for names and field text.
+    if raw.is_ascii() {
+        for b in raw.bytes() {
+            result.push(if b.is_ascii_alphanumeric() || b == b'_' {
+                b.to_ascii_lowercase() as char
+            } else {
+                ' '
+            });
+        }
+    } else {
+        result.extend(raw.to_lowercase().chars().map(|c| {
             if c.is_alphanumeric() || c == '_' {
                 c
             } else {
                 ' '
             }
-        })
-        .collect()
+        }));
+    }
+}
+
+fn keywords(raw: &str) -> String {
+    let mut result = String::with_capacity(raw.len());
+    push_keywords(&mut result, raw);
+    result
 }
 
 fn matching<'a>(
@@ -154,10 +169,19 @@ fn field_display<'a>(
         "String" | "Text" | "Multilines" | "FilePath" => {
             let decoded = ldtk_core::ldtk_string::unescape(value.as_str().unwrap_or(""));
             // The browser collapses whitespace when displaying field values.
-            format!("\"{decoded}\"")
-                .split_ascii_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
+            let mut label = String::with_capacity(decoded.len() + 2);
+            label.push('"');
+            let mut space = false;
+            for c in decoded.chars() {
+                if !c.is_ascii_whitespace() {
+                    label.push(c);
+                } else if !space {
+                    label.push(' ');
+                }
+                space = c.is_ascii_whitespace();
+            }
+            label.push('"');
+            label
         }
         "Int" | "Float" => {
             let number = value
@@ -190,11 +214,13 @@ fn field_display<'a>(
     }
 }
 
-fn searchable_fields(definitions: &Value) -> HashMap<&Value, &Value> {
+fn searchable_fields(definitions: &Value) -> HashMap<i64, &Value> {
     let mut fields = HashMap::new();
     for def in values(definitions) {
-        if def["searchable"] == true {
-            fields.entry(&def["uid"]).or_insert(def);
+        if def["searchable"] == true
+            && let Some(uid) = def["uid"].as_i64()
+        {
+            fields.entry(uid).or_insert(def);
         }
     }
     fields
@@ -204,12 +230,17 @@ fn searchable_values<'a>(
     project: &'a Project,
     references: &'a OnceCell<EntityNames<'a>>,
     fields: &'a Value,
-    definitions: &'a HashMap<&Value, &Value>,
+    definitions: &'a HashMap<i64, &Value>,
 ) -> impl Iterator<Item = String> + 'a {
-    values(fields)
+    let fields = if definitions.is_empty() {
+        &[]
+    } else {
+        values(fields)
+    };
+    fields
         .iter()
         .filter_map(move |field| {
-            let def = definitions.get(&field["defUid"])?;
+            let def = definitions.get(&field["defUid"].as_i64()?)?;
             let kind = text(field, "__type", "");
             let kind = kind
                 .strip_prefix("Array<")
@@ -235,12 +266,23 @@ fn search_index(project: &Project) -> Vec<Entry> {
     let references = OnceCell::new();
     let mut add =
         |category: Category, title: String, context: &str, terms: &[&str], destination| {
-            let terms = format!("{} {}", terms.join(" "), category.keywords());
+            let kind = category.keywords();
+            let bytes = terms.iter().map(|term| term.len() + 1).sum::<usize>();
+            let mut keys = String::with_capacity(bytes + kind.len());
+            let mut previous = "";
+            for &term in terms {
+                if !term.is_empty() && term != previous {
+                    push_keywords(&mut keys, term);
+                    keys.push(' ');
+                }
+                previous = term;
+            }
+            keys.push_str(kind);
             entries.push(Entry {
                 category,
                 title,
                 context: context.into(),
-                keywords: keywords(&terms),
+                keywords: keys,
                 destination,
             });
         };
@@ -249,10 +291,16 @@ fn search_index(project: &Project) -> Vec<Entry> {
     let level_fields = searchable_fields(&defs["levelFields"]);
     let mut entity_fields = HashMap::new();
     for entity in values(&defs["entities"]) {
-        entity_fields
-            .entry(&entity["uid"])
-            .or_insert_with(|| (entity, searchable_fields(&entity["fieldDefs"])));
+        if let Some(uid) = entity["uid"].as_i64() {
+            entity_fields.entry(uid).or_insert_with(|| {
+                (
+                    definition_names::display_name(entity),
+                    searchable_fields(&entity["fieldDefs"]),
+                )
+            });
+        }
     }
+    let mut layer_defs = HashMap::new();
     for (kind, panel) in [
         ("layers", Panel::Layers),
         ("entities", Panel::Entities),
@@ -267,6 +315,9 @@ fn search_index(project: &Project) -> Vec<Entry> {
                 } else {
                     None
                 };
+                if panel == Panel::Layers {
+                    layer_defs.entry(uid).or_insert(display.unwrap_or(name));
+                }
                 add(
                     Category::Definition,
                     display.unwrap_or(name).into(),
@@ -294,6 +345,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
             })
             .collect()
     };
+    let mut display_values = Vec::new();
     for (world, name, world_iid) in worlds {
         add(
             Category::World,
@@ -327,7 +379,10 @@ fn search_index(project: &Project) -> Vec<Entry> {
             }
             let layers = values(&level["layerInstances"]);
             for (layer_index, layer) in layers.iter().enumerate() {
-                let layer_name = definition_names::layer(project, layer);
+                let layer_name = layer["layerDefUid"]
+                    .as_i64()
+                    .and_then(|uid| layer_defs.get(&uid).copied())
+                    .unwrap_or_else(|| text(layer, "__identifier", ""));
                 add(
                     Category::Layer,
                     layer_name.into(),
@@ -348,29 +403,37 @@ fn search_index(project: &Project) -> Vec<Entry> {
                     continue;
                 };
                 let identifier = text(entity, "__identifier", "Entity");
-                let definition = entity_fields.get(&entity["defUid"]);
+                let uid = entity["defUid"].as_i64();
+                let definition = uid.and_then(|uid| entity_fields.get(&uid));
                 let name = definition
-                    .and_then(|(def, _)| definition_names::display_name(def))
+                    .and_then(|(display, _)| *display)
                     .unwrap_or(identifier);
-                let display_values = definition
-                    .map(|(_, fields)| {
-                        searchable_values(project, &references, &entity["fieldInstances"], fields)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let mut title = name.to_owned();
+                if let Some((_, fields)) = definition {
+                    display_values.extend(searchable_values(
+                        project,
+                        &references,
+                        &entity["fieldInstances"],
+                        fields,
+                    ));
+                }
+                let size = display_values
+                    .iter()
+                    .map(|value| value.len() + 1)
+                    .sum::<usize>();
+                let mut title = String::with_capacity(name.len() + size);
+                title.push_str(name);
                 for display in &display_values {
                     title.push('.');
                     title.push_str(display);
                 }
                 add(
-                    Category::Entity(entity["defUid"].as_i64()),
+                    Category::Entity(uid),
                     title,
                     level_name,
                     &[name, identifier, iid],
                     Destination::Entity(iid.into()),
                 );
-                for display in display_values {
+                for display in display_values.drain(..) {
                     add(
                         Category::EntityField,
                         format!("{name}.{display}"),
@@ -425,6 +488,10 @@ pub(super) fn related_entities(
     let mut entries = Vec::new();
     let references = OnceCell::new();
     let definitions = searchable_fields(entity_field_defs(project, entity));
+    // Entity iteration groups instances by level and layer.
+    let mut last_layer = None;
+    let mut context = String::new();
+    let mut layer_terms = String::new();
     for found in project.iter_entities() {
         let e = found.entity;
         if e["defUid"] != entity["defUid"] {
@@ -443,20 +510,31 @@ pub(super) fn related_entities(
         let Some(iid) = e["iid"].as_str() else {
             continue;
         };
-        let Some(level) = project.level_summary(found.level) else {
-            continue;
-        };
-        let layer = &level["layerInstances"][found.layer_index];
-        let mut context = text(level, "identifier", "").to_owned();
-        if project.json["worlds"]
-            .as_array()
-            .is_some_and(|ws| ws.len() > 1)
-            && let Some(world) = found.level.world
-        {
-            context = format!(
-                "{} / {context}",
-                text(&project.json["worlds"][world], "identifier", "")
+        let key = (found.level, found.layer_index);
+        if last_layer != Some(key) {
+            let Some(level) = project.level_summary(found.level) else {
+                continue;
+            };
+            let layer = &level["layerInstances"][found.layer_index];
+            let level_name = text(level, "identifier", "");
+            context = if project.json["worlds"]
+                .as_array()
+                .is_some_and(|ws| ws.len() > 1)
+                && let Some(world) = found.level.world
+            {
+                format!(
+                    "{} / {level_name}",
+                    text(&project.json["worlds"][world], "identifier", "")
+                )
+            } else {
+                level_name.to_owned()
+            };
+            layer_terms = format!(
+                "{} {}",
+                text(layer, "__identifier", ""),
+                definition_names::layer(project, layer)
             );
+            last_layer = Some(key);
         }
         let mut label = name.to_owned();
         for value in fields.iter().filter_map(enum_value) {
@@ -465,10 +543,8 @@ pub(super) fn related_entities(
         }
         label.push_str(&format!("  ({}, {})", e["__grid"][0], e["__grid"][1]));
         let mut terms = format!(
-            "{context} {label} {iid} {} {} {}",
-            text(e, "__identifier", ""),
-            text(layer, "__identifier", ""),
-            definition_names::layer(project, layer)
+            "{context} {label} {iid} {} {layer_terms}",
+            text(e, "__identifier", "")
         );
         for value in searchable_values(project, &references, &e["fieldInstances"], &definitions) {
             terms.push(' ');
@@ -477,7 +553,7 @@ pub(super) fn related_entities(
         entries.push(Entry {
             category: Category::Entity(e["defUid"].as_i64()),
             keywords: keywords(&terms),
-            context,
+            context: context.clone(),
             title: label,
             destination: Destination::Entity(iid.into()),
         });
@@ -500,6 +576,7 @@ pub(super) struct SearchIndex {
     query: String,
     width: f32,
     pixels_per_point: f32,
+    language: locale::Language,
     expanded: bool,
     rows: Vec<SearchRow>,
 }
@@ -517,13 +594,16 @@ impl SearchIndex {
             .as_ref()
             .map_or(query, |scope| scope.filter.as_str());
         let pixels_per_point = ui.pixels_per_point();
-        if self.query == query
+        let language = locale::language(ui.ctx());
+        if self.language == language
+            && self.query == query
             && self.width == width
             && self.pixels_per_point == pixels_per_point
             && self.expanded == expanded
         {
             return;
         }
+        self.language = language;
         self.query.clear();
         self.query.push_str(query);
         self.width = width;
@@ -610,7 +690,11 @@ fn definition_hint(project: &Project, entry: &Entry) -> Option<definition_names:
     let def = match &entry.destination {
         Destination::Definition(Panel::Layers, uid) => project.layer_def(*uid)?,
         Destination::Layer(key, index) => {
-            project.layer_def(project.layer(*key, *index)?["layerDefUid"].as_i64()?)?
+            let layer = project
+                .level_summary(*key)?
+                .get("layerInstances")?
+                .get(*index)?;
+            project.layer_def(layer["layerDefUid"].as_i64()?)?
         }
         Destination::Definition(Panel::Entities, uid) => {
             definition_names::entity_by_uid(project, *uid)?
@@ -1020,6 +1104,126 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_query_layout_refreshes_for_language_changes() {
+        let ctx = egui::Context::default();
+        let mut index = SearchIndex::default();
+        for language in [
+            locale::Language::English,
+            locale::Language::SimplifiedChinese,
+        ] {
+            locale::configure(&ctx, language);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    index.layout(ui, "Actor", false, 128.);
+                    assert_eq!(index.language, language);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn compact_search_text_keeps_unicode_and_quoted_spacing() {
+        let project = Project::new();
+        for input in [
+            "ABC_def-42 !",
+            "中文 标签 ΣΟΣ 鉄",
+            "  one\t two  ",
+            "\n\\n X\u{a0}",
+        ] {
+            let expected: String = input
+                .to_lowercase()
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        ' '
+                    }
+                })
+                .collect();
+            assert_eq!(keywords(input), expected);
+            let label = field_display(
+                &project,
+                &OnceCell::new(),
+                "String",
+                &json!(input),
+                &Value::Null,
+            );
+            let quoted = format!("\"{}\"", ldtk_core::ldtk_string::unescape(input));
+            assert_eq!(
+                label,
+                quoted
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn entity_search_separates_instance_values_and_skips_unidentified_fields() {
+        let mut project = Project::new();
+        project.json["defs"]["entities"] = json!([{
+            "uid":42, "fieldDefs":[{"uid":43,"searchable":true},{"searchable":true}]
+        }]);
+        project.json["levels"][0]["layerInstances"] = json!([{"entityInstances":[
+            {"defUid":42,"iid":"a","__identifier":"One","fieldInstances":[{"defUid":43,"__type":"String","__value":"needle"}]},
+            {"defUid":42,"iid":"b","__identifier":"Two"},
+            {"defUid":42,"iid":"c","__identifier":"Three","fieldInstances":[{"__type":"String","__value":"notvisible"}]}
+        ]}]);
+        let results = search_index(&project);
+        assert_eq!(matching(&results, "needle", true).count(), 1);
+        assert_eq!(matching(&results, "notvisible", true).count(), 0);
+        assert!(results.iter().any(|entry| entry.title == "Two"));
+    }
+
+    #[test]
+    fn layer_details_and_related_results_keep_distant_maps_cold() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("map.ldtk");
+        let mut project = Project::new();
+        let uid = project.add_layer("Actors", "Entities", 16).unwrap();
+        definition_names::set_display_name(&mut project, "layers", uid, "角色").unwrap();
+        let def = project.add_entity_def("Actor", 16, 16).unwrap();
+        for level in ["First", "Second"] {
+            let key = project.add_level(None, level, 256, 256).unwrap();
+            for x in [16, 48] {
+                project.add_entity(key, 0, def, x, 16).unwrap();
+            }
+        }
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let mut project = Project::load(&path).unwrap();
+        let results = search_index(&project);
+        let layers = results
+            .iter()
+            .filter(|e| matches!(e.destination, Destination::Layer(..)))
+            .collect::<Vec<_>>();
+        assert!(layers.len() >= 2);
+        for layer in layers {
+            assert!(definition_hint(&project, layer).is_some());
+        }
+        let found = project.iter_entities().next().unwrap();
+        let related = related_entities(&project, found.entity, None);
+        for level in ["First", "Second"] {
+            assert_eq!(
+                related
+                    .entries
+                    .iter()
+                    .filter(|e| e.context == level)
+                    .count(),
+                2
+            );
+        }
+        assert_eq!(matching(&related.entries, "角色", true).count(), 4);
+        // One idle sweep marks recently accessed documents, the next evicts them.
+        assert_eq!(
+            project.external_levels.release_unused() + project.external_levels.release_unused(),
+            0
+        );
+    }
 
     #[test]
     #[ignore = "controlled large entity-reference search benchmark"]

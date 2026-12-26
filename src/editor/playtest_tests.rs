@@ -504,6 +504,44 @@ fn saved_playtest_point_is_local_and_reloads_only_keep_a_temporary_override_unti
 }
 
 #[test]
+fn reloading_a_cropped_level_drops_only_the_out_of_bounds_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project.ldtk");
+    let p = profile("client", "--play {file}");
+    let mut level = json!({"identifier":"Room","iid":"r","pxWid":120,"pxHei":96,
+        "levelEditor":{"playtestPosition":[12,12]}});
+    let prepare = |level: &Value, previous: Option<&Session>, point| {
+        p.prepare(&path, Some(level), previous, point)
+            .unwrap()
+            .session
+            .unwrap()
+    };
+    let first = prepare(&level, None, Some([72, 48]));
+    level["pxWid"] = json!(73);
+    level["pxHei"] = json!(49);
+    let edge = prepare(&level, Some(&first), None);
+    assert_eq!(edge.point, Some([72, 48]));
+    level["pxWid"] = json!(72);
+    let cropped = prepare(&level, Some(&edge), None);
+    cropped.publish().unwrap();
+    let request: Value = serde_json::from_slice(&std::fs::read(cropped.path()).unwrap()).unwrap();
+    assert_eq!(request["position"], json!([12, 12]));
+    assert_eq!(request["positionSource"], "level");
+    assert_eq!(
+        prepare(&level, Some(&edge), Some([0, 0])).point,
+        Some([0, 0])
+    );
+
+    level.as_object_mut().unwrap().remove("levelEditor");
+    let clicked = prepare(&level, None, Some([0, 48]));
+    level["pxHei"] = json!(48);
+    let cropped = prepare(&level, Some(&clicked), None);
+    cropped.publish().unwrap();
+    let request: Value = serde_json::from_slice(&std::fs::read(cropped.path()).unwrap()).unwrap();
+    assert!(request.get("position").is_none());
+}
+
+#[test]
 fn point_tracks_level_identity_not_an_old_name_or_reused_uid() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("project.ldtk");
@@ -1163,6 +1201,41 @@ fn locate_entity_checks_its_owning_level_and_falls_back_after_deletion() {
         location.destination(&project),
         Some(search::Destination::Level(_))
     ));
+}
+
+#[test]
+fn locating_an_issue_does_not_unpack_untouched_levels() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("map.ldtk");
+    let mut project = Project::new();
+    project.add_layer("Actors", "Entities", 16).unwrap();
+    let def = project.add_entity_def("Actor", 16, 16).unwrap();
+    let key = project.add_level(None, "Distant", 256, 256).unwrap();
+    project.add_entity(key, 0, def, 16, 16).unwrap();
+    project.set_external_levels(true).unwrap();
+    project.save(&path).unwrap();
+    let mut project = Project::load(&path).unwrap();
+    let mut location = Location {
+        level: "Distant".into(),
+        entity: project.iter_entities().next().unwrap().entity["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        position: None,
+    };
+    assert!(matches!(
+        location.destination(&project),
+        Some(search::Destination::Entity(_))
+    ));
+    location.entity.clear();
+    assert!(
+        matches!(location.destination(&project),Some(search::Destination::Level(found)) if found==key)
+    );
+    // One idle sweep marks recently accessed documents, the next evicts them.
+    assert_eq!(
+        project.external_levels.release_unused() + project.external_levels.release_unused(),
+        0
+    );
 }
 
 #[test]

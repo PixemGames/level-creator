@@ -608,16 +608,27 @@ impl EditorApp {
     ) -> bool {
         match action {
             IntGridRemoval::Value(value, _) => self.project.as_ref().is_some_and(|p| {
-                p.level_keys()
-                    .into_iter()
-                    .filter_map(|key| p.level(key))
-                    .flat_map(|level| level["layerInstances"].as_array().into_iter().flatten())
-                    .filter(|li| li["layerDefUid"] == layer)
-                    .any(|li| {
-                        li["intGridCsv"]
-                            .as_array()
-                            .is_some_and(|csv| csv.iter().any(|v| *v == value))
-                    })
+                p.iter_level_keys().any(|key| {
+                    let Some(level) = p.level_summary(key) else {
+                        return false;
+                    };
+                    canvas::values(&level["layerInstances"])
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, li)| li["layerDefUid"] == layer)
+                        .any(|(index, li)| {
+                            if let Some(packed) =
+                                p.world_layers(key).and_then(|layers| layers.get(index))
+                            {
+                                i32::try_from(value)
+                                    .is_ok_and(|value| packed.cells.contains(&value))
+                            } else {
+                                canvas::values(&li["intGridCsv"])
+                                    .iter()
+                                    .any(|v| *v == value)
+                            }
+                        })
+                })
             }),
             IntGridRemoval::Group(group) => values.iter().any(|v| value_group(v) == group),
         }
@@ -686,5 +697,42 @@ impl EditorApp {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_warning_tracks_packed_and_edited_cells_without_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.ldtk");
+        let mut p = Project::new();
+        let uid = p.add_layer("Ground", "IntGrid", 16).unwrap();
+        let key = p.add_level(None, "Distant", 256, 256).unwrap();
+        p.paint_int_grid(key, 0, 1, 1, 1).unwrap();
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let mut app = EditorApp::empty();
+        app.project = Some(Project::load(&path).unwrap().into());
+        let used = |app: &EditorApp, value| {
+            app.int_grid_removal_needs_confirmation(
+                uid,
+                IntGridRemoval::Value(value, Rect::NOTHING),
+                &[],
+            )
+        };
+        assert!(used(&app, 1));
+        assert!(!used(&app, 2));
+        assert!(!used(&app, (1_i64 << 32) + 1));
+        let project = app.project.as_mut().unwrap();
+        // One idle sweep marks recently accessed documents, the next evicts them.
+        assert_eq!(
+            project.external_levels.release_unused() + project.external_levels.release_unused(),
+            0
+        );
+        project.paint_int_grid(key, 0, 1, 1, 0).unwrap();
+        assert!(!used(&app, 1));
     }
 }

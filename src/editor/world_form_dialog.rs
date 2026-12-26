@@ -53,7 +53,7 @@ impl EditorApp {
         }
         match action {
             WorldFormAction::DeleteLevel(key) => {
-                if p.level(*key).is_none() {
+                if p.level_summary(*key).is_none() {
                     return false;
                 }
                 if p.level_keys_in_world(key.world).len() <= 1 {
@@ -62,7 +62,7 @@ impl EditorApp {
                 }
             }
             WorldFormAction::DuplicateLevel(key) => {
-                if p.level(*key).is_none() {
+                if p.level_summary(*key).is_none() {
                     return false;
                 }
             }

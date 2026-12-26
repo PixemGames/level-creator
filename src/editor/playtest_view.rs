@@ -11,6 +11,8 @@ struct Snapshot {
     version: u32,
     revision: u64,
     request: u32,
+    // Require the field. Only an explicit null means "no matching level".
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     view: Option<CameraView>,
 }
 
@@ -20,6 +22,10 @@ struct CameraView {
     iid: String,
     rect: [f32; 4],
     player: [f32; 2],
+    // Level slots can change between paints. Never reuse a slot without
+    // checking both names against the lightweight project summary.
+    #[serde(skip)]
+    slot: std::cell::Cell<Option<LevelKey>>,
 }
 
 impl CameraView {
@@ -35,8 +41,21 @@ impl CameraView {
                 .all(|v| v.abs() <= 16_777_216.)
     }
 
-    fn matches(&self, level: &Value) -> bool {
-        level["iid"] == self.iid && level["identifier"] == self.level
+    fn matches(&self, project: &Project, key: LevelKey) -> bool {
+        project
+            .level_summary(key)
+            .is_some_and(|level| level["iid"] == self.iid && level["identifier"] == self.level)
+    }
+
+    fn resolve(&self, project: &Project) -> Option<LevelKey> {
+        if let Some(key) = self.slot.get().filter(|&key| self.matches(project, key)) {
+            return Some(key);
+        }
+        let key = project
+            .iter_level_keys()
+            .find(|&key| self.matches(project, key));
+        self.slot.set(key);
+        key
     }
 
     fn geometry(&self, offset: [f32; 2]) -> (Rect, egui::Pos2) {
@@ -51,7 +70,7 @@ impl CameraView {
 
 #[derive(Default)]
 pub(super) struct ViewLink {
-    supported: bool,
+    pub(super) supported: bool,
     counter: u32,
     watcher: Option<RecommendedWatcher>,
     changed: Arc<AtomicBool>,
@@ -140,30 +159,22 @@ impl Session {
         }
     }
 
-    fn read_view(&self) -> Option<Snapshot> {
-        let path = self.folder.path().join(FILE);
-        let metadata = path.symlink_metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > 4096 {
-            return None;
-        }
-        let file = std::fs::File::open(path).ok()?;
-        serde_json::from_reader(std::io::BufReader::new(file.take(4097))).ok()
-    }
-
     pub(super) fn consume_view_event(&mut self) {
         if !self.profile.show_viewport || !self.view.changed.swap(false, Ordering::AcqRel) {
             return;
         }
-        let Some(snapshot) = self.read_view() else {
+        let Ok(snapshot) = read_client_json::<Snapshot>(&self.folder.path().join(FILE), 4096)
+        else {
             return;
         };
         if snapshot.version != 1
             || snapshot.revision != self.revision
             || snapshot.request != self.view.ticket()
+            || snapshot.view.as_ref().is_some_and(|view| !view.valid())
         {
             return;
         }
-        self.view.snapshot = snapshot.view.filter(CameraView::valid);
+        self.view.snapshot = snapshot.view;
         self.view.pan |= std::mem::take(&mut self.view.on_return);
     }
 }
@@ -212,11 +223,7 @@ impl EditorApp {
         let (Some(snapshot), Some(project)) = (self.playtest_view(), self.project.as_ref()) else {
             return;
         };
-        let Some(key) = project.iter_level_keys().find(|&key| {
-            project
-                .level_summary(key)
-                .is_some_and(|level| snapshot.matches(level))
-        }) else {
+        let Some(key) = snapshot.resolve(project) else {
             return;
         };
         let offset = if self.world {
@@ -265,14 +272,14 @@ impl EditorApp {
             return;
         };
         let offset = if self.world {
-            let Some((key, _)) = project
-                .level_summaries_in_world(selected.world)
-                .find(|(_, l)| snapshot.matches(l))
+            let Some(key) = snapshot
+                .resolve(project)
+                .filter(|k| k.world == selected.world)
             else {
                 return;
             };
             navigation::level_world_origin(project, key)
-        } else if project.level(selected).is_some_and(|l| snapshot.matches(l)) {
+        } else if snapshot.matches(project, selected) {
             [0.; 2]
         } else {
             return;
@@ -298,4 +305,113 @@ impl EditorApp {
         painter.circle_filled(center, 5.5, ink);
         painter.circle_filled(center, 4., Color32::from_rgb(255, 209, 76));
     }
+}
+
+#[test]
+fn failed_reload_can_follow_the_still_running_client_after_a_successful_handshake() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile {
+        program: "client".into(),
+        arguments: "--play {file}".into(),
+        show_viewport: true,
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let respond = |last: Option<&Session>, ok: bool, supported: bool| {
+        let mut session = profile
+            .prepare(
+                &dir.path().join("test.ldtk"),
+                Some(&json!({"identifier":"Room"})),
+                last,
+                None,
+            )
+            .unwrap()
+            .session
+            .unwrap();
+        session.publish().unwrap();
+        std::fs::write(
+            session.reply_path(),
+            json!({
+                "version":1, "revision":session.revision, "ok":ok, "message":"reload failed",
+                "viewportSupported":supported
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(session.poll_reply(&ctx, false).unwrap().ok, ok);
+        session
+    };
+    let initial_error = respond(None, false, true);
+    assert!(!initial_error.view.supported);
+    let live = respond(None, true, true);
+    let mut failed = respond(Some(&live), false, true);
+    assert!(matches!(failed.feedback, Feedback::Failed));
+    assert!(failed.view.supported);
+    failed.refresh_view(true);
+    let request: Value = read_client_json(&failed.path(), 4096).unwrap();
+    assert_eq!(request["revision"], 2);
+    assert_eq!(request["viewport"], failed.view.ticket());
+    assert!(!respond(Some(&failed), false, false).view.supported);
+}
+
+#[test]
+fn viewport_rechecks_identity_after_level_reordering_and_removal() {
+    let mut project = Project::new();
+    let first = project.iter_level_keys().next().unwrap();
+    let second = project.add_level(first.world, "Room", 480, 270).unwrap();
+    let iid = project.level_summary(second).unwrap()["iid"].clone();
+    let view: CameraView = serde_json::from_value(serde_json::json!({
+        "level":"Room", "iid":iid, "rect":[0,0,480,270], "player":[24,48]
+    }))
+    .unwrap();
+    assert_eq!(view.resolve(&project), Some(second));
+    assert_eq!(view.slot.get(), Some(second));
+    project.json["levels"].as_array_mut().unwrap().swap(0, 1);
+    assert_eq!(view.resolve(&project), Some(first));
+    project.json["levels"][0]["identifier"] = "Renamed".into();
+    assert_eq!(view.resolve(&project), None);
+    project.json["levels"].as_array_mut().unwrap().remove(0);
+    assert_eq!(view.resolve(&project), None);
+}
+
+#[test]
+fn only_an_explicit_null_clears_the_last_valid_view() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile {
+        program: "client".into(),
+        arguments: "--play {file}".into(),
+        show_viewport: true,
+        ..Default::default()
+    };
+    let mut session = profile
+        .prepare(
+            &dir.path().join("test.ldtk"),
+            Some(&json!({"identifier":"Room"})),
+            None,
+            None,
+        )
+        .unwrap()
+        .session
+        .unwrap();
+    let mut receive = |fields: Value| {
+        let mut packet =
+            json!({"version":1, "revision":session.revision, "request":session.view.ticket()});
+        packet
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        std::fs::write(session.folder.path().join(FILE), packet.to_string()).unwrap();
+        session.view.changed.store(true, Ordering::Release);
+        session.consume_view_event();
+        session.view.snapshot.is_some()
+    };
+    let mut packet =
+        json!({"view":{"level":"Room","iid":"r","rect":[0,0,480,270],"player":[24,48]}});
+    assert!(receive(packet.clone()));
+    assert!(receive(json!({})));
+    packet["view"]["rect"][2] = json!(0);
+    assert!(receive(packet));
+    assert!(!receive(json!({"view":null})));
 }

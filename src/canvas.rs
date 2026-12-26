@@ -520,8 +520,8 @@ pub(super) fn editing_transform(
     index: usize,
     view: &Viewport,
 ) -> Option<Transform> {
-    let level = project.level(key)?;
-    let layer = project.layer(key, index)?;
+    let level = project.level_summary(key)?;
+    let layer = level["layerInstances"].get(index)?;
     let def = project.layer_def(layer["layerDefUid"].as_i64()?)?;
     Some(local_transform(level, layer, def, view))
 }
@@ -545,7 +545,7 @@ pub(super) fn parallax_cells(
     if !is_parallax_grid(layer, def) {
         return None;
     }
-    let level = project.level(key)?;
+    let level = project.level_summary(key)?;
     let transform = local_transform(level, layer, def, view);
     let grid = number(layer, "__gridSize", 16.).max(1.) * transform.scale;
     let size = [number(level, "pxWid", 256.), number(level, "pxHei", 256.)];
@@ -594,8 +594,8 @@ pub(super) fn pointer_transform(
     index: usize,
     view: &Viewport,
 ) -> Option<Transform> {
-    let level = project.level(key)?;
-    let layer = project.layer(key, index)?;
+    let level = project.level_summary(key)?;
+    let layer = level["layerInstances"].get(index)?;
     let def = project.layer_def(layer["layerDefUid"].as_i64()?)?;
     let mut transform = layer_transform_for(level, layer, def, [0.; 2], view, true);
     let offset = [

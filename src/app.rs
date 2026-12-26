@@ -790,7 +790,7 @@ impl EditorApp {
         });
         self.world_depth = self
             .selected
-            .and_then(|key| project.level(key))
+            .and_then(|key| project.level_summary(key))
             .and_then(|l| l["worldDepth"].as_i64())
             .unwrap_or(0);
         self.camera_drag = None;
@@ -871,7 +871,7 @@ impl EditorApp {
         {
             let uid = self
                 .selected
-                .and_then(|k| project.level(k))
+                .and_then(|k| project.level_summary(k))
                 .and_then(|l| l["uid"].as_i64())
                 .unwrap_or(0);
             self.settings.remember(path, uid);
@@ -1798,7 +1798,7 @@ impl EditorApp {
             let path = project.path.as_deref()?;
             let level = self
                 .selected
-                .and_then(|key| project.level(key))
+                .and_then(|key| project.level_summary(key))
                 .and_then(|level| level["identifier"].as_str());
             Some((path, level))
         });

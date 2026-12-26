@@ -55,7 +55,7 @@ impl EditorApp {
                 Ok(path) => {
                     let level_uid = self
                         .selected
-                        .and_then(|key| project.level(key))
+                        .and_then(|key| project.level_summary(key))
                         .and_then(|level| level["uid"].as_i64())
                         .unwrap_or(0);
                     self.settings.remember(&path, level_uid);

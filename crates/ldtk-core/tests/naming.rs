@@ -266,3 +266,22 @@ fn correcting_an_external_summary_keeps_the_unchanged_level_shared() {
         ));
     }
 }
+
+#[test]
+fn distant_grid_names_handle_extreme_coordinates_and_repeated_tokens() {
+    let mut p = Project::new();
+    let first = p.level_keys()[0];
+    let second = p.add_level(None, "Other", 256, 256).unwrap();
+    p.json["worldLayout"] = json!("GridVania");
+    p.json["worldGridWidth"] = json!(1);
+    p.json["levelNamePattern"] = json!("Zone_%gx_%idx1_%idx_%idx1");
+    for (key, x) in [(first, i64::MIN), (second, i64::MAX)] {
+        p.level_mut(key).unwrap()["useAutoIdentifier"] = json!(true);
+        p.level_mut(key).unwrap()["worldX"] = json!(x);
+    }
+    p.refresh_level_names().unwrap();
+    assert_eq!(
+        p.level(second).unwrap()["identifier"],
+        "Zone_18446744073709551615_2_1_2"
+    );
+}

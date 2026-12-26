@@ -22,7 +22,17 @@ fn fields(item: &Value) -> Value {
 fn artwork_fingerprint(level: &Value, packed: &[WorldLayer]) -> String {
     use sha2::{Digest, Sha256};
     let mut art = Sha256::new();
-    serde_json::to_writer(&mut art, &level["bgRelPath"]).expect("hash background");
+    serde_json::to_writer(
+        &mut art,
+        &(
+            &level["bgRelPath"],
+            &level["bgColor"],
+            &level["bgPos"],
+            &level["bgPivotX"],
+            &level["bgPivotY"],
+        ),
+    )
+    .expect("hash background");
     for (index, layer) in level["layerInstances"]
         .as_array()
         .into_iter()
@@ -41,6 +51,8 @@ fn artwork_fingerprint(level: &Value, packed: &[WorldLayer]) -> String {
                 &layer["__tilesetRelPath"],
                 &layer["overrideTilesetUid"],
                 &layer["__opacity"],
+                &layer["pxOffsetX"],
+                &layer["pxOffsetY"],
             ),
         )
         .expect("hash tile layer");
@@ -55,6 +67,19 @@ fn artwork_fingerprint(level: &Value, packed: &[WorldLayer]) -> String {
         }
     }
     format!("{:x}", art.finalize())
+}
+
+// Keep the same i64 byte stream for packed and editable levels. Feed the
+// digest in blocks without allocating a second buffer the size of the map.
+fn hash_cells<T>(grid: &mut sha2::Sha256, cells: &[T], value: impl Fn(&T) -> i64) {
+    use sha2::Digest;
+    let mut block = [[0; 8]; 128];
+    for chunk in cells.chunks(block.len()) {
+        for (bytes, cell) in block.iter_mut().zip(chunk) {
+            *bytes = value(cell).to_le_bytes();
+        }
+        grid.update(block[..chunk.len()].as_flattened());
+    }
 }
 
 fn snapshot_layers<'a>(levels: impl IntoIterator<Item = (&'a Value, &'a [WorldLayer])>) -> Value {
@@ -77,15 +102,11 @@ fn snapshot_layers<'a>(levels: impl IntoIterator<Item = (&'a Value, &'a [WorldLa
             if let Some(buffer) = packed.get(index) {
                 if !buffer.cells.is_empty() {
                     grid.update(layer["iid"].as_str().unwrap_or_default());
-                    for &cell in &buffer.cells {
-                        grid.update(i64::from(cell).to_le_bytes());
-                    }
+                    hash_cells(&mut grid, &buffer.cells, |&cell| i64::from(cell));
                 }
             } else if let Some(cells) = layer["intGridCsv"].as_array().filter(|v| !v.is_empty()) {
                 grid.update(layer["iid"].as_str().unwrap_or_default());
-                for cell in cells {
-                    grid.update(cell.as_i64().unwrap_or_default().to_le_bytes());
-                }
+                hash_cells(&mut grid, cells, |cell| cell.as_i64().unwrap_or_default());
             }
             for actor in layer["entityInstances"].as_array().into_iter().flatten() {
                 let Some(iid) = actor["iid"].as_str() else {
@@ -213,17 +234,13 @@ struct Report {
 }
 
 fn read_report(path: &Path) -> io::Result<Vec<Issue>> {
-    let metadata = path.symlink_metadata().map_err(|error| {
+    let mut report: Report = read_client_json(path, MAX_BYTES).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             io::Error::new(error.kind(), "The checker did not write a report")
         } else {
             error
         }
     })?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
-        return Err(io::Error::other("Invalid or oversized report"));
-    }
-    let mut report: Report = serde_json::from_slice(&std::fs::read(path)?)?;
     if report.version != 1
         || report.issues.len() + report.impacts.len() > 4096
         || report
@@ -778,6 +795,21 @@ mod tests {
     }
 
     #[test]
+    fn grid_blocks_preserve_signed_cells_and_partial_tails() {
+        use sha2::{Digest, Sha256};
+        let cells: Vec<i32> = (-129..=129).collect();
+        for len in [0, 1, 127, 128, 129, 256, cells.len()] {
+            let mut actual = Sha256::new();
+            hash_cells(&mut actual, &cells[..len], |&v| i64::from(v));
+            let mut expected = Sha256::new();
+            for &cell in &cells[..len] {
+                expected.update(i64::from(cell).to_le_bytes());
+            }
+            assert_eq!(actual.finalize(), expected.finalize(), "{len} cells");
+        }
+    }
+
+    #[test]
     fn external_validation_snapshot_sees_authored_cells_without_warming_levels() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("map.ldtk");
@@ -844,7 +876,9 @@ mod tests {
     fn impact_tracks_authored_art_without_copying_tiles_or_render_caches() {
         let level = serde_json::json!({
             "iid":"l","identifier":"Camp","bgRelPath":"../art/backgrounds/camp.png",
+            "bgColor":null,"bgPos":"Cover","bgPivotX":0.5,"bgPivotY":0.5,
             "layerInstances":[{"iid":"layer","__type":"Tiles","__identifier":"Decorations",
+                "pxOffsetX":0,"pxOffsetY":0,
                 "__opacity":1,"__tilesetDefUid":3,"overrideTilesetUid":null,
                 "gridTiles":[{"px":[0,24],"f":0,"t":3,"a":1,"d":[0]}]}]
         });
@@ -853,6 +887,12 @@ mod tests {
         assert!(!before.to_string().contains("gridTiles"));
         for (pointer, value) in [
             ("/bgRelPath", Value::Null),
+            ("/bgColor", "#2b3540".into()),
+            ("/bgPos", "Contain".into()),
+            ("/bgPivotX", 0.25.into()),
+            ("/bgPivotY", 0.75.into()),
+            ("/layerInstances/0/pxOffsetX", 16.into()),
+            ("/layerInstances/0/pxOffsetY", (-4).into()),
             ("/layerInstances/0/__opacity", 0.5.into()),
             ("/layerInstances/0/overrideTilesetUid", 9.into()),
             ("/layerInstances/0/gridTiles/0/px/0", 24.into()),
@@ -868,6 +908,7 @@ mod tests {
             assert_eq!(before["l"]["grid"], after["l"]["grid"]);
         }
         let mut cached = level;
+        cached["__bgPos"] = serde_json::json!({"topLeftPx":[16,0]});
         cached["layerInstances"][0]["gridTiles"][0]["d"] = serde_json::json!([99]);
         cached["layerInstances"][0]["autoLayerTiles"] = serde_json::json!([{"t":1}]);
         assert_eq!(before, snapshot([&cached]));

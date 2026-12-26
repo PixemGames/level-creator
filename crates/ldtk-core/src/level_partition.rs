@@ -67,22 +67,34 @@ fn grid(layer: &Value) -> Result<i64> {
         }
     })
 }
-fn offset(layer: &Value) -> [i64; 2] {
-    ["__pxTotalOffsetX", "__pxTotalOffsetY"].map(|k| layer[k].as_i64().unwrap_or_default())
+fn offset_component(layer: &Value, key: &str) -> Result<i64> {
+    match &layer[key] {
+        Value::Null => Ok(0),
+        value => integer(value),
+    }
+}
+fn offset(layer: &Value) -> Result<[i64; 2]> {
+    Ok([
+        offset_component(layer, "__pxTotalOffsetX")?,
+        offset_component(layer, "__pxTotalOffsetY")?,
+    ])
 }
 fn actor_rect(e: &Value, ofs: [i64; 2]) -> Result<[f64; 4]> {
     let w = integer(&e["width"])? as f64;
     let h = integer(&e["height"])? as f64;
+    if w <= 0. || h <= 0. {
+        return Err(invalid("Invalid entity size"));
+    }
     let x = (integer(&e["px"][0])? + ofs[0]) as f64 - w * e["__pivot"][0].as_f64().unwrap_or(0.);
     let y = (integer(&e["px"][1])? + ofs[1]) as f64 - h * e["__pivot"][1].as_f64().unwrap_or(0.);
     Ok([x, y, w, h])
 }
-fn points(field: &Value) -> &[Value] {
+fn points(field: &Value) -> Result<&[Value]> {
     let v = &field["__value"];
     match field["__type"].as_str() {
-        Some("Point") if !v.is_null() => std::slice::from_ref(v),
-        Some("Array<Point>") => v.as_array().map_or(&[], Vec::as_slice),
-        _ => &[],
+        Some("Point") if !v.is_null() => Ok(std::slice::from_ref(v)),
+        Some("Array<Point>") if !v.is_null() => array(v),
+        _ => Ok(&[]),
     }
 }
 fn coords(p: &Value) -> Result<[i64; 2]> {
@@ -125,24 +137,24 @@ impl Project {
                 continue;
             }
             let g = grid(l)?;
-            let ofs = offset(l);
+            let ofs = offset(l)?;
             for e in array(&l["entityInstances"])? {
                 let r = actor_rect(e, ofs)?;
                 let crosses = r[axis] < at as f64 && r[axis] + r[axis + 2] > at as f64;
                 let far = r[axis] >= at as f64;
                 let mut path = vec![];
                 for f in array(&e["fieldInstances"])? {
-                    let mut route = vec![];
+                    let start = path.len();
                     let mut blocked = false;
-                    for p in points(f).iter().filter(|p| !p.is_null()) {
+                    for p in points(f)?.iter().filter(|p| !p.is_null()) {
                         let xy = coords(p)?;
                         let center: [f64; 2] =
                             std::array::from_fn(|i| (xy[i] * g + ofs[i]) as f64 + g as f64 * 0.5);
                         blocked |= (center[axis] >= at as f64) != far;
-                        route.push(center.map(|v| v as f32));
+                        path.push(center.map(|v| v as f32));
                     }
-                    if blocked {
-                        path.extend(route);
+                    if !blocked {
+                        path.truncate(start);
                     }
                 }
                 if crosses || !path.is_empty() {
@@ -163,18 +175,21 @@ impl Project {
                     continue;
                 }
                 let g = grid(layer)?;
-                let offset = layer[["pxOffsetX", "pxOffsetY"][axis]]
-                    .as_i64()
-                    .unwrap_or(0);
+                let offset = offset_component(layer, ["pxOffsetX", "pxOffsetY"][axis])?;
                 if (at - offset) % g == 0 {
                     continue;
                 }
-                let source = self.level(key).ok_or_else(|| invalid("Level not loaded"))?;
-                let full = &source["layerInstances"][index];
-                if !array(&full["gridTiles"])?.is_empty()
-                    || (layer["__type"] == "IntGrid"
-                        && array(&full["intGridCsv"])?.iter().any(|v| *v != 0))
+                let painted = if let Some(packed) =
+                    self.world_layers(key).and_then(|ls| ls.get(index))
                 {
+                    !packed.manual.is_empty()
+                        || (layer["__type"] == "IntGrid" && packed.cells.iter().any(|&v| v != 0))
+                } else {
+                    !array(&layer["gridTiles"])?.is_empty()
+                        || (layer["__type"] == "IntGrid"
+                            && array(&layer["intGridCsv"])?.iter().any(|v| *v != 0))
+                };
+                if painted {
                     if offset != 0 {
                         return Err(invalid("Painted grids are not aligned"));
                     }
@@ -351,7 +366,7 @@ fn translate_field(
     }
     let mut values = vec![];
     let mut wrappers = vec![];
-    for (i, p) in points(f).iter().enumerate() {
+    for (i, p) in points(f)?.iter().enumerate() {
         if p.is_null() {
             values.push(Value::Null);
             wrappers.push(Value::Null);
@@ -371,7 +386,11 @@ fn translate_field(
         if wrapper.is_null() {
             wrapper = json!({"id":"V_String","params":[""]});
         }
-        wrapper["params"][0] = json!(format!("{},{}", xy[0], xy[1]));
+        let coordinate = wrapper
+            .get_mut("params")
+            .and_then(|v| v.get_mut(0))
+            .ok_or_else(|| invalid("Invalid point editor value"))?;
+        *coordinate = json!(format!("{},{}", xy[0], xy[1]));
         values.push(json!({"cx":xy[0],"cy":xy[1]}));
         wrappers.push(wrapper);
     }
@@ -481,17 +500,17 @@ fn compose(
                 .into_iter()
                 .enumerate()
                 {
-                    let old = painted[key].as_i64().unwrap_or(0);
+                    let old = offset_component(painted, key)?;
                     let shift = start[axis] - area.start[axis];
                     let new = if shift == 0 { old } else { (old + shift) % g };
                     dst[key] = json!(new);
-                    dst[total] = json!(offset(painted)[axis] + new - old);
+                    dst[total] = json!(offset(painted)?[axis] + new - old);
                 }
                 break;
             }
         }
-        let width = layer_cell_extent(size[0], dst["pxOffsetX"].as_i64().unwrap_or(0), g);
-        let height = layer_cell_extent(size[1], dst["pxOffsetY"].as_i64().unwrap_or(0), g);
+        let width = layer_cell_extent(size[0], offset_component(&dst, "pxOffsetX")?, g);
+        let height = layer_cell_extent(size[1], offset_component(&dst, "pxOffsetY")?, g);
         let count = width
             .checked_mul(height)
             .filter(|n| *n <= MAX_LAYER_CELLS)
@@ -516,8 +535,8 @@ fn compose(
             if ls.len() != layers.len() || src["__type"] != base["__type"] || grid(src)? != g {
                 return Err(invalid("Incompatible layers"));
             }
-            let ofs = offset(src);
-            let target_ofs = offset(&dst);
+            let ofs = offset(src)?;
+            let target_ofs = offset(&dst)?;
             let delta: [i64; 2] = std::array::from_fn(|i| {
                 src_bounds.start[i] - area.start[i] + ofs[i] - target_ofs[i]
             });
@@ -526,7 +545,8 @@ fn compose(
             if base["__type"] == "IntGrid" {
                 let csv = array(&src["intGridCsv"])?;
                 let ow = integer(&src["__cWid"])?;
-                if ow < 0 || ow * integer(&src["__cHei"])? != csv.len() as i64 {
+                let oh = integer(&src["__cHei"])?;
+                if ow < 0 || oh < 0 || ow * oh != csv.len() as i64 {
                     return Err(invalid("Incomplete layer data"));
                 }
                 if !aligned && csv.iter().any(|v| *v != 0) {
