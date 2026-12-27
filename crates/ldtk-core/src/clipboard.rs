@@ -86,9 +86,9 @@ impl ClipboardData {
         Ok(Self { kind, value })
     }
 }
-fn unique_name(base: &str, list: &[Value], style: &str) -> String {
+fn unique_name<'a>(base: &str, list: impl IntoIterator<Item = &'a Value>, style: &str) -> String {
     let occupied = list
-        .iter()
+        .into_iter()
         .filter_map(|d| d["identifier"].as_str())
         .map(str::to_owned)
         .collect();
@@ -300,34 +300,30 @@ impl Project {
                 None
             };
             validate_dependencies(p, &copy)?;
-            let defs = p.json["defs"][kind]
-                .as_array()
-                .ok_or_else(|| invalid("definition list missing"))?;
-            let mut names = defs.clone();
-            if kind == "enums" {
-                names.extend(
-                    p.json["defs"]["externalEnums"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
+            if !p.json["defs"][kind].is_array() {
+                return Err(invalid("definition list missing"));
             }
             let name = unique_name(
                 data.value["identifier"].as_str().unwrap_or("Copy"),
-                &names,
+                p.definition_name_scope(kind),
                 p.json["identifierStyle"].as_str().unwrap_or("Capitalize"),
             );
             let uid = if kind == "layers" {
+                let mut grid = copy["gridSize"]
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| invalid("invalid clipboard layer grid"))?;
+                if copy["type"] == "AutoLayer" && !copy["autoSourceLayerDefUid"].is_null() {
+                    grid = p.auto_source_grid(&copy["autoSourceLayerDefUid"])?;
+                    copy["gridSize"] = json!(grid);
+                }
                 p.add_layer(
                     &name,
                     copy["type"]
                         .as_str()
                         .ok_or_else(|| invalid("clipboard layer type missing"))?,
-                    copy["gridSize"]
-                        .as_i64()
-                        .and_then(|n| i32::try_from(n).ok())
-                        .ok_or_else(|| invalid("clipboard layer grid missing"))?,
+                    grid,
                 )?
             } else {
                 alloc_uid(p)?
@@ -388,7 +384,7 @@ impl Project {
                     p.set_tile_animation(&animation)?;
                 }
             }
-            p.refresh_auto_and_derived()?;
+            p.finish_definition_copy(kind, uid)?;
             Ok(uid)
         })
     }

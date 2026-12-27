@@ -156,7 +156,7 @@ impl EditorApp {
         let (Some(project), Some(key)) = (&self.project, self.selected) else {
             return false;
         };
-        let Some(layer) = project.layer(key, self.layer) else {
+        let Some(layer) = project.layer_summary(key, self.layer) else {
             return false;
         };
         if self.entity_index.is_none()

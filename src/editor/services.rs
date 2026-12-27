@@ -414,7 +414,7 @@ impl EditorApp {
                     {
                         let uid = self
                             .selected
-                            .and_then(|k| project.level(k))
+                            .and_then(|k| project.level_summary(k))
                             .and_then(|l| l["uid"].as_i64())
                             .unwrap_or(0);
                         self.settings
@@ -787,7 +787,7 @@ impl EditorApp {
                 let path = project.path.as_ref().expect("renamed project path");
                 let uid = self
                     .selected
-                    .and_then(|key| project.level(key))
+                    .and_then(|key| project.level_summary(key))
                     .and_then(|level| level["uid"].as_i64())
                     .unwrap_or(0);
                 self.settings.remember_project(path, uid, old.as_deref());
@@ -892,7 +892,7 @@ impl EditorApp {
         if let (Some(project), Some(key)) = (&self.project, self.selected)
             && let (Some(path), Some(uid)) = (
                 &project.path,
-                project.level(key).and_then(|l| l["uid"].as_i64()),
+                project.level_summary(key).and_then(|l| l["uid"].as_i64()),
             )
             && (self.settings.value["lastProject"]["filePath"].as_str() != path.to_str()
                 || self.settings.value["lastProject"]["levelUid"].as_i64() != Some(uid))

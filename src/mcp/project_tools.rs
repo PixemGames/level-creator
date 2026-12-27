@@ -254,7 +254,7 @@ impl Session {
             return Err(format!("World IID not found: {iid}"));
         }
         let levels = worlds
-            .flat_map(|(index, _)| self.project.levels_in_world(index))
+            .flat_map(|(index, _)| self.project.level_summaries_in_world(index))
             .map(|(key, level)| self.level_summary(key, level))
             .collect();
         Ok(ToolPayload::Levels { levels })
@@ -274,7 +274,7 @@ impl Session {
 
     fn get_level(&mut self, iid: &str) -> Result<ToolPayload<'_>, String> {
         let key = self.level_key(iid)?;
-        let level = self.project.level(key).expect("indexed level");
+        let level = self.project.level_summary(key).expect("indexed level");
         let layers = items(&level["layerInstances"])
             .map(|layer| LayerSummary {
                 iid: &layer["iid"],
@@ -304,7 +304,7 @@ impl Session {
                     })
                     .unwrap_or_default();
                 self.project
-                    .iter_levels_from(start)
+                    .iter_level_summaries_from(start)
                     .filter_map(|(key, level)| Some((level["iid"].as_str()?, key)))
             })
             .ok_or_else(|| format!("Level IID not found: {iid}"))
@@ -312,7 +312,7 @@ impl Session {
 
     fn layer_key(&mut self, args: &Arguments) -> Result<(LevelKey, usize), String> {
         let key = self.level_key(args["level_iid"].as_str().unwrap())?;
-        let level = self.project.level(key).expect("indexed level");
+        let level = self.project.level_summary(key).expect("indexed level");
         let iid = args["layer_iid"].as_str().unwrap();
         let index = items(&level["layerInstances"])
             .position(|layer| layer["iid"] == iid)
@@ -325,7 +325,7 @@ impl Session {
             .entity_index
             .entity(&self.project, iid)
             .ok_or_else(|| format!("Entity IID not found: {iid}"))?;
-        let level = self.project.level(key).expect("indexed level");
+        let level = self.project.level_summary(key).expect("indexed level");
         let layer = &level["layerInstances"][layer_index];
         Ok(ToolPayload::Entity {
             entity: &layer["entityInstances"][entity_index],
@@ -343,7 +343,10 @@ impl Session {
 
     fn get_int_grid_region(&mut self, args: &Arguments) -> Result<ToolPayload<'_>, String> {
         let (key, index) = self.layer_key(args)?;
-        let layer = self.project.layer(key, index).expect("resolved layer");
+        let layer = self
+            .project
+            .layer_summary(key, index)
+            .expect("resolved layer");
         if layer["__type"] != "IntGrid" {
             return Err("Reading an IntGrid region requires an IntGrid layer.".into());
         }
@@ -365,21 +368,18 @@ impl Session {
         let [Ok(columns), Ok(rows)] = bounds.map(usize::try_from) else {
             return Err("Invalid IntGrid layer dimensions.".into());
         };
-        let csv = layer["intGridCsv"]
-            .as_array()
+        let csv = self
+            .project
+            .int_grid_values(key, index)
             .ok_or("intGridCsv must be an array.")?;
         if columns.checked_mul(rows) != Some(csv.len()) {
             return Err("IntGrid cell count does not match layer dimensions.".into());
         }
         let mut values = Vec::with_capacity(count as usize);
-        let slice = x as usize..x as usize + width as usize;
-        for row in csv
-            .chunks_exact(columns)
-            .skip(y as usize)
-            .take(height as usize)
-        {
-            for cell in &row[slice.clone()] {
-                values.push(cell.as_i64().ok_or("Invalid IntGrid cell value.")?);
+        for row in y as usize..y as usize + height as usize {
+            let start = row * columns + x as usize;
+            for cell in csv.clone().skip(start).take(width as usize) {
+                values.push(cell.ok_or("Invalid IntGrid cell value.")?);
             }
         }
         Ok(ToolPayload::IntGridRegion {
@@ -441,7 +441,10 @@ impl Session {
         ) {
             return self.edit_cells(name, key, index, args);
         }
-        let layer = self.project.layer(key, index).expect("resolved layer");
+        let layer = self
+            .project
+            .layer_summary(key, index)
+            .expect("resolved layer");
         let coordinates = || (integer(args, "x"), integer(args, "y"));
         let mut placed_iid = None;
         let mut size = None;
@@ -466,12 +469,15 @@ impl Session {
             }
             "add_entity" => {
                 let (x, y) = coordinates();
-                let level = self.project.level(key).expect("resolved level");
+                let level = self.project.level_summary(key).expect("resolved level");
                 in_bounds(dimensions(level, ["pxWid", "pxHei"]), x, y)?;
                 let position = layer_local_position(layer, x, y)?;
                 let changed = place_entity(&mut self.project, key, index, args, [x, y], position);
                 if matches!(changed, Ok(true)) {
-                    let updated = self.project.layer(key, index).expect("resolved layer");
+                    let updated = self
+                        .project
+                        .layer_summary(key, index)
+                        .expect("resolved layer");
                     let placed = items(&updated["entityInstances"])
                         .next_back()
                         .expect("placed entity");
@@ -518,7 +524,10 @@ impl Session {
                                 integer(args, "height"),
                             )
                             .map(|()| {
-                                let layer = self.project.layer(key, index).expect("resolved layer");
+                                let layer = self
+                                    .project
+                                    .layer_summary(key, index)
+                                    .expect("resolved layer");
                                 let actual = dimensions(
                                     &layer["entityInstances"][entity_index],
                                     ["width", "height"],
@@ -529,7 +538,7 @@ impl Session {
                     }
                     _ => {
                         let (x, y) = coordinates();
-                        let level = self.project.level(key).expect("resolved level");
+                        let level = self.project.level_summary(key).expect("resolved level");
                         in_bounds(dimensions(level, ["pxWid", "pxHei"]), x, y)?;
                         let [local_x, local_y] = layer_local_position(layer, x, y)?;
                         if entity["px"] == json!([local_x, local_y]) {
@@ -570,7 +579,7 @@ impl Session {
     ) -> ToolResult {
         let layer = self
             .project
-            .layer(key, layer_index)
+            .layer_summary(key, layer_index)
             .expect("resolved layer");
         let bounds = dimensions(layer, ["__cWid", "__cHei"]);
         let cells = items(&args["cells"]).enumerate().map(|(index, cell)| {
@@ -691,7 +700,7 @@ fn place_entity(
         if !place(p)? {
             return Ok(false);
         }
-        let layer = p.layer(key, index).expect("resolved layer");
+        let layer = p.layer_summary(key, index).expect("resolved layer");
         let entities = layer["entityInstances"].as_array().expect("placed entity");
         let last = entities.len() - 1;
         let iid = entities[last]["iid"]
@@ -742,6 +751,118 @@ fn in_bounds([width, height]: [i64; 2], x: i32, y: i32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_region_reads_only_selected_cells_in_packed_and_edited_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.ldtk");
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 32).unwrap();
+        let key = p.level_keys()[0];
+        p.paint_int_grid(key, 0, 3, 2, 1).unwrap();
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let args = json!({
+            "level_iid":p.level(key).unwrap()["iid"], "layer_iid":p.layer(key, 0).unwrap()["iid"],
+            "x":2,"y":1,"width":2,"height":2
+        });
+        let mut session = Session::open(path).unwrap();
+        let read = |s: &mut Session| {
+            serde_json::to_value(s.get_int_grid_region(args.as_object().unwrap()).unwrap()).unwrap()
+        };
+        assert_eq!(read(&mut session)["values"], json!([0, 0, 0, 1]));
+        assert_eq!(session.project.external_levels.release_unused(), 0);
+        assert_eq!(session.project.external_levels.release_unused(), 0);
+        session.project.paint_int_grid(key, 0, 2, 1, 1).unwrap();
+        assert_eq!(read(&mut session)["values"], json!([1, 0, 0, 1]));
+    }
+
+    #[test]
+    fn validation_reports_fields_on_the_actual_owner_even_with_duplicate_iids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.ldtk");
+        let mut p = Project::new();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        let field = p
+            .add_field_definition(Some(actor), "Target", "Point", false)
+            .unwrap();
+        p.update_field_definition(field, &json!({"canBeNull":false}))
+            .unwrap();
+        let key = p.level_keys()[0];
+        p.add_entity(key, 0, actor, 16, 16).unwrap();
+        p.save(&path).unwrap();
+        let mut session = Session::open(path).unwrap();
+        let instances = session.project.layer_mut(key, 0).unwrap()["entityInstances"]
+            .as_array_mut()
+            .unwrap();
+        let mut duplicate = instances[0].clone();
+        instances[0]["fieldInstances"][0]["__value"] = json!({"cx":1,"cy":1});
+        duplicate["fieldInstances"][0]["__value"] = Value::Null;
+        instances.push(duplicate);
+        let report = session.validate(&Map::new()).unwrap();
+        let issues = report["issues"].as_array().unwrap();
+        assert!(issues.iter().any(|issue| issue["code"] == "invalid_iid"));
+        assert!(
+            issues.iter().any(|issue| issue["code"] == "field_value"
+                && issue["message"] == "Target: Value required"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn metadata_queries_and_conversion_leave_external_tiles_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.ldtk");
+        let mut p = Project::new();
+        p.add_layer("Solid", "IntGrid", 16).unwrap();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let miner = p.add_entity_def("Miner", 16, 16).unwrap();
+        let worker = p.add_entity_def("Worker", 16, 16).unwrap();
+        p.add_level(None, "Second", 256, 256).unwrap();
+        let key = p.level_keys()[1];
+        p.paint_int_grid(key, 1, 1, 0, 1).unwrap();
+        p.add_entity(key, 0, miner, 16, 16).unwrap();
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let level = p.level(key).unwrap();
+        let layer = &level["layerInstances"][0];
+        let args = json!({
+            "level_iid":level["iid"], "layer_iid":layer["iid"],
+            "entity_iid":layer["entityInstances"][0]["iid"], "def_uid":worker
+        });
+        let args = args.as_object().unwrap();
+        let mut session = Session::open(path.clone()).unwrap();
+        for name in [
+            "list_levels",
+            "get_level",
+            "get_entity",
+            "validate_project",
+            "convert_entity",
+        ] {
+            session.execute(name, args).unwrap();
+            for k in session.project.level_keys() {
+                assert!(
+                    session.project.world_layers(k).is_some(),
+                    "{name} unpacked {k:?}"
+                );
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    session.project.external_levels.release_unused(),
+                    0,
+                    "{name}"
+                );
+            }
+        }
+        session.save().unwrap();
+        let reopened = Project::load(&path).unwrap();
+        let layers = &reopened.level(key).unwrap()["layerInstances"];
+        let entity = &layers[0]["entityInstances"][0];
+        assert_eq!(entity["iid"], args["entity_iid"]);
+        assert_eq!(entity["__identifier"], "Worker");
+        assert_eq!(layers[1]["intGridCsv"][1], 1);
+    }
 
     #[test]
     fn single_level_queries_only_index_through_the_requested_document() {

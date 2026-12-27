@@ -165,7 +165,7 @@ fn apply(p: &mut Project, name: &str, args: &Arguments) -> Result<(&'static str,
             if !loss
                 && (p.iter_entities().any(|e| populated(e.entity))
                     || p.iter_level_keys()
-                        .filter_map(|k| p.level(k))
+                        .filter_map(|k| p.level_summary(k))
                         .any(populated)
                     || items(&p.json["defs"]["layers"]).any(|l| l["biomeFieldUid"] == uid))
             {

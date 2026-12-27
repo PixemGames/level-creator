@@ -77,6 +77,20 @@ impl Project {
             })
     }
 
+    /// Resume a metadata scan without decoding the tile buffers of skipped levels.
+    pub fn iter_level_summaries_from(
+        &self,
+        start: LevelKey,
+    ) -> impl Iterator<Item = (LevelKey, &Value)> {
+        self.world_indices()
+            .skip(start.world.map_or(0, |i| i.saturating_add(1)))
+            .flat_map(move |world| {
+                self.level_keys_in_world(world)
+                    .skip(if world == start.world { start.level } else { 0 })
+            })
+            .filter_map(move |key| Some((key, self.level_summary(key)?)))
+    }
+
     fn levels_in_world_from(
         &self,
         world: Option<usize>,
@@ -123,11 +137,15 @@ impl Project {
         })
     }
 
-    pub fn level_by_iid(&self, iid: &str) -> Option<(LevelKey, &Value)> {
-        let key = self.iter_level_keys().find(|key| {
+    pub(crate) fn level_key_by_iid(&self, iid: &str) -> Option<LevelKey> {
+        self.iter_level_keys().find(|key| {
             self.level_summary(*key)
                 .is_some_and(|level| level["iid"] == iid)
-        })?;
+        })
+    }
+
+    pub fn level_by_iid(&self, iid: &str) -> Option<(LevelKey, &Value)> {
+        let key = self.level_key_by_iid(iid)?;
         Some((key, self.level(key)?))
     }
 
@@ -150,13 +168,7 @@ impl Project {
         let (start, start_layer, start_entity) = previous
             .map(|(key, layer, entity)| (key, layer, entity.saturating_add(1)))
             .unwrap_or_default();
-        self.world_indices()
-            .skip(start.world.map_or(0, |i| i.saturating_add(1)))
-            .flat_map(move |world| {
-                self.level_keys_in_world(world)
-                    .skip(if world == start.world { start.level } else { 0 })
-            })
-            .filter_map(move |key| Some((key, self.level_summary(key)?)))
+        self.iter_level_summaries_from(start)
             .flat_map(move |(level, document)| {
                 document["layerInstances"]
                     .as_array()
@@ -265,9 +277,27 @@ impl Project {
             .get_mut(layer)
     }
     // Entity-only edits must not decode or replace the layer's tile buffers.
-    pub(crate) fn layer_summary(&self, key: LevelKey, layer: usize) -> Option<&Value> {
+    /// Layer metadata and entities. Use `layer` when reading tile buffers.
+    pub fn layer_summary(&self, key: LevelKey, layer: usize) -> Option<&Value> {
         self.level_summary(key)?.get("layerInstances")?.get(layer)
     }
+
+    /// Read IntGrid cells in row order without decoding a packed level.
+    /// Invalid JSON values retain their position as None, even in partial reads.
+    pub fn int_grid_values(
+        &self,
+        key: LevelKey,
+        layer: usize,
+    ) -> Option<impl ExactSizeIterator<Item = Option<i64>> + Clone> {
+        let csv = self.layer_summary(key, layer)?["intGridCsv"].as_array()?;
+        let packed = self.world_layers(key).and_then(|layers| layers.get(layer));
+        let count = packed.map_or(csv.len(), |data| data.cells.len());
+        Some((0..count).map(move |index| match packed {
+            Some(data) => Some(i64::from(data.cells[index])),
+            None => csv[index].as_i64(),
+        }))
+    }
+
     pub(crate) fn layer_summary_mut(&mut self, key: LevelKey, layer: usize) -> Option<&mut Value> {
         self.level_summary_mut(key)?
             .get_mut("layerInstances")?

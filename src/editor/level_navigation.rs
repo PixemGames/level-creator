@@ -39,7 +39,12 @@ impl EditorApp {
         if self.defer_ui_action(&ctx, ui_commit::DeferredUiAction::Navigate { key, fit }) {
             return;
         }
-        if self.project.as_ref().and_then(|p| p.level(key)).is_none() {
+        if self
+            .project
+            .as_ref()
+            .and_then(|p| p.level_summary(key))
+            .is_none()
+        {
             return;
         }
         self.finish_gesture();
@@ -50,7 +55,7 @@ impl EditorApp {
         self.world_hover = None;
         let layer_uid = self
             .selected
-            .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
+            .and_then(|key| self.project.as_ref()?.layer_summary(key, self.layer))
             .map(|l| l["layerDefUid"].clone());
         if self.selected != Some(key) && self.panel == Some(Panel::Level) {
             self.panel = None;
@@ -62,7 +67,7 @@ impl EditorApp {
         self.selected = Some(key);
         self.active_world = key.world;
         self.update_reference_world_preview(key);
-        let level = self.project.as_ref().unwrap().level(key).unwrap();
+        let level = self.project.as_ref().unwrap().level_summary(key).unwrap();
         self.layer = layer_uid
             .and_then(|uid| {
                 level["layerInstances"]
@@ -163,7 +168,7 @@ impl EditorApp {
                     .enter_world(canvas::bounds(project, key, true), one_level);
             } else {
                 self.world_depth = project
-                    .level(key)
+                    .level_summary(key)
                     .and_then(|level| level["worldDepth"].as_i64())
                     .unwrap_or(0);
                 self.animate_camera_fit();
@@ -174,7 +179,7 @@ impl EditorApp {
     pub(in crate::app) fn select_layer_definition(&mut self, uid: Option<i64>) {
         self.definition_uid = uid;
         let index = uid.and_then(|uid| {
-            let level = self.project.as_ref()?.level(self.selected?)?;
+            let level = self.project.as_ref()?.level_summary(self.selected?)?;
             level["layerInstances"]
                 .as_array()?
                 .iter()
@@ -244,7 +249,7 @@ impl EditorApp {
             if panel == Some(Panel::Layers) {
                 self.definition_uid = self
                     .selected
-                    .and_then(|key| self.project.as_ref()?.layer(key, self.layer))
+                    .and_then(|key| self.project.as_ref()?.layer_summary(key, self.layer))
                     .and_then(|layer| layer["layerDefUid"].as_i64());
             }
         }
@@ -324,6 +329,142 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn external_world() -> (EditorApp, LevelKey) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.ldtk");
+        let mut project = Project::new();
+        project.add_layer("Ground", "IntGrid", 16).unwrap();
+        project.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = project.add_entity_def("Actor", 16, 16).unwrap();
+        project.add_level(None, "Cave", 256, 256).unwrap();
+        let keys = project.level_keys();
+        project.move_level(keys[0], 0, 0, -1).unwrap();
+        let cave = keys[1];
+        project.move_level(cave, 0, 512, 2).unwrap();
+        project.paint_int_grid(cave, 1, 1, 1, 1).unwrap();
+        project.add_entity(cave, 0, actor, 16, 16).unwrap();
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let mut app = EditorApp::empty();
+        app.settings.value["openLastProject"] = json!(true);
+        app.set_project(Project::load(&path).unwrap());
+        app.world = true;
+        (app, cave)
+    }
+
+    fn assert_tiles_packed(app: &mut EditorApp) {
+        let p = app.project.as_mut().unwrap();
+        assert!(p.iter_level_keys().all(|key| p.world_layers(key).is_some()));
+        assert_eq!(
+            p.external_levels.release_unused() + p.external_levels.release_unused(),
+            0
+        );
+    }
+
+    #[test]
+    fn packed_world_layer_queries_keep_visibility_and_lock_checks_lightweight() {
+        let (mut app, cave) = external_world();
+        let first = app.selected.unwrap();
+        let project = app.project.as_ref().unwrap();
+        let ground = project.layer_summary(first, 1).unwrap()["layerDefUid"]
+            .as_i64()
+            .unwrap();
+        let lock = project.layer_summary(cave, 1).unwrap()["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        app.details = true;
+        app.locked_layers.insert(lock);
+        assert!(app.layer_editable(first, 1));
+        assert!(!app.layer_editable(cave, 1));
+        app.hidden.insert(ground);
+        assert!(!app.canvas_layer_visible(first, 1));
+        assert!(!app.layer_visible(cave, 1));
+        assert_tiles_packed(&mut app);
+    }
+
+    #[test]
+    fn packed_world_layer_switch_and_settings_use_only_metadata() {
+        let (mut app, cave) = external_world();
+        app.navigate_level(cave, false);
+        app.layer = 0;
+        app.switch_layer(1);
+        assert_eq!(app.layer, 1);
+        app.show_panel(Some(Panel::Layers));
+        let uid = app
+            .project
+            .as_ref()
+            .unwrap()
+            .layer_summary(cave, 1)
+            .unwrap()["layerDefUid"]
+            .as_i64();
+        assert_eq!(app.definition_uid, uid);
+        assert_tiles_packed(&mut app);
+    }
+
+    #[test]
+    fn packed_world_depth_selector_reads_only_depths() {
+        let (mut app, _) = external_world();
+        assert_eq!(app.world_depth_bounds(), Some((-1, 2)));
+        assert_tiles_packed(&mut app);
+    }
+
+    #[test]
+    fn packed_world_navigation_keeps_layer_palette_and_last_level() {
+        let (mut app, cave) = external_world();
+        app.layer = 1;
+        app.int_value = 999;
+        app.navigate_level(cave, false);
+        assert_eq!(app.selected, Some(cave));
+        assert_eq!((app.world_depth, app.layer, app.int_value), (2, 1, 1));
+        assert_eq!(
+            app.settings.value["lastProject"]["levelUid"],
+            app.project.as_ref().unwrap().level_summary(cave).unwrap()["uid"]
+        );
+        assert_tiles_packed(&mut app);
+    }
+
+    #[test]
+    fn packed_world_error_scan_finds_invalid_tag_without_opening_level() {
+        let (mut app, cave) = external_world();
+        let project = app.project.as_mut().unwrap();
+        project.json["defs"]["layers"][0]["requiredTags"] = json!(["Enemy"]);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert_eq!(
+                bleep::level_entity_error(ctx, project, cave).as_deref(),
+                Some("Incorrect tag: Actor")
+            );
+        });
+        assert_tiles_packed(&mut app);
+    }
+
+    #[test]
+    fn packed_world_reference_card_leaves_both_levels_packed() {
+        let (mut app, cave) = external_world();
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let project = app.project.as_ref().unwrap();
+                let found = project.iter_entities().next().unwrap();
+                assert_eq!(found.level, cave);
+                let iid = found.entity["iid"].as_str().unwrap();
+                let response = field_tools::reference_card(
+                    ui,
+                    project,
+                    &mut app.assets,
+                    app.selected.unwrap(),
+                    found,
+                    180.,
+                    field_tools::ReferenceCard::Incoming,
+                );
+                app.hover_entity_reference(&response, iid);
+            });
+        });
+        assert_tiles_packed(&mut app);
+    }
 
     fn frame(app: &mut EditorApp, ctx: &egui::Context, events: Vec<egui::Event>) {
         frame_at(app, ctx, None, events);

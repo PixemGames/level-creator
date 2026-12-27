@@ -87,7 +87,7 @@ fn layer_geometry(
     let origin = canvas::layer_to_world(project, key, layer, view, [0., 0.]);
     let unit = canvas::layer_to_world(project, key, layer, view, [1., 0.]);
     let scale = unit[0] - origin[0];
-    let li = project.layer(key, layer).unwrap();
+    let li = project.layer_summary(key, layer).unwrap();
     // Editing coordinates scale the layer offset. LevelRender's pxParallax adds it raw.
     let origin = std::array::from_fn(|axis| {
         round(
@@ -135,7 +135,7 @@ fn entity_bleep(
 fn identity(project: &Project, key: LevelKey) -> Option<(String, String)> {
     Some((
         project.json["iid"].as_str()?.to_owned(),
-        project.level(key)?["iid"].as_str()?.to_owned(),
+        project.level_summary(key)?["iid"].as_str()?.to_owned(),
     ))
 }
 fn enqueue(ctx: &egui::Context, project: &Project, key: LevelKey, mut bleep: Bleep) {
@@ -219,7 +219,7 @@ fn advance_error_scan(
 ) -> bool {
     let started = Instant::now();
     let Some(layers) = project
-        .level(key)
+        .level_summary(key)
         .and_then(|level| level["layerInstances"].as_array())
     else {
         return true;
@@ -484,7 +484,7 @@ impl EditorApp {
             return;
         };
         let owner = project
-            .level(key)
+            .level_summary(key)
             .and_then(|level| level["layerInstances"].as_array())
             .and_then(|layers| {
                 layers
@@ -572,8 +572,9 @@ impl EditorApp {
         let (Some(project), Some(key)) = (&self.project, self.selected) else {
             return;
         };
-        let target = project
-            .level(key)
+        let target = hovered
+            .then_some(key)
+            .and_then(|key| project.level_summary(key))
             .and_then(|l| l["layerInstances"].as_array())
             .and_then(|layers| {
                 layers.iter().enumerate().find_map(|(index, l)| {
@@ -584,7 +585,7 @@ impl EditorApp {
                         .map(|e| (index, e))
                 })
             });
-        if hovered && let Some((layer, entity)) = target {
+        if let Some((layer, entity)) = target {
             let frame = ctx.cumulative_frame_nr();
             ctx.data_mut(|d| {
                 d.insert_temp(
@@ -626,7 +627,7 @@ impl EditorApp {
             return;
         };
         let Some(e) = project
-            .level(hover.key)
+            .level_summary(hover.key)
             .and_then(|l| l["layerInstances"].as_array())
             .into_iter()
             .flatten()

@@ -490,18 +490,17 @@ impl Project {
                     "rename target enum {to} already exists; enum definitions cannot be merged"
                 )));
             }
-            if let Some(e) = candidate.json["defs"]["externalEnums"]
+            let e = candidate.json["defs"]["externalEnums"]
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
                 .find(|e| s(e, "identifier") == from && s(e, "externalRelPath") == rel)
-            {
-                e["identifier"] = json!(to);
-            }
+                .ok_or_else(|| Error::Invalid(format!("enum {from} does not belong to {rel}")))?;
+            e["identifier"] = json!(to);
             for field in candidate.native_root_values_mut() {
                 rename_enum_types(field, from, to);
             }
-            for level in candidate.external_levels.values_mut() {
+            for level in candidate.external_levels.summaries_mut() {
                 rename_enum_types(level, from, to);
             }
         }
@@ -536,7 +535,7 @@ impl Project {
                     .any(|v| used(v, id, enum_uid, None))
                     || candidate
                         .external_levels
-                        .values()
+                        .summaries()
                         .any(|v| used(v, id, enum_uid, None));
                 if is_used && !allow_removals {
                     report.requires_confirmation = true;
@@ -565,7 +564,7 @@ impl Project {
                     .any(|v| used(v, id, enum_uid, Some(value_id)))
                     || candidate
                         .external_levels
-                        .values()
+                        .summaries()
                         .any(|v| used(v, id, enum_uid, Some(value_id)));
                 if in_use && rename.is_none() && !allow_removals {
                     report.requires_confirmation = true;
@@ -609,7 +608,7 @@ impl Project {
             for field in candidate.native_root_values_mut() {
                 remap_field_values(field, &id, enum_uid, &from, to.as_deref());
             }
-            for level in candidate.external_levels.values_mut() {
+            for level in candidate.external_levels.summaries_mut() {
                 remap_field_values(level, &id, enum_uid, &from, to.as_deref());
             }
             for tileset in candidate.json["defs"]["tilesets"].as_array_mut().unwrap() {

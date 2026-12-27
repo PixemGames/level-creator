@@ -2180,6 +2180,36 @@ fn preview_154_save_projects_multiline_types_without_changing_editor_fields() {
 }
 
 #[test]
+fn duplicated_world_preserves_sparse_intgrid_in_legacy_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.ldtk");
+    let mut p = Project::new();
+    p.add_layer("Ground", "IntGrid", 32).unwrap();
+    let source = p.add_world("Area").unwrap();
+    let key = p.add_level(Some(source), "Room", 64, 64).unwrap();
+    p.paint_int_grid(key, 0, 1, 1, 1).unwrap();
+    p.paint_int_grid(key, 0, 0, 0, 1).unwrap();
+    p.paint_int_grid(key, 0, 0, 0, 0).unwrap();
+    let copy = p.duplicate_world(source, "Copy").unwrap();
+    p.json["flags"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("ExportPreCsvIntGridFormat"));
+    p.save(&path).unwrap();
+    let disk = Project::load(path).unwrap();
+    for world in [source, copy] {
+        let key = LevelKey {
+            world: Some(world),
+            level: 0,
+        };
+        assert_eq!(
+            disk.layer(key, 0).unwrap()["intGrid"],
+            json!([{"coordId":3,"v":0}])
+        );
+    }
+}
+
+#[test]
 fn duplicated_intgrid_preserves_erased_and_unpainted_cells_in_legacy_export() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copy.ldtk");

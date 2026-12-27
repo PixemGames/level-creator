@@ -283,6 +283,38 @@ fn duplicate_remap_preserves_pattern_sign_and_checks_tile_coordinates() {
 }
 
 #[test]
+fn pasted_auto_layer_resolves_the_destination_grid_and_rejects_wrong_sources() {
+    let mut source = Project::new();
+    let grid = source.add_layer("Ground", "IntGrid", 16).unwrap();
+    let auto = source.add_layer("Walls", "AutoLayer", 16).unwrap();
+    source
+        .update_layer_properties(auto, &json!({"autoSourceLayerDefUid":grid}))
+        .unwrap();
+    let clip = source.copy_definition("layers", auto).unwrap();
+
+    let mut wrong = Project::new();
+    assert_eq!(wrong.add_layer("Actors", "Entities", 16).unwrap(), grid);
+    let before = wrong.json.clone();
+    assert!(wrong.paste_definition(&clip, None).is_err());
+    assert_eq!(wrong.json, before);
+
+    let mut dest = Project::new();
+    assert_eq!(dest.add_layer("Ground", "IntGrid", 32).unwrap(), grid);
+    let mut bad = clip.clone();
+    bad.value["gridSize"] = json!(0);
+    assert!(dest.paste_definition(&bad, Some(grid)).is_err());
+    let pasted = dest.paste_definition(&clip, Some(grid)).unwrap();
+    assert_eq!(dest.layer_def(pasted).unwrap()["gridSize"], 32);
+    let key = dest.level_keys()[0];
+    let source_layer = dest.layer(key, 0).unwrap();
+    let pasted_layer = dest.layer(key, 1).unwrap();
+    assert_eq!(pasted_layer["layerDefUid"], pasted);
+    for field in ["__gridSize", "__cWid", "__cHei"] {
+        assert_eq!(pasted_layer[field], source_layer[field]);
+    }
+}
+
+#[test]
 fn preview_154_pasting_layer_rejects_missing_blocker_dependencies() {
     let mut source = Project::new();
     let layer = source.add_layer("Auto", "IntGrid", 16).unwrap();

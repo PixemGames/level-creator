@@ -316,24 +316,41 @@ impl<'a> FieldEnums<'a> {
     }
 
     fn field_value(self, d: &Value, value: &Value) -> Option<&'a Value> {
-        let name = base(d).split_once('.').map(|(_, name)| name).unwrap_or("");
-        let uid = d["type"]
-            .as_str()
-            .and_then(|s| s.strip_prefix("F_Enum("))
-            .and_then(|s| s.strip_suffix(')'))
-            .and_then(|s| s.parse::<i64>().ok());
-        let definition = self
-            .definitions()
-            .find(|e| uid.map_or_else(|| e["identifier"] == name, |uid| e["uid"] == uid))?;
-        self.value(definition["uid"].as_i64()?, value.as_str()?)
+        self.resolve_field(d, value).map(|(_, item)| item)
     }
 
-    fn value(self, uid: i64, value: &str) -> Option<&'a Value> {
-        let definition = self.definitions().find(|e| e["uid"] == uid)?;
-        let value = if definition["externalRelPath"].is_string() {
-            value.to_owned()
+    fn resolve_field(self, d: &Value, value: &Value) -> Option<(&'a Value, &'a Value)> {
+        let value = value.as_str()?;
+        let definition = self.definition(&d["type"], base(d))?;
+        Some((definition, self.item(definition, value)?))
+    }
+
+    fn definition(self, ty: &Value, kind: &str) -> Option<&'a Value> {
+        let uid = if ty["id"] == "F_Enum" {
+            ty["params"][0].as_i64()
         } else {
-            crate::naming::cleanup(value, self.identifier_style)
+            ty.as_str()
+                .and_then(|s| s.strip_prefix("F_Enum("))
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.parse::<i64>().ok())
+        };
+        if let Some(uid) = uid {
+            self.definitions().find(|e| e["uid"] == uid)
+        } else {
+            let name = kind
+                .strip_prefix("LocalEnum.")
+                .or_else(|| kind.strip_prefix("ExternEnum."))?;
+            self.definitions().find(|e| e["identifier"] == name)
+        }
+    }
+
+    fn item(self, definition: &'a Value, value: &str) -> Option<&'a Value> {
+        let normalized;
+        let value = if definition["externalRelPath"].is_string() {
+            value
+        } else {
+            normalized = crate::naming::cleanup(value, self.identifier_style);
+            normalized.as_str()
         };
         definition["values"]
             .as_array()?
@@ -410,7 +427,18 @@ impl Project {
     /// Original EnumDef.getValue: local enums normalize a lookup, external enums compare verbatim.
     /// Stored legacy wrappers keep their original strings when this lookup succeeds.
     pub fn enum_value(&self, uid: i64, value: &str) -> Option<&Value> {
-        FieldEnums::from_project(self).value(uid, value)
+        let enums = FieldEnums::from_project(self);
+        enums.item(enums.definitions().find(|e| e["uid"] == uid)?, value)
+    }
+
+    /// Resolve the enum for a picker even when no value is selected yet.
+    pub fn field_enum_definition(&self, field: &Value, scalar_kind: &str) -> Option<&Value> {
+        FieldEnums::from_project(self).definition(&field["type"], scalar_kind)
+    }
+
+    /// The referenced enum UID takes precedence over the cached type name.
+    pub fn resolve_field_enum(&self, field: &Value, value: &Value) -> Option<(&Value, &Value)> {
+        FieldEnums::from_project(self).resolve_field(field, value)
     }
 }
 fn refresh_field(
@@ -924,11 +952,7 @@ impl Project {
             .flatten()
             .find(|f| f["defUid"] == uid)
             .ok_or_else(|| invalid("field instance not found"))?;
-        Ok(self
-            .field_value_diagnostics(d, field, entity.map(|_| owner), |iid| {
-                self.entity_by_iid(iid).map(|found| found.entity)
-            })
-            .collect())
+        Ok(self.field_value_reporter()(d, field, entity.map(|_| owner)))
     }
 
     /// Check an entity and its definition when the caller has already resolved both.
@@ -940,35 +964,52 @@ impl Project {
 
     /// Reuse reference target lookups while validating a batch in its current project snapshot.
     pub fn entity_field_validator(&self) -> impl FnMut(&Value, &Value) -> bool + '_ {
+        let mut target = self.field_reference_lookup();
+        move |entity, definition| {
+            self.entity_has_field_value_errors_with(entity, definition, &mut target)
+        }
+    }
+
+    /// Report errors on already resolved fields, sharing reference lookups across the batch.
+    /// Pass the owning entity for entity fields and None for level fields.
+    pub fn field_value_reporter(
+        &self,
+    ) -> impl FnMut(&Value, &Value, Option<&Value>) -> Vec<String> + '_ {
+        let mut target = self.field_reference_lookup();
+        move |definition, field, entity| {
+            self.field_value_diagnostics(definition, field, entity, &mut target)
+                .collect()
+        }
+    }
+
+    fn field_reference_lookup<'a>(&'a self) -> impl FnMut(&str) -> Option<&'a Value> + 'a {
         let mut targets = self
             .iter_entities()
             .filter_map(|found| Some((found.entity["iid"].as_str()?, found.entity)));
         let mut seen = HashMap::new();
         let mut first_reference = true;
-        move |entity, definition| {
-            self.entity_has_field_value_errors_with(entity, definition, |iid| {
-                if std::mem::take(&mut first_reference) {
-                    return self.entity_by_iid(iid).map(|found| found.entity);
-                }
-                if let Some(&entity) = seen.get(iid) {
+        move |iid| {
+            if std::mem::take(&mut first_reference) {
+                return self.entity_by_iid(iid).map(|found| found.entity);
+            }
+            if let Some(&entity) = seen.get(iid) {
+                return Some(entity);
+            }
+            for (key, entity) in targets.by_ref() {
+                seen.entry(key).or_insert(entity);
+                if key == iid {
                     return Some(entity);
                 }
-                for (key, entity) in targets.by_ref() {
-                    seen.entry(key).or_insert(entity);
-                    if key == iid {
-                        return Some(entity);
-                    }
-                }
-                None
-            })
+            }
+            None
         }
     }
 
-    fn entity_has_field_value_errors_with<'a>(
+    fn entity_has_field_value_errors_with<'a, 'target: 'a>(
         &'a self,
         entity: &'a Value,
         definition: &'a Value,
-        mut target: impl FnMut(&str) -> Option<&'a Value>,
+        mut target: impl FnMut(&str) -> Option<&'target Value>,
     ) -> bool {
         let definitions = definition["fieldDefs"]
             .as_array()
@@ -1358,7 +1399,30 @@ impl Project {
         })
     }
     pub fn add_enum_definition(&mut self, name: &str, values: &[&str]) -> Result<i64> {
-        self.edit_document(|p|{if !valid_identifier(name)||values.iter().any(|s|!valid_identifier(s)){return Err(invalid("invalid enum identifier"));}let mut sorted=values.to_vec();sorted.sort_unstable();sorted.dedup();if sorted.len()!=values.len(){return Err(invalid("duplicate enum value"));}let es=p.json["defs"]["enums"].as_array().ok_or_else(||invalid("enum definitions missing"))?;if es.iter().any(|e|e["identifier"]==name){return Err(invalid("enum identifier already exists"));}let uid=alloc_uid(p)?;p.json["defs"]["enums"].as_array_mut().expect("validated enums").push(json!({"uid":uid,"identifier":name,"iconTilesetUid":null,"externalRelPath":null,"externalFileChecksum":null,"tags":[],"values":values.iter().map(|id|json!({"id":id,"tileRect":null,"color":null})).collect::<Vec<_>>()}));Ok(uid)})
+        self.edit_document(|p| {
+            if !valid_identifier(name) || values.iter().any(|s| !valid_identifier(s)) {
+                return Err(invalid("invalid enum identifier"));
+            }
+            let mut sorted = values.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if sorted.len() != values.len() {
+                return Err(invalid("duplicate enum value"));
+            }
+            if p.definition_name_scope("enums").any(|e| e["identifier"] == name) {
+                return Err(invalid("enum identifier already exists"));
+            }
+            let uid = alloc_uid(p)?;
+            let defs = p.json["defs"]["enums"]
+                .as_array_mut()
+                .ok_or_else(|| invalid("enum definitions missing"))?;
+            defs.push(json!({
+                "uid":uid,"identifier":name,"iconTilesetUid":null,"externalRelPath":null,
+                "externalFileChecksum":null,"tags":[],
+                "values":values.iter().map(|id|json!({"id":id,"tileRect":null,"color":null})).collect::<Vec<_>>()
+            }));
+            Ok(uid)
+        })
     }
     pub fn rename_enum_value(&mut self, uid: i64, old: &str, new: &str) -> Result<()> {
         self.rename_enum_value_to(uid, old, new, true)
@@ -1486,7 +1550,7 @@ impl Project {
             "LocalEnum.{}",
             definition["identifier"].as_str().unwrap_or("")
         );
-        field_defs(self).iter().any(|field| base(field) == kind)
+        field_definitions(self).any(|field| base(field) == kind)
     }
 
     /// Whether deleting this local enum value needs confirmation in the editor.
@@ -1511,8 +1575,7 @@ impl Project {
                 base(field) == kind && (matches(current) || items(current).iter().any(matches))
             })
         };
-        self.level_keys()
-            .into_iter()
+        self.iter_level_keys()
             .filter_map(|key| self.level_summary(key))
             .any(|level| {
                 fields_use_value(&level["fieldInstances"])

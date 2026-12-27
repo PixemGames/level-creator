@@ -302,22 +302,30 @@ impl EditorApp {
         let mut hits = Vec::new();
         let mut interiors = Vec::new();
         let in_level = entity_tools::placement_in_level(project, key, local);
+        let packed = project.world_layers(key).unwrap_or_default();
         for &index in layers {
-            let layer = project.layer(key, index).unwrap();
+            let layer = project.layer_summary(key, index).unwrap();
             if !in_level && selection_click::is_parallax_grid(project, layer) {
                 continue;
             }
             let (pos, cell) = cell_at(project, key, index, &self.viewport, local);
             let start = hits.len();
             let inner_start = interiors.len();
-            selection_click::visit_hits(project, layer, pos, cell, |element, interior| {
-                let list = if interior { &mut interiors } else { &mut hits };
-                list.push(Hit {
-                    layer: index,
-                    cell,
-                    element,
-                });
-            });
+            selection_click::visit_hits(
+                project,
+                layer,
+                packed.get(index),
+                pos,
+                cell,
+                |element, interior| {
+                    let list = if interior { &mut interiors } else { &mut hits };
+                    list.push(Hit {
+                        layer: index,
+                        cell,
+                        element,
+                    });
+                },
+            );
             hits[start..].reverse();
             interiors[inner_start..].reverse();
         }
@@ -337,14 +345,14 @@ impl EditorApp {
             .as_ref()
             .filter(|_| self.selection_group.is_some() && !self.single_layer)
             .and_then(|cycle| {
-                let layers = project.level(key)?["layerInstances"].as_array()?;
+                let layers = project.level_summary(key)?["layerInstances"].as_array()?;
                 layers
                     .iter()
                     .position(|layer| layer["iid"] == cycle.layer_iid)
                     .filter(|&index| cell(index) == cycle.cell)
             })
             .unwrap_or(self.layer);
-        let cycle = project.layer(key, origin).and_then(|layer| {
+        let cycle = project.layer_summary(key, origin).and_then(|layer| {
             Some(PickCycle {
                 layer_iid: layer["iid"].as_str()?.to_owned(),
                 cell: cell(origin),

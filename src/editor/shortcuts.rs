@@ -89,7 +89,7 @@ impl EditorApp {
         let Some(project) = &self.project else { return };
         let Some(def) = self
             .selected
-            .and_then(|key| project.layer(key, self.layer))
+            .and_then(|key| project.layer_summary(key, self.layer))
             .and_then(|layer| layer["layerDefUid"].as_i64())
             .and_then(|uid| project.layer_def(uid))
         else {
@@ -345,7 +345,7 @@ impl EditorApp {
         let Some(project) = self.project.as_ref() else {
             return;
         };
-        let Some(layer) = self.selected.and_then(|k| project.layer(k, index)) else {
+        let Some(layer) = self.selected.and_then(|k| project.layer_summary(k, index)) else {
             return;
         };
         if self.layer == index {
@@ -366,7 +366,7 @@ impl EditorApp {
             if !self.layer_editable(key, self.layer) {
                 return None;
             }
-            project.layer(key, self.layer)?["entityInstances"].get(entity)?;
+            project.layer_summary(key, self.layer)?["entityInstances"].get(entity)?;
             self.element_selection_group(
                 project,
                 key,
@@ -507,8 +507,8 @@ impl EditorApp {
         let project = self.project.as_ref()?;
         Some(
             project
-                .level_keys_in_world(self.active_world)
-                .filter_map(|key| project.level(key)?["worldDepth"].as_i64())
+                .level_summaries_in_world(self.active_world)
+                .filter_map(|(_, level)| level["worldDepth"].as_i64())
                 .fold((0, 0), |(min, max), depth| (min.min(depth), max.max(depth))),
         )
     }

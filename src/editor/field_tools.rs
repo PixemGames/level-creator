@@ -17,7 +17,9 @@ pub(super) fn reference_card(
     kind: ReferenceCard,
 ) -> egui::Response {
     let target = found.level;
-    let level = project.level(target).expect("level of a resolved entity");
+    let level = project
+        .level_summary(target)
+        .expect("level of a resolved entity");
     let entity = found.entity;
     let name = definition_names::entity(project, entity);
     let level_name = text(level, "identifier", "");
@@ -573,7 +575,7 @@ impl FieldPick {
 
     fn point_grid(&self, project: &Project) -> f32 {
         project
-            .layer(self.key, self.layer)
+            .layer_summary(self.key, self.layer)
             .map(|l| number(l, "__gridSize", 16.))
             .unwrap_or_else(|| number(&project.json, "defaultGridSize", 16.))
             .max(1.)
@@ -627,12 +629,12 @@ impl FieldPick {
 
     fn owner<'a>(&self, project: &'a Project) -> Option<&'a Value> {
         if let Some(iid) = &self.owner {
-            project.layer(self.key, self.layer)?["entityInstances"]
+            project.layer_summary(self.key, self.layer)?["entityInstances"]
                 .as_array()?
                 .iter()
                 .find(|e| e["iid"] == *iid)
         } else {
-            project.level(self.key)
+            project.level_summary(self.key)
         }
     }
     fn definition<'a>(&self, project: &'a Project) -> Option<&'a Value> {
@@ -649,53 +651,56 @@ impl FieldPick {
             )
             .find(|d| d["uid"] == self.uid)
     }
-    fn accepts(&self, project: &Project, key: LevelKey, target: &Value) -> bool {
-        let Some(definition) = self.definition(project) else {
-            return false;
-        };
-        let Some(owner) = self.owner(project) else {
-            return false;
-        };
-        if self.owner.as_deref() == target["iid"].as_str()
-            || definition["allowOutOfLevelRef"] == false && key != self.key
-        {
-            return false;
+    // Resolve the source once per pass, even when many entities are visible.
+    fn reference_filter<'a>(
+        &'a self,
+        project: &'a Project,
+        key: LevelKey,
+    ) -> Option<impl Fn(&Value) -> bool + 'a> {
+        let definition = self.definition(project)?;
+        if definition["allowOutOfLevelRef"] == false && key != self.key {
+            return None;
         }
+        let owner = self.owner(project)?;
         let existing = owner["fieldInstances"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|f| f["defUid"] == self.uid);
-        if existing.is_some_and(|field| {
-            let values = if self.array {
+        let values = existing.map_or(&[][..], |field| {
+            if self.array {
                 field["__value"]
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default()
             } else {
                 std::slice::from_ref(&field["__value"])
-            };
-            values.iter().any(|v| v["entityIid"] == target["iid"])
-        }) {
-            return false;
-        }
-        match definition["allowedRefs"].as_str().unwrap_or("Any") {
-            "OnlySame" => self.owner.is_none() || owner["defUid"] == target["defUid"],
-            "OnlySpecificEntity" => target["defUid"] == definition["allowedRefsEntityUid"],
-            "OnlyTags" => project.json["defs"]["entities"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|d| d["uid"] == target["defUid"])
-                .is_some_and(|d| {
-                    definition["allowedRefTags"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|tag| d["tags"].as_array().is_some_and(|tags| tags.contains(tag)))
-                }),
-            _ => true,
-        }
+            }
+        });
+        Some(move |target: &Value| {
+            if self.owner.as_deref() == target["iid"].as_str()
+                || values.iter().any(|v| v["entityIid"] == target["iid"])
+            {
+                return false;
+            }
+            match definition["allowedRefs"].as_str().unwrap_or("Any") {
+                "OnlySame" => self.owner.is_none() || owner["defUid"] == target["defUid"],
+                "OnlySpecificEntity" => target["defUid"] == definition["allowedRefsEntityUid"],
+                "OnlyTags" => project.json["defs"]["entities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|d| d["uid"] == target["defUid"])
+                    .is_some_and(|d| {
+                        definition["allowedRefTags"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|tag| d["tags"].as_array().is_some_and(|tags| tags.contains(tag)))
+                    }),
+                _ => true,
+            }
+        })
     }
 
     fn reference_instruction(&self, ui: &egui::Ui, project: &Project) -> String {
@@ -778,8 +783,9 @@ impl EditorApp {
         let mut count = 0;
         if !self.world
             && let Some(key) = self.selected
+            && let Some(accepts) = pick.reference_filter(project, key)
             && let Some(layers) = project
-                .level(key)
+                .level_summary(key)
                 .and_then(|l| l["layerInstances"].as_array())
         {
             // Source hint circles include valid targets on hidden layers.
@@ -795,7 +801,7 @@ impl EditorApp {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|e| pick.accepts(project, key, e))
+                    .filter(|e| accepts(e))
                 {
                     count += 1;
                     let width = number(entity, "width", 16.);
@@ -867,13 +873,15 @@ impl EditorApp {
     pub(super) fn update_reference_world_preview(&mut self, key: LevelKey) {
         if self.world
             && let Some(project) = &self.project
-            && let Some(level) = project.level(key)
             && let Some(pick) = self.reference_pick.as_mut()
+            && let Some(level) = project.level_summary(key)
         {
-            let has_target = canvas::values(&level["layerInstances"])
-                .iter()
-                .flat_map(|layer| canvas::values(&layer["entityInstances"]))
-                .any(|entity| pick.accepts(project, key, entity));
+            let has_target = pick.reference_filter(project, key).is_some_and(|accepts| {
+                canvas::values(&level["layerInstances"])
+                    .iter()
+                    .flat_map(|layer| canvas::values(&layer["entityInstances"]))
+                    .any(accepts)
+            });
             pick.empty_world_preview |= !has_target;
         }
     }
@@ -905,7 +913,7 @@ impl EditorApp {
             return false;
         };
         let Some(layer) = project
-            .layer(key, self.layer)
+            .layer_summary(key, self.layer)
             .filter(|layer| layer["__type"] == "Entities")
         else {
             return false;
@@ -1436,7 +1444,7 @@ impl EditorApp {
         let Some(project) = self
             .project
             .as_ref()
-            .filter(|project| project.level(pick.key).is_some())
+            .filter(|project| project.level_summary(pick.key).is_some())
         else {
             return;
         };
@@ -1558,9 +1566,10 @@ impl EditorApp {
         key: LevelKey,
         position: [f32; 2],
     ) -> Option<(&'a Value, &'a Value)> {
-        let level = project.level(key)?;
+        let level = project.level_summary(key)?;
+        let accepts = pick.reference_filter(project, key)?;
         for (index, layer) in canvas::values(&level["layerInstances"]).iter().enumerate() {
-            if !self.layer_visible(key, index) || layer["__type"] != "Entities" {
+            if layer["__type"] != "Entities" || !self.layer_is_shown(layer) {
                 continue;
             }
             let local = if self.world {
@@ -1574,8 +1583,7 @@ impl EditorApp {
             if let Some(entity) = canvas::values(&layer["entityInstances"])
                 .iter()
                 .find(|entity| {
-                    pick.accepts(project, key, entity)
-                        && selection_click::entity_is_over(project, entity, local)
+                    accepts(entity) && selection_click::entity_is_over(project, entity, local)
                 })
             {
                 return Some((layer, entity));
@@ -1636,7 +1644,7 @@ impl EditorApp {
         };
         let value = if pick.kind == "Point" {
             let grid = pick.point_grid(project);
-            let layer = project.layer(pick.key, pick.layer);
+            let layer = project.layer_summary(pick.key, pick.layer);
             let (position, _) = self.canvas_pointer_pixels(
                 project,
                 pick.key,
@@ -1645,14 +1653,12 @@ impl EditorApp {
                 ctx.pixels_per_point(),
             );
             let cell = pick.point_cell(project, &self.viewport, position);
-            let width = layer
-                .map(|l| number(l, "__cWid", 0.0))
-                .unwrap_or_else(|| number(project.level(pick.key).unwrap(), "pxWid", 0.0) / grid)
-                as i32;
-            let height = layer
-                .map(|l| number(l, "__cHei", 0.0))
-                .unwrap_or_else(|| number(project.level(pick.key).unwrap(), "pxHei", 0.0) / grid)
-                as i32;
+            let width = layer.map(|l| number(l, "__cWid", 0.0)).unwrap_or_else(|| {
+                number(project.level_summary(pick.key).unwrap(), "pxWid", 0.0) / grid
+            }) as i32;
+            let height = layer.map(|l| number(l, "__cHei", 0.0)).unwrap_or_else(|| {
+                number(project.level_summary(pick.key).unwrap(), "pxHei", 0.0) / grid
+            }) as i32;
             if cell[0] < 0 || cell[1] < 0 || cell[0] >= width || cell[1] >= height {
                 return true;
             }
@@ -1682,7 +1688,7 @@ impl EditorApp {
             if !ctx.input(|i| i.pointer.primary_pressed()) {
                 return true;
             }
-            let Some(level) = project.level(key) else {
+            let Some(level) = project.level_summary(key) else {
                 return true;
             };
             json!({
@@ -1749,7 +1755,7 @@ impl EditorApp {
         } else if owner.is_some() {
             self.edit_level_marked(status, key, |p, history| {
                 if let Some(entity) = p
-                    .layer(key, layer)
+                    .layer_summary(key, layer)
                     .and_then(|l| l["entityInstances"].as_array())
                     .and_then(|es| es.iter().find(|e| e["iid"].as_str() == owner.as_deref()))
                 {

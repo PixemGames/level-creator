@@ -566,17 +566,17 @@ impl Action {
         }
     }
     fn reload_level_grid_presence(&self, p: &mut Project) {
-        let Some((level, _)) = self
+        let Some(level) = self
             .level_iid
             .as_deref()
-            .and_then(|iid| p.level_by_iid(iid))
+            .and_then(|iid| p.level_key_by_iid(iid))
         else {
             return;
         };
         // LDtk's level timeline reconstructs every layer from its saved CSV.
         let mut presence = std::mem::take(&mut p.grid_presence);
         if let Some(layers) = p
-            .level(level)
+            .level_summary(level)
             .and_then(|level| level["layerInstances"].as_array())
         {
             for iid in layers.iter().filter_map(|layer| layer["iid"].as_str()) {
@@ -769,9 +769,7 @@ impl Action {
             self.restore(p, undo, true);
             return Ok(());
         }
-        // Level timelines are independent. A cut pasted elsewhere must be
-        // undone at its destination before its source can restore the same IID.
-        let restoring: HashSet<_> = self
+        let mut restoring: HashMap<_, usize> = self
             .changes
             .iter()
             .filter_map(|change| {
@@ -783,26 +781,9 @@ impl Action {
                 if list != "entityInstances" || key != "iid" || removed.is_some() {
                     return None;
                 }
-                id.as_str()
+                Some((id.as_str()?, 0))
             })
             .collect();
-        if !restoring.is_empty()
-            && p.iter_entities().any(|m| {
-                m.level != key
-                    && m.entity["iid"]
-                        .as_str()
-                        .is_some_and(|id| restoring.contains(id))
-            })
-        {
-            return Err(crate::Error::Invalid(
-                if undo {
-                    "Undo the paste in the destination level first."
-                } else {
-                    "Redo the cut in the source level first."
-                }
-                .into(),
-            ));
-        }
         let translation = self.changes.iter().all(|change| {
             let path = match change.path.as_slice() {
                 [Segment::Key(worlds), Segment::Item(_, _), rest @ ..] if worlds == "worlds" => {
@@ -836,6 +817,28 @@ impl Action {
         });
         p.edit_document(|p| {
             self.restore(p, undo, true);
+            // A transfer removes and restores the same IID in one action. Check
+            // the candidate after selective edits, so a separate paste or a
+            // later destination edit still blocks a conflicting restore.
+            if !restoring.is_empty() {
+                for found in p.iter_entities() {
+                    if let Some(id) = found.entity["iid"].as_str()
+                        && let Some(count) = restoring.get_mut(id)
+                    {
+                        *count += 1;
+                    }
+                }
+                if restoring.values().any(|&count| count != 1) {
+                    return Err(crate::Error::Invalid(
+                        if undo {
+                            "Undo the paste in the destination level first."
+                        } else {
+                            "Redo the cut in the source level first."
+                        }
+                        .into(),
+                    ));
+                }
+            }
             if translation {
                 p.refresh_level_entities(key)
             } else if self.resizes_level()
@@ -915,16 +918,16 @@ impl Action {
             self.restore_grid_presence(p, undo, selective);
             return;
         }
-        // The common entity edit affects only the focused Level's layers.
+        // Local layer and playtest edits affect only the focused level.
         // Reuse its live external document; structural edits, cross-Level effects,
         // TOC updates and path rebasing retain the full restore below.
         if let Some(iid) = &self.level_iid
             && !p.external_levels.is_empty()
             && self.base.as_deref() == p.path.as_deref().and_then(|path| path.parent())
-            && let Some((key, _)) = p.level_by_iid(iid)
+            && let Some(key) = p.level_key_by_iid(iid)
             && stub(p, key)["externalRelPath"].is_string()
         {
-            let layers_path = |change: &Change| {
+            let local_path = |change: &Change, field_name: &str| {
                 let path = match change.path.as_slice() {
                     [Segment::Key(worlds), Segment::Item(_, _), tail @ ..]
                         if worlds == "worlds" =>
@@ -942,17 +945,31 @@ impl Action {
                     ] if levels == "levels"
                         && field == "iid"
                         && id == iid
-                        && layers == "layerInstances" =>
+                        && layers == field_name =>
                     {
                         Some(change.path.len() - path.len() + 2)
                     }
                     _ => None,
                 }
             };
-            if self.changes.iter().all(|c| layers_path(c).is_some()) {
-                let level = p.level_mut(key).expect("resolved level");
+            let editor_only = self
+                .changes
+                .iter()
+                .all(|c| local_path(c, "levelEditor").is_some());
+            let field = if editor_only {
+                "levelEditor"
+            } else {
+                "layerInstances"
+            };
+            if editor_only || self.changes.iter().all(|c| local_path(c, field).is_some()) {
+                let level = if editor_only {
+                    p.level_summary_mut(key)
+                } else {
+                    p.level_mut(key)
+                }
+                .expect("resolved level");
                 for change in &self.changes {
-                    let path = &change.path[layers_path(change).unwrap()..];
+                    let path = &change.path[local_path(change, field).unwrap()..];
                     put(
                         level,
                         path,
@@ -1185,7 +1202,7 @@ impl History {
         self.mark_rect_change([pos[0], pos[1], size[0], size[1]]);
     }
     pub fn level_change_bounds(&self, p: &Project, key: LevelKey, redo: bool) -> Option<[f32; 4]> {
-        let iid = p.level(key)?["iid"].as_str()?;
+        let iid = p.level_summary(key)?["iid"].as_str()?;
         (if redo { &self.redo } else { &self.undo })
             .iter()
             .rev()
@@ -1195,7 +1212,7 @@ impl History {
     /// A level operation may also affect reference fields, TOC or rule layers in other documents.
     pub fn begin(&mut self, p: &Project, key: LevelKey) {
         if self.pending.is_none()
-            && let Some(iid) = p.level(key).and_then(|level| level["iid"].as_str())
+            && let Some(iid) = p.level_summary(key).and_then(|level| level["iid"].as_str())
         {
             self.pending = Some(Snapshot::begin_document(p, Some(iid)));
         }
@@ -1391,7 +1408,7 @@ impl History {
         key: LevelKey,
         redo: bool,
     ) -> crate::Result<bool> {
-        let iid = p.level(key).and_then(|level| level["iid"].as_str());
+        let iid = p.level_summary(key).and_then(|level| level["iid"].as_str());
         let timeline = if redo { &mut self.redo } else { &mut self.undo };
         let Some(index) = timeline
             .iter()
@@ -1425,11 +1442,11 @@ impl History {
         }
     }
     pub fn can_undo_level(&self, p: &Project, key: LevelKey) -> bool {
-        let iid = p.level(key).and_then(|level| level["iid"].as_str());
+        let iid = p.level_summary(key).and_then(|level| level["iid"].as_str());
         iid.is_some() && self.undo.iter().any(|a| a.level_iid.as_deref() == iid)
     }
     pub fn can_redo_level(&self, p: &Project, key: LevelKey) -> bool {
-        let iid = p.level(key).and_then(|level| level["iid"].as_str());
+        let iid = p.level_summary(key).and_then(|level| level["iid"].as_str());
         iid.is_some() && self.redo.iter().any(|a| a.level_iid.as_deref() == iid)
     }
     /// Never let an undo from the playtest controls consume a terrain or entity edit.

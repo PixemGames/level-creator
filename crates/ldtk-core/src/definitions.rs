@@ -1139,6 +1139,22 @@ impl Project {
     }
 }
 impl Project {
+    /// Definitions competing for the same identifier. Local and imported enums
+    /// share a name scope even though their storage and field prefixes differ.
+    pub fn definition_name_scope(&self, kind: &str) -> impl Iterator<Item = &Value> {
+        let defs = &self.json["defs"];
+        let other = match kind {
+            "enums" => defs["externalEnums"].as_array(),
+            "externalEnums" => defs["enums"].as_array(),
+            _ => None,
+        };
+        defs[kind]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(other.into_iter().flatten())
+    }
+
     /// Duplicate a definition after its source; new layers have fresh empty instances.
     pub fn duplicate_definition(&mut self, kind: &str, uid: i64, name: &str) -> Result<i64> {
         use crate::workflow::{alloc_uid, alloc_uids, assign_rule_uids, valid_identifier};
@@ -1152,7 +1168,9 @@ impl Project {
             let defs = p.json["defs"][kind]
                 .as_array()
                 .ok_or_else(|| invalid("definition list missing"))?;
-            if defs.iter().any(|d| d["identifier"] == name) {
+            if p.definition_name_scope(kind)
+                .any(|d| d["identifier"] == name)
+            {
                 return Err(invalid("definition identifier already exists"));
             }
             let source_index = defs
@@ -1202,10 +1220,25 @@ impl Project {
             if kind == "tilesets" {
                 p.copy_tile_animations(uid, new_uid);
             }
-            p.refresh_auto_and_derived()?;
+            p.finish_definition_copy(kind, new_uid)?;
             Ok(new_uid)
         })
     }
+    // A fresh definition UID has no existing users. Reordering already
+    // refreshed the layer instances. Keep every other layer's saved variants.
+    pub(crate) fn finish_definition_copy(&mut self, kind: &str, uid: i64) -> Result<()> {
+        match kind {
+            "layers" => {
+                for key in self.level_keys() {
+                    self.rebuild_auto_layer(key, uid)?;
+                }
+            }
+            "entities" => self.refresh_table_of_contents()?,
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn reorder_definition(&mut self, kind: &str, uid: i64, index: usize) -> Result<()> {
         if kind == "layers" {
             return self.reorder_layer(uid, index);

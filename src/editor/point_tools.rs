@@ -7,7 +7,7 @@ pub(super) fn hit_point(
 ) -> Option<(usize, i64, usize)> {
     let grid = number(layer, "__gridSize", 16.0).max(1.0);
     let cell = local.map(|axis| (axis.trunc() / grid).floor() as i32);
-    match selection_click::layer_hit(project, layer, local, cell) {
+    match selection_click::layer_hit(project, layer, None, local, cell) {
         Some(selection_click::Element::Point {
             entity,
             field,

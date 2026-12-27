@@ -214,6 +214,48 @@ fn simultaneous_enum_and_value_renames_preserve_uid_and_references() {
     );
 }
 #[test]
+fn local_enum_create_duplicate_and_rename_respect_imported_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("loot.json");
+    fs::write(&file, r#"{"Loot":["Gem","Gold"]}"#).unwrap();
+    let mut p = Project::new();
+    p.path = Some(dir.path().join("map.ldtk"));
+    p.sync_external_enums(&file).unwrap();
+    let local = p.add_enum_definition("Mode", &["Idle"]).unwrap();
+    p.add_field_definition(None, "Status", "LocalEnum.Mode", false)
+        .unwrap();
+    let before = p.json.clone();
+
+    assert!(p.add_enum_definition("Loot", &["Ore"]).is_err());
+    assert!(p.duplicate_definition("enums", local, "Loot").is_err());
+    assert!(
+        p.update_enum_definition(local, &json!({"identifier":"Loot"}))
+            .is_err()
+    );
+    assert_eq!(p.json, before);
+    assert!(p.sync_external_enums(&file).unwrap().applied);
+    p.add_entity_def("Loot", 16, 16).unwrap();
+}
+
+#[test]
+fn enum_rename_rejects_a_source_from_another_file_without_touching_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.json");
+    let loot = dir.path().join("loot.json");
+    fs::write(&state, r#"{"State":["Idle","Run"]}"#).unwrap();
+    fs::write(&loot, r#"{"Loot":["A","B"]}"#).unwrap();
+    let mut p = Project::new();
+    p.path = Some(dir.path().join("map.ldtk"));
+    p.sync_external_enums(&state).unwrap();
+    p.add_field_definition(None, "Mode", "ExternEnum.State", false)
+        .unwrap();
+    let before = p.json.clone();
+    let renames = std::collections::BTreeMap::from([("State".into(), "Loot".into())]);
+    assert!(p.apply_external_enum_sync(&loot, &renames, false).is_err());
+    assert_eq!(p.json, before);
+}
+
+#[test]
 fn enum_rename_cannot_merge_two_definition_uids_and_orphan_fields() {
     let t = tempfile::tempdir().unwrap();
     let path = t.path().join("state.json");

@@ -712,6 +712,101 @@ fn checker_offsets_and_out_of_bounds_follow_original_semantics() {
     p.rebuild_auto_layers(k).unwrap();
     assert_eq!(tiles(&p, k).as_array().unwrap().len(), 6);
 }
+fn linked_and_blocked_layers() -> (Project, LevelKey, i64, i64, i64) {
+    let mut p = Project::new();
+    let key = p.level_keys()[0];
+    let source = p.add_layer("Ground", "IntGrid", 16).unwrap();
+    let blocker = p.add_layer("Mask", "IntGrid", 16).unwrap();
+    let target = p.add_layer("Generated", "AutoLayer", 16).unwrap();
+    let atlas = p
+        .add_tileset(std::path::Path::new("atlas.png"), 16, 64, 64)
+        .unwrap();
+    p.update_layer_properties(
+        target,
+        &json!({
+            "tilesetDefUid":atlas, "autoSourceLayerDefUid":source,
+            "layerUidsPreventingAutoTilingHere":[blocker],
+            "autoRuleGroups":[{"uid":100,"active":true,"rules":[{
+                "uid":101,"active":true,"size":1,"pattern":[1],"tileRectsIds":[[2]],"chance":1
+            }]}]
+        }),
+    )
+    .unwrap();
+    p.paint_int_grid(key, 2, 0, 0, 1).unwrap();
+    p.paint_int_grid(key, 2, 1, 0, 1).unwrap();
+    p.paint_int_grid(key, 1, 0, 0, 1).unwrap();
+    assert_eq!(tiles(&p, key).as_array().unwrap().len(), 1);
+    (p, key, source, blocker, target)
+}
+
+#[test]
+fn copying_definitions_preserves_existing_tiles_and_builds_the_new_layer() {
+    let (mut p, key, _, _, target) = linked_and_blocked_layers();
+    p.layer_mut(key, 0).unwrap()["autoLayerTiles"][0]["extension"] = json!("retain");
+    let original = tiles(&p, key).clone();
+    let copy = p
+        .duplicate_definition("layers", target, "WallsCopy")
+        .unwrap();
+    let clip = p.copy_definition("layers", target).unwrap();
+    let pasted = p.paste_definition(&clip, Some(copy)).unwrap();
+    assert_eq!(tiles(&p, key), &original);
+    for (index, uid) in [(1, copy), (2, pasted)] {
+        let layer = p.layer(key, index).unwrap();
+        assert_eq!(layer["layerDefUid"], uid);
+        let tile = &layer["autoLayerTiles"][0];
+        assert_eq!(tile["t"], 2);
+        assert_eq!(
+            tile["d"][0],
+            p.layer_def(uid).unwrap()["autoRuleGroups"][0]["rules"][0]["uid"]
+        );
+        assert!(tile.get("extension").is_none());
+    }
+}
+
+#[test]
+fn converting_source_detaches_auto_layers_without_stale_tiles_or_lost_rules() {
+    let (mut p, key, source, _, target) = linked_and_blocked_layers();
+    let rules = p.layer_def(target).unwrap()["autoRuleGroups"].clone();
+    let second = p.add_level(None, "Second", 64, 64).unwrap();
+    p.paint_int_grid(second, 2, 1, 0, 1).unwrap();
+    assert_eq!(tiles(&p, second).as_array().unwrap().len(), 1);
+    p.convert_layer_type(source, "Entities", true).unwrap();
+    assert!(p.layer_def(target).unwrap()["autoSourceLayerDefUid"].is_null());
+    for level in [key, second] {
+        assert_eq!(tiles(&p, level), &json!([]));
+    }
+    assert_eq!(p.layer_def(target).unwrap()["autoRuleGroups"], rules);
+}
+
+#[test]
+fn converting_blocker_refreshes_dependent_auto_layers() {
+    let (mut p, key, _, blocker, target) = linked_and_blocked_layers();
+    p.convert_layer_type(blocker, "Entities", true).unwrap();
+    assert_eq!(tiles(&p, key).as_array().unwrap().len(), 2);
+    assert_eq!(
+        p.layer_def(target).unwrap()["layerUidsPreventingAutoTilingHere"],
+        json!([])
+    );
+}
+
+#[test]
+fn palette_removal_refreshes_linked_and_blocked_auto_layers() {
+    let (mut p, key, source, blocker, _) = linked_and_blocked_layers();
+
+    let mut editor = p.clone();
+    editor
+        .update_layer_properties_with_preview(blocker, &json!({"intGridValues":[]}), Some(key))
+        .unwrap();
+    assert_eq!(tiles(&editor, key).as_array().unwrap().len(), 2);
+
+    p.update_layer_properties(blocker, &json!({"intGridValues":[]}))
+        .unwrap();
+    assert_eq!(tiles(&p, key).as_array().unwrap().len(), 2);
+    p.update_layer_properties(source, &json!({"intGridValues":[]}))
+        .unwrap();
+    assert_eq!(tiles(&p, key), &json!([]));
+}
+
 #[test]
 fn separate_auto_layer_uses_source_grid_and_override_atlas() {
     let (mut p, k) = fixture();

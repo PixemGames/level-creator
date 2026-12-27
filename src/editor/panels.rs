@@ -1679,14 +1679,7 @@ impl EditorApp {
                     } else {
                         &self.new_name
                     };
-                    let name = unique_name(
-                        base,
-                        self.project.as_ref().unwrap().json["defs"]["enums"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|e| text(e, "identifier", "")),
-                    );
+                    let name = new_definition_name(self.project.as_ref().unwrap(), "enums", base);
                     if let Some(uid) =
                         self.edit("Enum created", |p| p.add_enum_definition(&name, &[]))
                     {
@@ -3100,6 +3093,15 @@ fn snap_level_form_patch(p: &Project, key: LevelKey, patch: &mut Value) -> ldtk_
     }
     Ok(())
 }
+fn new_definition_name(project: &Project, kind: &str, base: &str) -> String {
+    unique_name(
+        base,
+        project
+            .definition_name_scope(kind)
+            .map(|d| text(d, "identifier", "")),
+    )
+}
+
 pub(in crate::app) fn unique_name<'a>(
     base: &str,
     existing: impl Iterator<Item = &'a str>,
@@ -3119,7 +3121,7 @@ pub(in crate::app) fn unique_name<'a>(
         if !names.contains(name.as_str()) {
             return name;
         }
-        index = index.saturating_add(1);
+        index = index.checked_add(1).unwrap_or(2);
     }
 }
 fn enum_property_row<R>(
@@ -3321,6 +3323,23 @@ fn normalize_background_patch(level: &Value, patch: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_enum_names_skip_imported_identifiers_in_both_forms() {
+        let mut project = Project::new();
+        project.add_enum_definition("Enum2", &[]).unwrap();
+        let last = format!("Enum{}", u64::MAX);
+        project.json["defs"]["externalEnums"] = json!([
+            {"identifier":"Enum"}, {"identifier":"NewEnum"}, {"identifier":last}
+        ]);
+        assert_eq!(new_definition_name(&project, "enums", "Enum"), "Enum3");
+        assert_eq!(new_definition_name(&project, "enums", &last), "Enum3");
+        assert_eq!(
+            new_definition_name(&project, "enums", "NewEnum"),
+            "NewEnum2"
+        );
+        assert_eq!(new_definition_name(&project, "entities", "Enum"), "Enum");
+    }
 
     #[test]
     fn level_forms_resize_without_rebaking_or_losing_other_properties() {

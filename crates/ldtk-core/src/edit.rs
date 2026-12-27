@@ -2,6 +2,19 @@ use crate::{DeferredAutoLayers, Error, LevelKey, Project, Result};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+pub(crate) fn accepts_entity_tags(entity: &Value, layer: &Value) -> bool {
+    let tags = entity["tags"].as_array();
+    let matches = |key| {
+        layer[key].as_array().is_some_and(|wanted| {
+            wanted
+                .iter()
+                .any(|tag| tags.is_some_and(|tags| tags.contains(tag)))
+        })
+    };
+    !matches("excludedTags")
+        && (layer["requiredTags"].as_array().is_none_or(Vec::is_empty) || matches("requiredTags"))
+}
+
 /// Distinguishes a rejected placement from a click where the brush cannot place an entity.
 pub enum EntityPlacement {
     Placed,
@@ -919,31 +932,10 @@ impl Project {
     }
 
     pub fn layer_accepts_entity(&self, layer: &Value, definition: &Value) -> bool {
-        if let Some(layer_def) = layer
-            .get("layerDefUid")
-            .and_then(Value::as_i64)
+        layer["layerDefUid"]
+            .as_i64()
             .and_then(|uid| self.layer_def(uid))
-        {
-            let tags = definition.get("tags").and_then(Value::as_array);
-            let intersects = |name| {
-                layer_def
-                    .get(name)
-                    .and_then(Value::as_array)
-                    .is_some_and(|required| {
-                        required
-                            .iter()
-                            .any(|t| tags.is_some_and(|tags| tags.contains(t)))
-                    })
-            };
-            let requires_tags = layer_def
-                .get("requiredTags")
-                .and_then(Value::as_array)
-                .is_some_and(|tags| !tags.is_empty());
-            if (requires_tags && !intersects("requiredTags")) || intersects("excludedTags") {
-                return false;
-            }
-        }
-        true
+            .is_none_or(|layer_def| accepts_entity_tags(definition, layer_def))
     }
 
     fn placement_matches(
@@ -1008,7 +1000,7 @@ impl Project {
     ) -> Result<bool> {
         self.edit_document(|p| {
             let layer = p
-                .layer(key, layer_index)
+                .layer_summary(key, layer_index)
                 .ok_or_else(|| invalid("layer not found"))?;
             let entity = layer["entityInstances"]
                 .get(index)
@@ -1037,7 +1029,9 @@ impl Project {
             let initial = ["width", "height"].map(|k| d[k].as_i64().unwrap_or(1) as i32);
             let requested = ["width", "height"].map(|k| entity[k].as_i64().unwrap_or(1) as i32);
             let [width, height] = crate::constrained_entity_size(d, requested, initial, None);
-            let layer = p.layer_mut(key, layer_index).expect("resolved layer");
+            let layer = p
+                .layer_summary_mut(key, layer_index)
+                .expect("resolved layer");
             let converted = &mut layer["entityInstances"][index];
             converted["defUid"] = json!(def_uid);
             converted["width"] = json!(width);
@@ -1047,7 +1041,8 @@ impl Project {
                 p.apply_field_values(key, Some(&iid), fields)?;
             }
             p.check_converted_references(&iid)?;
-            p.refresh_derived_data()?;
+            // Conversion preserves the IID and its location, including incoming links.
+            p.refresh_level_entities(key)?;
             Ok(true)
         })
     }

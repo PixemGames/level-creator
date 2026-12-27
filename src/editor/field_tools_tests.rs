@@ -271,6 +271,36 @@ fn value(f: &Fixture) -> Value {
 }
 
 #[test]
+fn packed_world_reference_filter_keeps_source_and_destination_tiles_packed() {
+    let mut f = fixture(false);
+    let ctx = egui::Context::default();
+    start(&mut f, &ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.ldtk");
+    let p = f.app.project.as_mut().unwrap();
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+    *p = Project::load(path).unwrap().into();
+    f.app.world = true;
+    f.app.update_reference_world_preview(f.target);
+    let pick = f.app.reference_pick.as_ref().unwrap();
+    assert!(!pick.empty_world_preview);
+    let p = f.app.project.as_ref().unwrap();
+    assert!(
+        f.app
+            .reference_target_at(p, pick, f.source, [32., 32.])
+            .is_none()
+    );
+    let (_, target) = f
+        .app
+        .reference_target_at(p, pick, f.target, [96., 96.])
+        .unwrap();
+    assert_eq!(target["iid"], f.target_iid);
+    let levels = &mut f.app.project.as_mut().unwrap().external_levels;
+    assert_eq!(levels.release_unused() + levels.release_unused(), 0);
+}
+
+#[test]
 fn canvas_reference_pick_crosses_levels_returns_to_source_and_follow_button_navigates() {
     let mut f = fixture(false);
     let ctx = egui::Context::default();

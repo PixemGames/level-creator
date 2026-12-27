@@ -904,14 +904,18 @@ impl Project {
                 continue;
             }
 
-            let Some(level) = self.level(key) else {
+            let Some(level) = self.level_summary(key) else {
                 continue;
             };
+            let packed = self.world_layers(key);
             let updates = arr(&level["layerInstances"])
                 .iter()
                 .enumerate()
                 .filter_map(|(index, layer)| {
-                    let tiles = layer["autoLayerTiles"].as_array()?;
+                    let generated = packed.map(|layers| layers[index].generated_tiles());
+                    let tiles = generated
+                        .as_deref()
+                        .unwrap_or_else(|| arr(&layer["autoLayerTiles"]));
                     if tiles.is_empty() {
                         return None;
                     }

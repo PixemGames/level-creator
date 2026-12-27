@@ -813,14 +813,7 @@ impl EditorApp {
             ("layers", _) => "Layer",
             _ => "Enum",
         };
-        let name = unique_name(
-            base,
-            project.json["defs"][kind]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|d| text(d, "identifier", "")),
-        );
+        let name = new_definition_name(project, kind, base);
         let used = project.json["defs"][if kind == "entities" {
             "entities"
         } else {

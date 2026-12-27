@@ -109,36 +109,40 @@ impl EditorApp {
             self.notify_canvas_switch("Auto-layers rendering: {state}", value);
         }
     }
+    pub(super) fn layer_is_shown(&self, layer: &Value) -> bool {
+        layer["visible"] != false
+            && !self
+                .hidden
+                .contains(&layer["layerDefUid"].as_i64().unwrap_or(-1))
+    }
+
     pub(super) fn layer_visible(&self, key: LevelKey, index: usize) -> bool {
         self.project
             .as_ref()
-            .and_then(|p| p.layer(key, index))
-            .is_some_and(|l| {
-                l["visible"] != false
-                    && !self
-                        .hidden
-                        .contains(&l["layerDefUid"].as_i64().unwrap_or(-1))
-            })
+            .and_then(|p| p.layer_summary(key, index))
+            .is_some_and(|layer| self.layer_is_shown(layer))
     }
 
     pub(super) fn canvas_layer_visible(&self, key: LevelKey, index: usize) -> bool {
-        self.layer_visible(key, index)
-            && (self.details
-                || self.project.as_ref().is_some_and(|project| {
-                    let Some(layer) = project.layer(key, index) else {
-                        return false;
-                    };
-                    let uid = layer["layerDefUid"].as_i64().unwrap_or(-1);
-                    let def = project.layer_def(uid).unwrap_or(&Value::Null);
-                    canvas::layer_visible_in_tiles_only(text(layer, "__type", ""), def)
-                }))
+        let Some(project) = self.project.as_ref() else {
+            return false;
+        };
+        let Some(layer) = project.layer_summary(key, index) else {
+            return false;
+        };
+        self.layer_is_shown(layer)
+            && (self.details || {
+                let uid = layer["layerDefUid"].as_i64().unwrap_or(-1);
+                let def = project.layer_def(uid).unwrap_or(&Value::Null);
+                canvas::layer_visible_in_tiles_only(text(layer, "__type", ""), def)
+            })
     }
     pub(super) fn layer_locked(&self, key: LevelKey, index: usize) -> bool {
         !self.locked_layers.is_empty()
             && self
                 .project
                 .as_ref()
-                .and_then(|p| p.layer(key, index))
+                .and_then(|p| p.layer_summary(key, index))
                 .and_then(|l| l["iid"].as_str())
                 .is_some_and(|iid| self.locked_layers.contains(iid))
     }
@@ -160,7 +164,7 @@ impl EditorApp {
         let count = self
             .project
             .as_ref()
-            .and_then(|p| p.level(key))
+            .and_then(|p| p.level_summary(key))
             .and_then(|l| l["layerInstances"].as_array())
             .map_or(0, Vec::len);
         (0..count).filter(move |i| *i != index)
@@ -224,7 +228,7 @@ impl EditorApp {
         let Some(iid) = self
             .project
             .as_ref()
-            .and_then(|p| p.layer(key, index))
+            .and_then(|p| p.layer_summary(key, index))
             .and_then(|l| l["iid"].as_str())
             .map(str::to_owned)
         else {

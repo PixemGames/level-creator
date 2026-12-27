@@ -104,6 +104,15 @@ impl ExternalLevels {
         self.0.get(path).map(Document::summary)
     }
 
+    pub(crate) fn summaries(&self) -> impl Iterator<Item = &Value> {
+        self.0.values().map(Document::summary)
+    }
+
+    // Only metadata may be changed through this view. Preserve layer order and tile buffers.
+    pub(crate) fn summaries_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        self.0.values_mut().map(Document::summary_mut)
+    }
+
     /// Discard decoded buffers which have not been read since the last call.
     pub fn release_unused(&mut self) -> usize {
         self.release_unused_batch(true, usize::MAX)

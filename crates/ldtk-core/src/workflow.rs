@@ -36,10 +36,7 @@ pub(crate) fn reference_targets(level: &Value) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
     for owner in std::iter::once(level).chain(entities) {
         for field in owner["fieldInstances"].as_array().into_iter().flatten() {
-            if !field["__type"]
-                .as_str()
-                .is_some_and(|ty| ty.contains("EntityRef"))
-            {
+            if entity_ref_array(field).is_none() {
                 continue;
             }
             let value = &field["__value"];
@@ -274,6 +271,13 @@ fn visit_entity_fields_mut(level: &mut Value, mut f: impl FnMut(&mut Value)) {
 fn ref_iid(v: &Value) -> Option<&str> {
     v.as_str().or_else(|| v["entityIid"].as_str())
 }
+fn entity_ref_array(field: &Value) -> Option<bool> {
+    match field["__type"].as_str()? {
+        "Array<EntityRef>" => Some(true),
+        "EntityRef" => Some(false),
+        _ => None,
+    }
+}
 pub(crate) fn remap_refs(level: &mut Value, remaps: &BTreeMap<String, Value>, clear_outside: bool) {
     visit_fields_mut(level, |field| {
         remap_field_refs(field, remaps, clear_outside)
@@ -284,10 +288,8 @@ pub(crate) fn remap_field_refs(
     remaps: &BTreeMap<String, Value>,
     clear_outside: bool,
 ) {
-    let array = match field["__type"].as_str() {
-        Some("Array<EntityRef>") => true,
-        Some("EntityRef") => false,
-        _ => return,
+    let Some(array) = entity_ref_array(field) else {
+        return;
     };
     if let Some(values) = field["realEditorValues"].as_array_mut() {
         values.retain_mut(|value| {
@@ -482,45 +484,54 @@ impl Project {
         self.refresh_level_entities(key)?;
         self.refresh_level_neighbours()
     }
+    fn assign_copy_ids(
+        &mut self,
+        copy: &mut Value,
+        uid: i64,
+        remaps: &mut BTreeMap<String, Value>,
+    ) -> Result<()> {
+        copy["iid"] = iid();
+        copy["uid"] = json!(uid);
+        copy["externalRelPath"] = Value::Null;
+        copy["useAutoIdentifier"] = json!(false);
+        for layer in copy["layerInstances"].as_array_mut().into_iter().flatten() {
+            let new_iid = iid();
+            // Sparse IntGrid exports distinguish erased cells from explicit zeroes.
+            if let Some(state) = layer["iid"]
+                .as_str()
+                .and_then(|id| self.grid_presence.get(id))
+            {
+                self.grid_presence
+                    .insert(new_iid.as_str().unwrap().into(), state.clone());
+            }
+            layer["iid"] = new_iid;
+            layer["levelId"] = json!(uid);
+            for entity in layer["entityInstances"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                let old = entity["iid"]
+                    .as_str()
+                    .ok_or_else(|| invalid("entity IID missing"))?
+                    .to_owned();
+                let new = iid();
+                remaps.insert(old, new.clone());
+                entity["iid"] = new;
+            }
+        }
+        Ok(())
+    }
     pub fn duplicate_level(&mut self, key: LevelKey, name: &str) -> Result<LevelKey> {
         self.edit_document(|p| {
             unique_level(p, name)?;
             let mut copy = p
-                .level(key)
-                .ok_or_else(|| invalid("level not loaded"))?
-                .clone();
+                .clone_level_data(key)
+                .ok_or_else(|| invalid("level not loaded"))?;
             let uid = alloc_uid(p)?;
-            copy["iid"] = iid();
-            copy["uid"] = json!(uid);
             copy["identifier"] = json!(name);
-            copy["useAutoIdentifier"] = json!(false);
-            copy["externalRelPath"] = Value::Null;
             let mut remaps = BTreeMap::new();
-            if let Some(layers) = copy["layerInstances"].as_array_mut() {
-                for layer in layers {
-                    let new_iid = iid();
-                    // Sparse IntGrid exports distinguish erased cells from explicit zeroes.
-                    if let Some(state) =
-                        layer["iid"].as_str().and_then(|id| p.grid_presence.get(id))
-                    {
-                        p.grid_presence
-                            .insert(new_iid.as_str().unwrap().into(), state.clone());
-                    }
-                    layer["iid"] = new_iid;
-                    layer["levelId"] = json!(uid);
-                    if let Some(entities) = layer["entityInstances"].as_array_mut() {
-                        for entity in entities {
-                            let old = entity["iid"]
-                                .as_str()
-                                .ok_or_else(|| invalid("entity IID missing"))?
-                                .to_owned();
-                            let new = iid();
-                            remaps.insert(old, new.clone());
-                            entity["iid"] = new;
-                        }
-                    }
-                }
-            }
+            p.assign_copy_ids(&mut copy, uid, &mut remaps)?;
             // A level duplicate retargets entity fields. Its level fields keep their links.
             visit_entity_fields_mut(&mut copy, |field| remap_field_refs(field, &remaps, true));
             let new = LevelKey {
@@ -862,16 +873,14 @@ impl Project {
             return Err(invalid("invalid definition identifier"));
         }
         self.edit_document(|p| {
-            let defs = p.json["defs"][kind]
-                .as_array_mut()
-                .ok_or_else(|| invalid("definition kind not found"))?;
-            if defs
-                .iter()
+            if p.definition_name_scope(kind)
                 .any(|d| d["uid"] != uid && d["identifier"] == name)
             {
                 return Err(invalid("definition identifier already exists"));
             }
-            let d = defs
+            let d = p.json["defs"][kind]
+                .as_array_mut()
+                .ok_or_else(|| invalid("definition kind not found"))?
                 .iter_mut()
                 .find(|d| d["uid"] == uid)
                 .ok_or_else(|| invalid("definition not found"))?;
@@ -913,7 +922,32 @@ impl Project {
             p.refresh_derived_data()
         })
     }
+    pub(crate) fn auto_source_grid(&self, source: &Value) -> Result<i32> {
+        let layer = source
+            .as_i64()
+            .and_then(|id| self.layer_def(id))
+            .filter(|layer| layer["type"] == "IntGrid")
+            .ok_or_else(|| invalid("auto-layer source must be an IntGrid layer"))?;
+        layer["gridSize"]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("invalid source grid size"))
+    }
+
     pub fn update_layer_properties(&mut self, uid: i64, patch: &Value) -> Result<()> {
+        self.update_layer_properties_with_preview(uid, patch, None)
+    }
+
+    /// A palette removal clears painted cells everywhere. The editor refreshes
+    /// dependent layers only in the preview level. Batch edits have no active
+    /// preview and must refresh dependencies in every affected level.
+    pub fn update_layer_properties_with_preview(
+        &mut self,
+        uid: i64,
+        patch: &Value,
+        preview: Option<LevelKey>,
+    ) -> Result<()> {
         Self::validate_tag_patch(patch, &["uiFilterTags", "requiredTags", "excludedTags"])?;
         self.edit_document(|p| {
             let fields = patch
@@ -931,16 +965,7 @@ impl Project {
             let new_source_grid = if target["type"] == "AutoLayer"
                 && let Some(source) = fields.get("autoSourceLayerDefUid").filter(|v| !v.is_null())
             {
-                let source = source
-                    .as_i64()
-                    .and_then(|id| p.layer_def(id))
-                    .filter(|layer| layer["type"] == "IntGrid")
-                    .ok_or_else(|| invalid("auto-layer source must be an IntGrid layer"))?;
-                let grid = source["gridSize"]
-                    .as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| invalid("invalid source grid size"))?;
+                let grid = p.auto_source_grid(source)?;
                 (target["gridSize"] != grid).then_some(grid)
             } else {
                 None
@@ -1018,6 +1043,20 @@ impl Project {
                 }
                 let mut grid_presence = std::mem::take(&mut p.grid_presence);
                 for key in p.level_keys() {
+                    // A palette edit only changes cells whose value was removed.
+                    if let Some(packed) = p.world_layers(key)
+                        && packed.iter().enumerate().all(|(index, layer)| {
+                            p.layer_summary(key, index).is_some_and(|metadata| {
+                                metadata["layerDefUid"] != uid
+                                    || layer
+                                        .cells
+                                        .iter()
+                                        .all(|&cell| palette.contains(&i64::from(cell)))
+                            })
+                        })
+                    {
+                        continue;
+                    }
                     let mut removed = false;
                     let layers = p
                         .level_mut(key)
@@ -1047,9 +1086,17 @@ impl Project {
             if let Some(grid) = new_source_grid {
                 p.change_layer_grid_size(uid, grid)
             } else if palette_only {
-                // Removing a painted value invalidates the layer that lost its cells.
-                for key in palette_invalidated {
-                    p.rebuild_auto_layer(key, uid)?;
+                let changed = BTreeSet::from([uid]);
+                if let Some(key) = preview {
+                    for other in palette_invalidated.into_iter().filter(|&k| k != key) {
+                        p.rebuild_auto_layer(other, uid)?;
+                    }
+                    // Removing a group changes rules even when all cells survive.
+                    p.update_auto_layers_after_selection(key, &changed, None)?;
+                } else {
+                    for key in palette_invalidated {
+                        p.update_auto_layers_after_selection(key, &changed, None)?;
+                    }
                 }
                 p.refresh_derived_data()
             } else {
@@ -1139,14 +1186,7 @@ impl Project {
                 && let Some(defs) = p.json["defs"]["layers"].as_array_mut()
             {
                 for d in defs {
-                    if let Some(blockers) = d["layerUidsPreventingAutoTilingHere"].as_array_mut() {
-                        blockers.retain(|blocker| blocker.as_i64() != Some(uid));
-                    }
-                    for k in ["autoSourceLayerDefUid", "autoTilesKilledByOtherLayerUid"] {
-                        if d[k] == uid {
-                            d[k] = Value::Null;
-                        }
-                    }
+                    detach_layer_links(d, uid, None);
                 }
             }
             if kind == "tilesets" {
@@ -1279,17 +1319,10 @@ impl Project {
                 .entry(tileset["uid"].as_i64())
                 .or_insert_with(|| tileset["relPath"].clone());
         }
-        let enum_defs = [
-            self.json["defs"]["enums"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-            self.json["defs"]["externalEnums"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-        ]
-        .concat();
+        let enum_defs = self
+            .definition_name_scope("enums")
+            .cloned()
+            .collect::<Vec<_>>();
         let identifier_style = self.json["identifierStyle"]
             .as_str()
             .unwrap_or("Capitalize")
@@ -1394,6 +1427,94 @@ impl Project {
         Ok(())
     }
 }
+fn convert_layer_instance(
+    layer: &mut Value,
+    kind: &str,
+    allow_loss: bool,
+    presence: &mut GridPresences,
+) -> Result<()> {
+    if !allow_loss {
+        let loses_grid = kind != "IntGrid"
+            && layer["intGridCsv"]
+                .as_array()
+                .is_some_and(|vs| vs.iter().any(|v| *v != 0));
+        let loses_entities = kind != "Entities"
+            && layer["entityInstances"]
+                .as_array()
+                .is_some_and(|vs| !vs.is_empty());
+        let loses_tiles = kind != "Tiles"
+            && layer["gridTiles"]
+                .as_array()
+                .is_some_and(|vs| !vs.is_empty());
+        if loses_grid || loses_entities || loses_tiles {
+            return Err(invalid(
+                "layer conversion would discard content; explicit allow_loss is required",
+            ));
+        }
+    }
+    // The transaction already owns these tiles. Move them into the manual
+    // layer and rewrite only the grid coordinates and selection indices.
+    let mut tiles = match layer["autoLayerTiles"].take() {
+        Value::Array(tiles) if kind == "Tiles" => tiles,
+        _ => Vec::new(),
+    };
+    let width = layer["__cWid"].as_i64().unwrap_or(1).max(1);
+    let grid = layer["__gridSize"].as_i64().unwrap_or(1).max(1);
+    for tile in &mut tiles {
+        if !tile.is_object() {
+            return Err(invalid("invalid auto-layer tile"));
+        }
+        let x = tile["px"][0].as_i64().unwrap_or(0) / grid;
+        let y = tile["px"][1].as_i64().unwrap_or(0) / grid;
+        let index = y
+            .checked_mul(width)
+            .and_then(|row| row.checked_add(x))
+            .ok_or_else(|| invalid("tile index out of range"))?;
+        tile["px"] = json!([x * grid, y * grid]);
+        tile["d"] = json!([index]);
+    }
+    layer["gridTiles"] = Value::Array(tiles);
+    layer["autoLayerTiles"] = json!([]);
+    if kind != "Entities" {
+        layer["entityInstances"] = json!([]);
+    }
+    if let Some(iid) = layer["iid"].as_str() {
+        if kind == "IntGrid" {
+            presence.insert(iid.into(), GridPresence::empty());
+        } else {
+            presence.remove(iid);
+        }
+    }
+    let count = if kind == "IntGrid" {
+        layer["__cWid"]
+            .as_u64()
+            .unwrap_or(0)
+            .checked_mul(layer["__cHei"].as_u64().unwrap_or(0))
+            .filter(|n| *n <= MAX_LAYER_CELLS as u64)
+            .ok_or_else(|| invalid("IntGrid allocation too large"))?
+    } else {
+        0
+    };
+    layer["intGridCsv"] = Value::Array(vec![Value::from(0); count as usize]);
+    layer["__type"] = json!(kind);
+    Ok(())
+}
+
+// Removing or converting the source must not discard the target's rules.
+fn detach_layer_links(def: &mut Value, uid: i64, new_kind: Option<&str>) {
+    if new_kind != Some("IntGrid") && def["autoSourceLayerDefUid"] == uid {
+        def["autoSourceLayerDefUid"] = Value::Null;
+    }
+    if !matches!(new_kind, Some("IntGrid" | "Tiles")) {
+        if let Some(blockers) = def["layerUidsPreventingAutoTilingHere"].as_array_mut() {
+            blockers.retain(|blocker| blocker.as_i64() != Some(uid));
+        }
+        if def["autoTilesKilledByOtherLayerUid"] == uid {
+            def["autoTilesKilledByOtherLayerUid"] = Value::Null;
+        }
+    }
+}
+
 fn clear_tileset_references(v: &mut Value, uid: i64) {
     match v {
         Value::Object(m) => {
@@ -1421,15 +1542,9 @@ fn clear_tileset_references(v: &mut Value, uid: i64) {
     }
 }
 fn refresh_refs(field: &mut Value, refs: &EntityReferences) {
-    if !field["__type"]
-        .as_str()
-        .is_some_and(|s| s.contains("EntityRef"))
-    {
+    let Some(array) = entity_ref_array(field) else {
         return;
-    }
-    let array = field["__type"]
-        .as_str()
-        .is_some_and(|s| s.starts_with("Array<"));
+    };
     if let Some(values) = field["realEditorValues"].as_array_mut() {
         if array {
             values.retain(|v| {
@@ -1885,23 +2000,55 @@ impl Project {
     }
     /// Explicitly discard incompatible content. Auto-layer tiles can be flattened into Tiles.
     pub fn convert_layer_type(&mut self, uid: i64, kind: &str, allow_loss: bool) -> Result<()> {
-        self.edit_document(|p|{if !["IntGrid","Entities","Tiles","AutoLayer"].contains(&kind){return Err(invalid("unknown layer type"));}let d=p.layer_def(uid).ok_or_else(||invalid("layer definition not found"))?.clone();if d["type"]==kind{return Ok(());}
- let mut grid_presence = std::mem::take(&mut p.grid_presence);
- for key in p.level_keys(){let l=p.level_mut(key).ok_or_else(||invalid("level not loaded"))?;if let Some(ls)=l["layerInstances"].as_array_mut(){for layer in ls{if layer["layerDefUid"]!=uid{continue;}let loses_grid=kind!="IntGrid"&&layer["intGridCsv"].as_array().is_some_and(|vs|vs.iter().any(|v|*v!=0));let loses_entities=kind!="Entities"&&layer["entityInstances"].as_array().is_some_and(|vs|!vs.is_empty());let loses_tiles=kind!="Tiles"&&layer["gridTiles"].as_array().is_some_and(|vs|!vs.is_empty());if !allow_loss&&(loses_grid||loses_entities||loses_tiles){return Err(invalid("layer conversion would discard content; explicit allow_loss is required"));}
- if kind=="Tiles"&&d["type"]!="Tiles"{let w=layer["__cWid"].as_i64().unwrap_or(1).max(1);let g=layer["__gridSize"].as_i64().unwrap_or(1).max(1);let mut tiles=layer["autoLayerTiles"].as_array().cloned().unwrap_or_default();for t in &mut tiles{let x=t["px"][0].as_i64().unwrap_or(0)/g;let y=t["px"][1].as_i64().unwrap_or(0)/g;t["px"]=json!([x*g,y*g]);t["d"]=json!([y*w+x]);}layer["gridTiles"]=json!(tiles);}else if kind!="Tiles"{layer["gridTiles"]=json!([]);}
-if kind!="Entities"{layer["entityInstances"]=json!([]);}
-if let Some(iid) = layer["iid"].as_str() {
-    if kind == "IntGrid" {
-        grid_presence.insert(iid.into(), GridPresence::empty());
-    } else {
-        grid_presence.remove(iid);
-    }
-}
-if kind=="IntGrid"{let count=layer["__cWid"].as_u64().unwrap_or(0).checked_mul(layer["__cHei"].as_u64().unwrap_or(0)).filter(|n|*n<=MAX_LAYER_CELLS as u64).ok_or_else(||invalid("IntGrid allocation too large"))?;layer["intGridCsv"]=json!(vec![0;count as usize]);}else{layer["intGridCsv"]=json!([]);}layer["__type"]=json!(kind);layer["autoLayerTiles"]=json!([]);}}}
- p.grid_presence = grid_presence;
- let def=p.json["defs"]["layers"].as_array_mut().expect("found layers").iter_mut().find(|d|d["uid"]==uid).expect("found definition");def["type"]=json!(kind);def["__type"]=json!(kind);if kind=="Tiles"||kind=="Entities"{def["autoRuleGroups"]=json!([]);def["autoSourceLayerDefUid"]=Value::Null;}
-if kind=="IntGrid"&&def["intGridValues"].as_array().is_none_or(|vs|vs.is_empty()){def["intGridValues"]=json!([{"value":1,"identifier":null,"color":"#000000","tile":null,"groupUid":0}]);}
-if kind!="IntGrid"{for other in p.json["defs"]["layers"].as_array_mut().expect("found layers"){if other["autoSourceLayerDefUid"]==uid{other["autoSourceLayerDefUid"]=Value::Null;other["autoRuleGroups"]=json!([]);}}}p.refresh_derived_data()})
+        if !matches!(kind, "IntGrid" | "Entities" | "Tiles" | "AutoLayer") {
+            return Err(invalid("unknown layer type"));
+        }
+        let def = self
+            .layer_def(uid)
+            .ok_or_else(|| invalid("layer definition not found"))?;
+        if def["type"] == kind {
+            return Ok(());
+        }
+        self.edit_document(|p| {
+            let mut grid_presence = std::mem::take(&mut p.grid_presence);
+            for key in p.level_keys() {
+                let level = p.level_mut(key).ok_or_else(|| invalid("level not loaded"))?;
+                for layer in level["layerInstances"].as_array_mut().into_iter().flatten() {
+                    if layer["layerDefUid"] == uid {
+                        convert_layer_instance(layer, kind, allow_loss, &mut grid_presence)?;
+                    }
+                }
+            }
+            p.grid_presence = grid_presence;
+            let defs = p.json["defs"]["layers"].as_array_mut().expect("found layers");
+            let def = defs.iter_mut().find(|d|d["uid"] == uid).expect("found definition");
+            def["type"] = json!(kind);
+            def["__type"] = json!(kind);
+            if matches!(kind, "Tiles" | "Entities") {
+                def["autoRuleGroups"] = json!([]);
+                def["autoSourceLayerDefUid"] = Value::Null;
+            }
+            if kind == "IntGrid" && def["intGridValues"].as_array().is_none_or(Vec::is_empty) {
+                def["intGridValues"] = json!([{"value":1,"identifier":null,"color":"#000000","tile":null,"groupUid":0}]);
+            }
+            // Capture dependencies before unlinking. A blocker converted to
+            // another valid type can still have a different occupied area.
+            let mut affected = Vec::new();
+            for other in defs {
+                if (other["autoSourceLayerDefUid"] == uid || crate::autotile::blocks_auto_layer(other, uid))
+                    && let Some(target) = other["uid"].as_i64()
+                {
+                    affected.push(target);
+                }
+                detach_layer_links(other, uid, Some(kind));
+            }
+            for key in p.level_keys() {
+                for &target in &affected {
+                    p.rebuild_auto_layer(key, target)?;
+                }
+            }
+            p.refresh_derived_data()
+        })
     }
 }
 impl Project {
@@ -1934,23 +2081,8 @@ impl Project {
             let def = p
                 .definition("entities", entity["defUid"].as_i64().unwrap_or(-1))
                 .ok_or_else(|| invalid("entity definition missing"))?;
-            if let Some(layer) = p.layer_def(destination["layerDefUid"].as_i64().unwrap_or(-1)) {
-                let tags = def["tags"].as_array();
-                let matches = |name| {
-                    layer[name].as_array().is_some_and(|wanted| {
-                        wanted
-                            .iter()
-                            .any(|t| tags.is_some_and(|tags| tags.contains(t)))
-                    })
-                };
-                if (layer["requiredTags"]
-                    .as_array()
-                    .is_some_and(|tags| !tags.is_empty())
-                    && !matches("requiredTags"))
-                    || matches("excludedTags")
-                {
-                    return Err(invalid("destination layer excludes this entity's tags"));
-                }
+            if !p.layer_accepts_entity(destination, def) {
+                return Err(invalid("destination layer excludes this entity's tags"));
             }
             let targets = entity["iid"]
                 .as_str()
@@ -1992,24 +2124,20 @@ fn smart_color(
             continue;
         }
         let f = fields?.iter().find(|f| f["defUid"] == d["uid"])?;
-        let values = if f["__type"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("Array<"))
-        {
-            f["__value"].as_array().cloned().unwrap_or_default()
+        let kind = f["__type"].as_str().unwrap_or("");
+        let values = if kind.starts_with("Array<") {
+            f["__value"].as_array().map_or(&[][..], Vec::as_slice)
         } else {
-            vec![f["__value"].clone()]
+            std::slice::from_ref(&f["__value"])
         };
         for v in values {
             if v.is_null() {
                 continue;
             }
-            if f["__type"].as_str().is_some_and(|s| s.contains("Color")) {
-                return Some(v);
+            if matches!(kind, "Color" | "Array<Color>") {
+                return Some(v.clone());
             }
-            if let Some(name) = f["__type"]
-                .as_str()
-                .and_then(|s| s.trim_end_matches('>').split_once('.').map(|(_, s)| s))
+            if let Some((_, name)) = kind.trim_end_matches('>').split_once('.')
                 && let Some(color) = enums
                     .iter()
                     .find(|e| e["identifier"] == name)
@@ -2051,7 +2179,7 @@ impl Project {
         index: usize,
     ) -> Result<LevelKey> {
         self.edit_document(|p| {
-            p.level(key)
+            p.level_summary(key)
                 .ok_or_else(|| invalid("source level not loaded"))?;
             let target_len = container(p, world)?["levels"]
                 .as_array()
@@ -2072,60 +2200,49 @@ impl Project {
     }
     pub fn duplicate_world(&mut self, index: usize, name: &str) -> Result<usize> {
         self.edit_document(|p| {
-            let original = container(p, Some(index))?.clone();
-            let source_levels = p
-                .level_keys_in_world(Some(index))
-                .map(|k| {
-                    p.level(k)
-                        .cloned()
-                        .ok_or_else(|| invalid("source level not loaded"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let new_index = p.add_world(name)?;
-            let mut world = original;
+            let mut world = container(p, Some(index))?.clone();
             world["iid"] = iid();
             world["identifier"] = json!(name);
-            let mut levels = vec![];
+            let levels = world["levels"]
+                .as_array_mut()
+                .ok_or_else(|| invalid("levels missing"))?;
+            // Inline levels were copied with the world. Load only the external stubs.
+            for (key, level) in p.level_keys_in_world(Some(index)).zip(levels.iter_mut()) {
+                if level["externalRelPath"].is_string() {
+                    *level = p
+                        .clone_level_data(key)
+                        .ok_or_else(|| invalid("source level not loaded"))?;
+                }
+            }
+            let new_index = p.add_world(name)?;
+            let uids = alloc_uids(p, levels.len())?;
             let mut remaps = BTreeMap::new();
-            let mut names = std::collections::BTreeSet::new();
-            for mut level in source_levels {
-                let uid = alloc_uid(p)?;
-                level["uid"] = json!(uid);
-                level["iid"] = iid();
-                level["externalRelPath"] = Value::Null;
-                level["useAutoIdentifier"] = json!(false);
+            let mut names: BTreeSet<_> = p
+                .iter_level_keys()
+                .filter_map(|key| {
+                    p.level_summary(key)?["identifier"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect();
+            for (level, uid) in levels.iter_mut().zip(uids) {
+                p.assign_copy_ids(level, uid, &mut remaps)?;
                 let original = level["identifier"].as_str().unwrap_or("Level");
                 let mut name = format!("{original}_copy");
+                if !valid_identifier(&name) {
+                    return Err(invalid("invalid level identifier"));
+                }
                 let mut suffix = 2;
-                while names.contains(&name) || unique_level(p, &name).is_err() {
+                while names.contains(&name) {
                     name = format!("{original}_copy{suffix}");
                     suffix += 1;
                 }
                 names.insert(name.clone());
-                level["identifier"] = json!(name);
-                if let Some(layers) = level["layerInstances"].as_array_mut() {
-                    for layer in layers {
-                        layer["iid"] = iid();
-                        layer["levelId"] = json!(uid);
-                        if let Some(es) = layer["entityInstances"].as_array_mut() {
-                            for e in es {
-                                let old = e["iid"]
-                                    .as_str()
-                                    .ok_or_else(|| invalid("entity IID missing"))?
-                                    .to_owned();
-                                let new = iid();
-                                remaps.insert(old, new.clone());
-                                e["iid"] = new;
-                            }
-                        }
-                    }
-                }
-                levels.push(level);
+                level["identifier"] = Value::String(name);
             }
-            for level in &mut levels {
+            for level in levels {
                 remap_refs(level, &remaps, true);
             }
-            world["levels"] = json!(levels);
             p.json["worlds"][new_index] = world;
             p.refresh_derived_data()?;
             Ok(new_index)

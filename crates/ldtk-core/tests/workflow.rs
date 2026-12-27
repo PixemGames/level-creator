@@ -684,15 +684,32 @@ fn layer_conversion_requires_explicit_data_loss_and_can_bake_auto_tiles() {
     let mut p = Project::new();
     let uid = p.add_layer("Cells", "IntGrid", 16).unwrap();
     p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
-    p.layer_mut(K, 0).unwrap()["autoLayerTiles"] =
-        json!([{"px":[0,0],"src":[0,0],"t":0,"f":0,"a":1,"d":[7,0,0]}]);
+    p.layer_mut(K, 0).unwrap()["autoLayerTiles"] = json!([{"px":[0,0],"src":[0,0],"t":0,"f":0,"a":1,"d":[7,0,0]},
+               {"px":[20,33],"src":[8,16],"t":3,"f":1,"a":0.5,"d":[7,1,2],"extra":42}]);
     let old = p.json.clone();
     assert!(p.convert_layer_type(uid, "Tiles", false).is_err());
     assert_eq!(p.json, old);
     p.convert_layer_type(uid, "Tiles", true).unwrap();
     assert_eq!(p.layer(K, 0).unwrap()["__type"], "Tiles");
     assert_eq!(p.layer(K, 0).unwrap()["gridTiles"][0]["d"], json!([0]));
+    assert_eq!(
+        p.layer(K, 0).unwrap()["gridTiles"][1],
+        json!({"px":[16,32],"src":[8,16],"t":3,"f":1,"a":0.5,"d":[33],"extra":42})
+    );
+    assert_eq!(p.layer(K, 0).unwrap()["autoLayerTiles"], json!([]));
     assert_eq!(p.layer(K, 0).unwrap()["intGridCsv"], json!([]));
+}
+#[test]
+fn malformed_auto_tiles_abort_conversion_without_discarding_the_grid() {
+    let mut p = Project::new();
+    let uid = p.add_layer("Cells", "IntGrid", 16).unwrap();
+    p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
+    for invalid in [json!(false), json!({"px":[256, i64::MAX]})] {
+        p.layer_mut(K, 0).unwrap()["autoLayerTiles"] = json!([{"px":[0,0]}, invalid]);
+        let original = p.json.clone();
+        assert!(p.convert_layer_type(uid, "Tiles", true).is_err());
+        assert_eq!(p.json, original);
+    }
 }
 #[test]
 fn gridvania_grid_resize_preserves_defaults_until_world_tidy() {
@@ -1149,6 +1166,80 @@ fn moving_level_between_worlds_rewrites_cross_document_entity_refs() {
         p.json["worlds"][world]["iid"]
     );
 }
+#[test]
+fn enum_names_containing_entity_ref_keep_scalar_and_array_fields() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("world.ldtk");
+    let mut p = sample();
+    let actor = p.json["defs"]["entities"][0]["uid"].as_i64().unwrap();
+    let owner = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    p.add_enum_definition("EntityRefMode", &["Local", "Remote"])
+        .unwrap();
+    let policy = p
+        .add_field_definition(None, "Policy", "LocalEnum.EntityRefMode", false)
+        .unwrap();
+    let modes = p
+        .add_field_definition(Some(actor), "Modes", "LocalEnum.EntityRefMode", true)
+        .unwrap();
+    p.set_field_value(K, None, policy, json!("Remote")).unwrap();
+    p.set_field_value(K, Some(&owner), modes, json!(["Local", "Remote"]))
+        .unwrap();
+    p.set_external_levels(true).unwrap();
+    p.save(&path).unwrap();
+    let mut p = Project::load(&path).unwrap();
+    let other = p.add_level(None, "Other", 64, 64).unwrap();
+    p.remove_level(other).unwrap();
+    let level = p.level(K).unwrap();
+    assert_eq!(level["fieldInstances"][0]["__value"], "Remote");
+    assert_eq!(
+        level["fieldInstances"][0]["realEditorValues"][0]["params"][0],
+        "Remote"
+    );
+    let field = &level["layerInstances"][0]["entityInstances"][0]["fieldInstances"][0];
+    assert_eq!(field["__value"], json!(["Local", "Remote"]));
+    assert_eq!(field["realEditorValues"][1]["params"][0], "Remote");
+}
+
+#[test]
+fn entity_smart_color_resolves_enum_color_names_for_scalars_and_arrays() {
+    for array in [false, true] {
+        let mut p = sample();
+        let actor = p.json["defs"]["entities"][0]["uid"].as_i64().unwrap();
+        let owner = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        p.add_enum_definition("TeamColor", &["Ocean"]).unwrap();
+        p.json["defs"]["enums"][0]["values"][0]["color"] = json!(0x1234AB);
+        let field = p
+            .add_field_definition(Some(actor), "Team", "LocalEnum.TeamColor", array)
+            .unwrap();
+        let value = if array {
+            json!(["Ocean"])
+        } else {
+            json!("Ocean")
+        };
+        p.set_field_value(K, Some(&owner), field, value.clone())
+            .unwrap();
+        let entity = &p.layer(K, 0).unwrap()["entityInstances"][0];
+        assert_eq!(entity["fieldInstances"][0]["__value"], value);
+        assert_eq!(entity["__smartColor"], "#1234AB");
+    }
+}
+
+#[test]
+fn duplicate_world_rejects_invalid_source_names_before_trying_suffixes() {
+    let mut p = sample();
+    p.enable_multiworlds().unwrap();
+    p.json["worlds"][0]["levels"][0]["identifier"] = json!("Bad Name");
+    let before = p.json.clone();
+    assert!(p.duplicate_world(0, "Copy").is_err());
+    assert_eq!(p.json, before);
+}
+
 #[test]
 fn duplicate_world_regenerates_all_level_layer_entity_ids() {
     let mut p = Project::new();

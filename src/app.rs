@@ -1477,7 +1477,10 @@ impl EditorApp {
         let Some(project) = &self.project else {
             return;
         };
-        let Some(layer) = self.selected.and_then(|key| project.layer(key, self.layer)) else {
+        let Some(layer) = self
+            .selected
+            .and_then(|key| project.layer_summary(key, self.layer))
+        else {
             return;
         };
         match text(layer, "__type", "") {

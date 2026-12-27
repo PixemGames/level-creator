@@ -877,7 +877,7 @@ impl EditorApp {
         let Some(project) = &self.project else {
             return vec![];
         };
-        let Some(level) = self.selected.and_then(|k| project.level(k)) else {
+        let Some(level) = self.selected.and_then(|k| project.level_summary(k)) else {
             return vec![];
         };
         let selected =

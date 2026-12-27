@@ -284,7 +284,7 @@ impl Project {
             }
             for key in p.level_keys() {
                 let level = p
-                    .level_mut(key)
+                    .level_summary_mut(key)
                     .ok_or_else(|| invalid("all external levels must be loaded"))?;
                 rename_definition(level, style);
                 visit_fields_mut(level, |field| {

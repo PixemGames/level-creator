@@ -26,6 +26,23 @@ fn sample() -> (Project, i64, i64, i64, i64) {
     (p, from, to, a, b)
 }
 #[test]
+fn transfer_counts_and_individual_moves_agree_when_exclusions_override_required_tags() {
+    let (mut p, from, to, _, _) = sample();
+    p.update_layer_properties(
+        to,
+        &json!({"requiredTags":["actor","item"],"excludedTags":["item"]}),
+    )
+    .unwrap();
+    let key = p.level_keys()[0];
+    assert_eq!(p.count_entities_to_transfer(from, to, "all.*").unwrap(), 2);
+    let before = p.json.clone();
+    assert!(p.transfer_entity(key, 0, 1, key, 1, 32, 32).is_err());
+    assert_eq!(p.json, before);
+    p.transfer_entity(key, 0, 0, key, 1, 24, 16).unwrap();
+    assert_eq!(p.count_entities_to_transfer(from, to, "all.*").unwrap(), 1);
+}
+
+#[test]
 fn all_filter_moves_only_allowed_instances_across_levels_with_identity_and_refs() {
     let (mut p, from, to, a, _) = sample();
     let key = p.level_keys()[0];

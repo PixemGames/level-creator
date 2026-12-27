@@ -51,37 +51,22 @@ pub(super) fn field_value<'a>(owner: &'a Value, def: &Value) -> Cow<'a, Value> {
         }
     })
 }
-fn enum_definition<'a>(project: &'a Project, fd: &Value) -> Option<&'a Value> {
+// User-defined enum names may contain any of the built-in type names.
+pub(super) fn field_kind(fd: &Value) -> &str {
     let ty = text(fd, "__type", "");
-    let ty = ty
-        .strip_prefix("Array<")
+    ty.strip_prefix("Array<")
         .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(ty);
-    let name = ty
-        .strip_prefix("LocalEnum.")
-        .or_else(|| ty.strip_prefix("ExternEnum."));
-    let id = fd["type"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("F_Enum("))
-        .and_then(|s| s.strip_suffix(')'))
-        .and_then(|s| s.parse::<i64>().ok());
-    values(&project.json["defs"]["enums"])
-        .iter()
-        .chain(values(&project.json["defs"]["externalEnums"]))
-        .find(|e| name.is_some_and(|n| e["identifier"] == n) || id.is_some_and(|id| e["uid"] == id))
+        .unwrap_or(ty)
 }
+
 pub(super) fn enum_value<'a>(project: &'a Project, fd: &Value, value: &Value) -> Option<&'a Value> {
-    project.enum_value(
-        enum_definition(project, fd)?["uid"].as_i64()?,
-        value.as_str()?,
-    )
+    project.resolve_field_enum(fd, value).map(|(_, item)| item)
 }
 pub(super) fn value_icon(project: &Project, fd: &Value, value: &Value) -> Option<Value> {
     if value.is_object() && value["tilesetUid"].is_i64() {
         return Some(value.clone());
     }
-    let en = enum_definition(project, fd)?;
-    let ev = enum_value(project, fd, value)?;
+    let (en, ev) = project.resolve_field_enum(fd, value)?;
     let mut tile = ev["tileRect"].clone();
     if !tile.is_object() {
         return None;
@@ -164,11 +149,7 @@ fn display_value(value: &Value, fd: &Value) -> String {
     if value.is_null() {
         return "null".into();
     }
-    let kind = text(fd, "__type", "");
-    let kind = kind
-        .strip_prefix("Array<")
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(kind);
+    let kind = field_kind(fd);
     if kind == "Bool" && fd["editorDisplayMode"] == "ValueOnly" {
         return format!(
             "{}{}",
@@ -218,9 +199,7 @@ impl Scene<'_> {
         {
             return Some("Array too long".into());
         }
-        let kind = text(fd, "__type", "")
-            .trim_start_matches("Array<")
-            .trim_end_matches('>');
+        let kind = field_kind(fd);
         for item in items {
             if item.is_null() {
                 if fd["canBeNull"] != true
@@ -323,6 +302,7 @@ impl Scene<'_> {
         if error.is_some() && mode != "NameAndValue" {
             label = format!("{}{}", text(fd, "identifier", ""), label);
         }
+        let kind = field_kind(fd);
         let mut parts = Vec::new();
         if mode.starts_with("ArrayCount") {
             parts.push(Part::Text(format!("{} value(s)", items.len())))
@@ -333,12 +313,12 @@ impl Scene<'_> {
                 }
                 if let Some(icon) = value_icon(self.project, fd, item) {
                     parts.push(Part::Icon(icon))
-                } else if text(fd, "__type", "").contains("Color") {
+                } else if kind == "Color" {
                     parts.push(Part::Color(theme::color(
                         item.as_str().unwrap_or("#000000"),
                     )))
                 } else {
-                    let mut value = if text(fd, "__type", "").contains("EntityRef") {
+                    let mut value = if kind == "EntityRef" {
                         let iid = item["entityIid"]
                             .as_str()
                             .or_else(|| item.as_str())
@@ -357,8 +337,7 @@ impl Scene<'_> {
                     } else {
                         display_value(item, fd)
                     };
-                    if fd["editorCutLongValues"] == true
-                        && !(text(fd, "__type", "").contains("Bool") && mode == "ValueOnly")
+                    if fd["editorCutLongValues"] == true && !(kind == "Bool" && mode == "ValueOnly")
                     {
                         value = value
                             .chars()
@@ -379,11 +358,7 @@ impl Scene<'_> {
                 parts.push(Part::Text("--empty--".into()))
             }
         }
-        let kind = text(fd, "__type", "");
-        let vertical = array
-            && ["String", "Multilines", "FilePath", "EntityRef"]
-                .iter()
-                .any(|k| kind.contains(k));
+        let vertical = array && matches!(kind, "String" | "Multilines" | "FilePath" | "EntityRef");
         if parts.is_empty() && error.is_none() {
             None
         } else {
@@ -399,7 +374,7 @@ impl Scene<'_> {
                 scale: number(fd, "editorDisplayScale", 1.) * self.options.ui_scale,
                 has_text,
                 vertical,
-                wrap: array && kind.contains("Point"),
+                wrap: array && kind == "Point",
                 error,
                 label_brighten: if mode == "NameAndValue" { 0.3 } else { 0. },
                 value_brighten: if matches!(mode, "NameAndValue" | "ValueOnly") {
@@ -1485,6 +1460,27 @@ mod tests {
         assert!(enum_value(&project, &fd, &json!("Heavy sword")).is_none());
     }
     #[test]
+    fn enum_icons_and_colors_use_uid_before_the_cached_type_name() {
+        let mut project = Project::new();
+        project.json["defs"]["enums"] = json!([
+            {"uid":1,"identifier":"Old","iconTilesetUid":11,
+             "values":[{"id":"Fire","color":1,"tileRect":{"x":0}}]},
+            {"uid":2,"identifier":"Renamed","iconTilesetUid":22,
+             "values":[{"id":"Fire","color":2,"tileRect":{"x":16}}]}
+        ]);
+        let mut field = json!({"__type":"Array<LocalEnum.Old>","type":"F_Enum(2)"});
+        let value = json!("Fire");
+        assert_eq!(enum_value(&project, &field, &value).unwrap()["color"], 2);
+        assert_eq!(
+            value_icon(&project, &field, &value).unwrap(),
+            json!({"x":16,"tilesetUid":22})
+        );
+        field["type"] = json!("F_Enum(3)");
+        assert!(value_icon(&project, &field, &value).is_none());
+        field["type"] = Value::Null;
+        assert_eq!(enum_value(&project, &field, &value).unwrap()["color"], 1);
+    }
+    #[test]
     fn source_field_width_is_in_bitmap_pixels_at_retina_dpi() {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(2.);
@@ -1545,6 +1541,33 @@ mod tests {
         assert_eq!(index.target("target").unwrap().0.level, 0);
     }
 
+    fn with_field_scene(project: &Project, check: impl FnOnce(&Scene<'_>)) {
+        let ctx = egui::Context::default();
+        let view = crate::viewport::Viewport::default();
+        let hidden = std::collections::HashSet::new();
+        let options = super::super::render_tests::options(
+            &hidden,
+            LevelKey {
+                world: None,
+                level: 0,
+            },
+        );
+        let mut assets = crate::assets::Assets::default();
+        let scene = Scene {
+            ctx: &ctx,
+            project,
+            view: &view,
+            canvas: Rect::EVERYTHING,
+            projection_origin: Rect::EVERYTHING.min.into(),
+            options: &options,
+            assets: &mut assets,
+            entity_index: EntityIndex::new(project),
+            file_states: Default::default(),
+            next_tile_change_ms: None,
+        };
+        check(&scene);
+    }
+
     #[test]
     fn validation_labels_match_installed_original_js_vectors() {
         let oracle: Value =
@@ -1554,85 +1577,89 @@ mod tests {
             json!([{"uid":1,"identifier":"Owner"},{"uid":2,"identifier":"Target","tags":[]}]);
         project.json["levels"] =
             json!([{"layerInstances":[{"entityInstances":[{"iid":"exists","defUid":2}]}]}]);
-        let ctx = egui::Context::default();
-        let view = crate::viewport::Viewport::default();
-        let hidden = std::collections::HashSet::new();
-        let options = super::super::render_tests::options(
-            &hidden,
-            LevelKey {
-                world: None,
-                level: 0,
-            },
-        );
-        let mut assets = crate::assets::Assets::default();
-        let scene = Scene {
-            ctx: &ctx,
-            project: &project,
-            view: &view,
-            canvas: Rect::EVERYTHING,
-            projection_origin: Rect::EVERYTHING.min.into(),
-            options: &options,
-            assets: &mut assets,
-            entity_index: EntityIndex::new(&project),
-            file_states: Default::default(),
-            next_tile_change_ms: None,
-        };
-        for case in values(&oracle["fields"]) {
-            let owner = json!({"defUid":1,"fieldInstances":[{"defUid":3,"__value":case["value"]}]});
-            let fd = json!({"uid":3,"__type":case["kind"],"isArray":case["isArray"],"canBeNull":case["canBeNull"].as_bool().unwrap_or(true),"arrayMinLength":case["arrayMinLength"],"arrayMaxLength":case["arrayMaxLength"],"allowedRefs":case["allowedRefs"].as_str().unwrap_or("Any"),"allowedRefsEntityUid":1,"allowedRefTags":["allowed"]});
+        with_field_scene(&project, |scene| {
+            for case in values(&oracle["fields"]) {
+                let owner =
+                    json!({"defUid":1,"fieldInstances":[{"defUid":3,"__value":case["value"]}]});
+                let fd = json!({"uid":3,"__type":case["kind"],"isArray":case["isArray"],"canBeNull":case["canBeNull"].as_bool().unwrap_or(true),"arrayMinLength":case["arrayMinLength"],"arrayMaxLength":case["arrayMaxLength"],"allowedRefs":case["allowedRefs"].as_str().unwrap_or("Any"),"allowedRefsEntityUid":1,"allowedRefTags":["allowed"]});
+                assert_eq!(
+                    scene.field_error(&owner, &fd).as_deref(),
+                    case["expected"].as_str(),
+                    "{case}"
+                );
+            }
+        });
+    }
+    #[test]
+    fn enum_field_names_do_not_select_builtin_rendering() {
+        let project = Project::new();
+        with_field_scene(&project, |scene| {
+            let owner = json!({"fieldInstances":[{"defUid":1,"__value":["Ocean"]}]});
+            for kind in [
+                "LocalEnum.MapColor",
+                "ExternEnum.EntityRefKind",
+                "LocalEnum.StringPoint",
+            ] {
+                let fd = json!({"uid":1,"__type":format!("Array<{kind}>"),"isArray":true,
+                    "editorDisplayMode":"ValueOnly"});
+                let row = scene.row(&owner, &fd, Color32::WHITE).unwrap();
+                assert!(
+                    matches!(&row.parts[..], [Part::Text(s)] if s == "Ocean"),
+                    "{kind}"
+                );
+                assert!(!row.vertical && !row.wrap, "{kind}");
+            }
+            assert!(scene.entity_index.records.get().is_none());
+        });
+    }
+
+    #[test]
+    fn enum_smart_colors_match_export_for_numeric_and_hex_values() {
+        let mut project = Project::new();
+        project.json["defs"]["enums"] = json!([{"identifier":"MapColor","uid":5,
+            "values":[{"id":"Ocean","color":0x1234AB},{"id":"Sand","color":"#F4A012"}]}]);
+        for (kind, value, expected) in [
+            ("LocalEnum.MapColor", json!("Ocean"), "#1234AB"),
+            ("Array<LocalEnum.MapColor>", json!(["Sand"]), "#F4A012"),
+            ("Array<Color>", json!(["#567812"]), "#567812"),
+        ] {
+            let def = json!({"fieldDefs":[{"uid":1,"__type":kind,
+                "isArray":value.is_array(),"useForSmartColor":true}]});
+            let owner = json!({"fieldInstances":[{"defUid":1,"__value":value}]});
             assert_eq!(
-                scene.field_error(&owner, &fd).as_deref(),
-                case["expected"].as_str(),
-                "{case}"
+                super::super::entities::entity_smart_color(&project, &owner, &def, false),
+                theme::color(expected),
+                "{kind}"
             );
         }
     }
+
     #[test]
     fn invalid_hidden_fields_remain_visible_and_array_errors_take_priority() {
         let project = Project::new();
-        let ctx = egui::Context::default();
-        let view = crate::viewport::Viewport::default();
-        let hidden = std::collections::HashSet::new();
-        let options = super::super::render_tests::options(
-            &hidden,
-            LevelKey {
-                world: None,
-                level: 0,
-            },
-        );
-        let mut assets = crate::assets::Assets::default();
-        let scene = Scene {
-            ctx: &ctx,
-            project: &project,
-            view: &view,
-            canvas: Rect::EVERYTHING,
-            projection_origin: Rect::EVERYTHING.min.into(),
-            options: &options,
-            assets: &mut assets,
-            entity_index: EntityIndex::new(&project),
-            file_states: Default::default(),
-            next_tile_change_ms: None,
-        };
-        let owner = json!({"fieldInstances":[{"defUid":1,"__value":null}]});
-        let mut fd = json!({"uid":1,"identifier":"Target","__type":"EntityRef","editorDisplayMode":"Hidden","canBeNull":false});
-        let row = scene.row(&owner, &fd, Color32::RED).unwrap();
-        assert_eq!(row.error.as_deref(), Some("Value required"));
-        assert_eq!(row.label, "Target");
-        fd["__type"] = json!("Int");
-        assert!(scene.field_error(&owner, &fd).is_none());
-        fd["__type"] = json!("Array<EntityRef>");
-        fd["isArray"] = json!(true);
-        fd["arrayMinLength"] = json!(2);
-        let owner = json!({"fieldInstances":[{"defUid":1,"__value":[{"entityIid":"missing"}]}]});
-        assert_eq!(
-            scene.field_error(&owner, &fd).as_deref(),
-            Some("Array too short")
-        );
-        fd["arrayMinLength"] = json!(0);
-        assert_eq!(
-            scene.field_error(&owner, &fd).as_deref(),
-            Some("Lost reference!")
-        );
+        with_field_scene(&project, |scene| {
+            let owner = json!({"fieldInstances":[{"defUid":1,"__value":null}]});
+            let mut fd = json!({"uid":1,"identifier":"Target","__type":"EntityRef","editorDisplayMode":"Hidden","canBeNull":false});
+            let row = scene.row(&owner, &fd, Color32::RED).unwrap();
+            assert_eq!(row.error.as_deref(), Some("Value required"));
+            assert_eq!(row.label, "Target");
+            fd["__type"] = json!("Int");
+            assert!(scene.field_error(&owner, &fd).is_none());
+            fd["__type"] = json!("Array<EntityRef>");
+            fd["isArray"] = json!(true);
+            fd["arrayMinLength"] = json!(2);
+            let owner =
+                json!({"fieldInstances":[{"defUid":1,"__value":[{"entityIid":"missing"}]}]});
+            assert_eq!(
+                scene.field_error(&owner, &fd).as_deref(),
+                Some("Array too short")
+            );
+            fd["arrayMinLength"] = json!(0);
+            assert_eq!(
+                scene.field_error(&owner, &fd).as_deref(),
+                Some("Lost reference!")
+            );
+        });
     }
     #[test]
     fn arrows_line_clamps_source_out_of_range_alpha_on_short_links() {

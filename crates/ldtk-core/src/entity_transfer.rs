@@ -1,21 +1,10 @@
 use super::*;
+use crate::edit::accepts_entity_tags;
 struct Transfer {
     key: LevelKey,
     source: usize,
     target: usize,
     indices: Vec<usize>,
-}
-fn compatible(entity: &Value, layer: &Value) -> bool {
-    let tags = entity["tags"].as_array();
-    let matches = |key| {
-        layer[key].as_array().is_some_and(|wanted| {
-            wanted
-                .iter()
-                .any(|tag| tags.is_some_and(|tags| tags.contains(tag)))
-        })
-    };
-    !matches("excludedTags")
-        && (layer["requiredTags"].as_array().is_none_or(Vec::is_empty) || matches("requiredTags"))
 }
 fn plan(
     project: &Project,
@@ -50,7 +39,7 @@ fn plan(
             .iter()
             .find(|d| d["identifier"] == value)
             .ok_or_else(|| invalid("entity identifier not found"))?;
-        if !compatible(entity, target_def) {
+        if !accepts_entity_tags(entity, target_def) {
             return Err(invalid(
                 "destination layer does not accept this entity's tags",
             ));
@@ -61,7 +50,7 @@ fn plan(
         selected_by_uid.entry(&entity["uid"]).or_insert_with(|| {
             // The original tag filter bypasses the destination layer's tag constraints.
             match kind {
-                "all" => compatible(entity, target_def),
+                "all" => accepts_entity_tags(entity, target_def),
                 "id" => entity["identifier"] == value,
                 "tag" => entity["tags"]
                     .as_array()

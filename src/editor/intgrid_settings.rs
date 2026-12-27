@@ -373,26 +373,12 @@ impl EditorApp {
                     selected_atlas
                 };
                 if contents_changed {
-                    p.update_layer_properties(layer, &patch)?;
-                }
-                // LDtk updates rules that read this IntGrid in the current level.
-                if confirmed_removal && let Some(key) = current_level {
-                    // Cell removal already rebuilt the IntGrid's own rules.
-                    if matches!(remove, Some(IntGridRemoval::Group(_))) {
-                        p.rebuild_auto_layer(key, layer)?;
-                    }
-                    let linked: Vec<_> = p.json["defs"]["layers"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|def| {
-                            def["type"] == "AutoLayer" && def["autoSourceLayerDefUid"] == layer
-                        })
-                        .filter_map(|def| def["uid"].as_i64())
-                        .collect();
-                    for uid in linked {
-                        p.rebuild_auto_layer(key, uid)?;
-                    }
+                    let preview = if confirmed_removal {
+                        current_level
+                    } else {
+                        None
+                    };
+                    p.update_layer_properties_with_preview(layer, &patch, preview)?;
                 }
                 Ok(atlas)
             };
@@ -616,17 +602,9 @@ impl EditorApp {
                         .iter()
                         .enumerate()
                         .filter(|(_, li)| li["layerDefUid"] == layer)
-                        .any(|(index, li)| {
-                            if let Some(packed) =
-                                p.world_layers(key).and_then(|layers| layers.get(index))
-                            {
-                                i32::try_from(value)
-                                    .is_ok_and(|value| packed.cells.contains(&value))
-                            } else {
-                                canvas::values(&li["intGridCsv"])
-                                    .iter()
-                                    .any(|v| *v == value)
-                            }
+                        .any(|(index, _)| {
+                            p.int_grid_values(key, index)
+                                .is_some_and(|mut cells| cells.any(|v| v == Some(value)))
                         })
                 })
             }),

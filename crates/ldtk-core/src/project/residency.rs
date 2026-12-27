@@ -60,6 +60,14 @@ impl WorldLayer {
     pub fn authored_tiles(&self) -> Value {
         serde_json::from_str(self.raw[1].get()).expect("validated gridTiles")
     }
+
+    /// Rule order needs the rule and cell IDs omitted from the world overview.
+    pub(crate) fn generated_tiles(&self) -> Vec<Value> {
+        if self.generated.is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(self.raw[2].get()).expect("validated autoLayerTiles")
+    }
 }
 
 #[derive(Debug)]
@@ -245,6 +253,15 @@ impl Project {
             .map(|layers| layers.as_slice())
     }
 
+    /// Duplicate all layer data without installing another copy in the source view cache.
+    pub(crate) fn clone_level_data(&self, key: LevelKey) -> Option<Value> {
+        let stub = self.level_stub(key)?;
+        if let Some(rel) = stub["externalRelPath"].as_str() {
+            return Some(self.external_levels.0.get(rel)?.for_output().into_owned());
+        }
+        Some(stub.clone())
+    }
+
     /// A transient read of authored data for change reports. Generated auto
     /// tiles may be omitted. Scanning the world does not populate the view cache.
     pub fn authored_level(&self, key: LevelKey) -> Option<Cow<'_, Value>> {
@@ -391,11 +408,29 @@ impl PartialEq for Document {
             return true;
         }
         match (&self.revision.source, &other.revision.source) {
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return self.summary() == other.summary(),
+            (Some(a), Some(b)) => {
+                if self.summary() != other.summary() {
+                    return false;
+                }
+                // Independent loads often have byte-identical buffers. Different
+                // whitespace still requires a semantic comparison below.
+                if Arc::ptr_eq(a, b)
+                    || (a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(left, right)| {
+                            left.raw
+                                .iter()
+                                .zip(&right.raw)
+                                .all(|(x, y)| x.get() == y.get())
+                        }))
+                {
+                    return true;
+                }
+            }
             (None, None) => return self.summary() == other.summary(),
             _ => {}
         }
-        self.value() == other.value()
+        // Comparing snapshots must not pin every level in either open project.
+        self.for_output() == other.for_output()
     }
 }
 impl Eq for Document {}
@@ -524,6 +559,227 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_external_level_keeps_the_source_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        // Linear layouts do not replace the source's neighbours after insertion.
+        p.json["worldLayout"] = json!("LinearHorizontal");
+        p.refresh_derived_data().unwrap();
+        assert_cold(&p);
+        let copy = p.duplicate_level(LAST, "NewRoom").unwrap();
+        assert!(document(&p, LAST).decoded.get().is_none());
+        assert_eq!(p.layer(copy, 1).unwrap()["intGridCsv"][1], 1);
+        p.paint_int_grid(copy, 1, 1, 0, 0).unwrap();
+        p.save(&path).unwrap();
+        let disk = Project::load(&path).unwrap();
+        assert_eq!(disk.layer(LAST, 1).unwrap()["intGridCsv"][1], 1);
+        assert_eq!(disk.layer(copy, 1).unwrap()["intGridCsv"][1], 0);
+    }
+
+    #[test]
+    fn duplicate_external_world_retargets_links_and_preserves_source_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        let field = p
+            .add_field_definition(None, "Next", "EntityRef", false)
+            .unwrap();
+        let target = p.layer_summary(LAST, 0).unwrap()["entityInstances"][0]["iid"].clone();
+        p.set_field_value(FIRST, None, field, target.clone())
+            .unwrap();
+        let existing = p.add_world("Another").unwrap();
+        p.add_level(Some(existing), "Last_copy", 64, 64).unwrap();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        let copy = p.duplicate_world(0, "Duplicate").unwrap();
+        let owner = LevelKey {
+            world: Some(copy),
+            ..FIRST
+        };
+        let dest = LevelKey {
+            world: Some(copy),
+            ..LAST
+        };
+        let original = LevelKey {
+            world: Some(0),
+            ..FIRST
+        };
+        assert_eq!(p.level_summary(dest).unwrap()["identifier"], "Last_copy2");
+        assert!(document(&p, original).decoded.get().is_none());
+        p.save(&path).unwrap();
+        let disk = Project::load(&path).unwrap();
+        let copied_target = &disk.layer(dest, 0).unwrap()["entityInstances"][0]["iid"];
+        assert_ne!(*copied_target, target);
+        let link = &disk.level(owner).unwrap()["fieldInstances"][0]["__value"];
+        assert_eq!(link["entityIid"], *copied_target);
+        assert_eq!(link["worldIid"], disk.json["worlds"][copy]["iid"]);
+        assert_eq!(link["levelIid"], disk.level(dest).unwrap()["iid"]);
+        assert_eq!(
+            disk.level(original).unwrap()["fieldInstances"][0]["__value"]["entityIid"],
+            target
+        );
+        assert_eq!(disk.layer(dest, 1).unwrap()["intGridCsv"][1], 1);
+    }
+
+    #[test]
+    fn comparing_independent_documents_does_not_fill_view_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let p = Project::load(&path).unwrap();
+        let other = Project::load(&path).unwrap();
+        assert_eq!(p.external_levels, other.external_levels);
+        assert_cold(&p);
+        assert_cold(&other);
+        let last = dir.path().join(rel(&p, LAST));
+        let compact: serde_json::Value = serde_json::from_slice(&fs::read(&last).unwrap()).unwrap();
+        fs::write(last, compact.to_string()).unwrap();
+        let mut other = Project::load(&path).unwrap();
+        assert_eq!(p.external_levels, other.external_levels);
+        assert_cold(&p);
+        assert_cold(&other);
+        other.paint_int_grid(LAST, 1, 1, 0, 0).unwrap();
+        assert_ne!(p.external_levels, other.external_levels);
+        assert_cold(&p);
+    }
+
+    #[test]
+    fn playtest_history_leaves_external_tiles_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        let mut history = History::default();
+        let point = Some([32, 64]);
+        history.begin(&p, LAST);
+        p.set_playtest_position(LAST, point).unwrap();
+        assert!(history.commit(&p));
+        assert!(history.can_undo_level(&p, LAST));
+        assert!(!history.can_undo_level(&p, FIRST));
+        assert_eq!(history.level_change_bounds(&p, LAST, false), None);
+        assert_cold(&p);
+        assert!(history.undo_level(&mut p, LAST));
+        assert!(history.can_redo_level(&p, LAST));
+        assert_eq!(
+            Project::playtest_position(p.level_summary(LAST).unwrap()),
+            None
+        );
+        assert_cold(&p);
+        assert!(history.redo_level(&mut p, LAST));
+        assert_eq!(
+            Project::playtest_position(p.level_summary(LAST).unwrap()),
+            point
+        );
+        assert_cold(&p);
+    }
+
+    #[test]
+    fn palette_change_expands_only_levels_that_need_repainting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        let layer = &mut p.json["defs"]["layers"][1];
+        let uid = layer["uid"].as_i64().unwrap();
+        let mut first = layer["intGridValues"][0].clone();
+        layer["intGridValues"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"value":2,"color":"#FF0000","groupUid":0}));
+        p.paint_int_grid(LAST, 1, 2, 0, 2).unwrap();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        first["color"] = json!("#123456");
+        p.update_layer_properties(uid, &json!({"intGridValues":[first]}))
+            .unwrap();
+        for key in p.level_keys().into_iter().filter(|key| *key != LAST) {
+            assert!(document(&p, key).revision.deferred());
+            assert!(document(&p, key).decoded.get().is_none());
+        }
+        p.save(&path).unwrap();
+        let reopened = Project::load(&path).unwrap();
+        assert_eq!(
+            reopened.json["defs"]["layers"][1]["intGridValues"][0],
+            first
+        );
+        for key in reopened.level_keys() {
+            let cells = &reopened.layer(key, 1).unwrap()["intGridCsv"];
+            assert_eq!(cells[1], 1);
+            assert_eq!(cells[2], 0);
+        }
+    }
+
+    #[test]
+    fn external_enum_sync_changes_fields_without_unpacking_terrain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let source = dir.path().join("mood.json");
+        fs::write(&source, r#"{"Mood":["Calm","Happy"]}"#).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        p.sync_external_enums(&source).unwrap();
+        let field = p
+            .add_field_definition(None, "States", "ExternEnum.Mood", true)
+            .unwrap();
+        p.set_field_value(LAST, None, field, json!(["Happy", "Calm"]))
+            .unwrap();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        let before = p.clone();
+        fs::write(&source, r#"{"State":["Calm","Joyful"]}"#).unwrap();
+        let renames = std::collections::BTreeMap::from([
+            ("Mood".into(), "State".into()),
+            ("Mood.Happy".into(), "Joyful".into()),
+        ]);
+        assert!(
+            p.apply_external_enum_sync(&source, &renames, false)
+                .unwrap()
+                .applied
+        );
+        assert_cold(&p);
+        for key in p.level_keys() {
+            assert!(document(&p, key).shares_buffers(document(&before, key)));
+        }
+        p.save(&path).unwrap();
+        let reopened = Project::load(&path).unwrap();
+        let level = reopened.level(LAST).unwrap();
+        let states = &level["fieldInstances"][0];
+        assert_eq!(states["__type"], "Array<ExternEnum.State>");
+        assert_eq!(states["__value"], json!(["Joyful", "Calm"]));
+        assert_eq!(states["realEditorValues"][0]["params"][0], "Joyful");
+        assert_eq!(level["layerInstances"][1]["intGridCsv"][1], 1);
+    }
+
+    #[test]
+    fn changing_identifier_style_keeps_external_tile_buffers_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let mut p = Project::load(&path).unwrap();
+        p.add_enum_definition("Mood", &["Happy"]).unwrap();
+        let field = p
+            .add_field_definition(None, "Mood", "LocalEnum.Mood", false)
+            .unwrap();
+        p.set_field_value(LAST, None, field, json!("Happy"))
+            .unwrap();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        let before = p.clone();
+        assert_cold(&p);
+        p.apply_identifier_style("Lowercase").unwrap();
+        assert_cold(&p);
+        p.save(&path).unwrap();
+        assert_cold(&p);
+        let reopened = Project::load(&path).unwrap();
+        for key in p.level_keys() {
+            assert!(document(&p, key).shares_buffers(document(&before, key)));
+            let layers = &reopened.level(key).unwrap()["layerInstances"];
+            assert_eq!(layers[0]["entityInstances"][0]["__identifier"], "miner");
+            assert_eq!(layers[1]["__identifier"], "solid");
+            assert_eq!(layers[1]["intGridCsv"][1], 1);
+        }
+        let last = reopened.level(LAST).unwrap();
+        assert_eq!(last["identifier"], "last");
+        assert_eq!(last["fieldInstances"][0]["__value"], "happy");
+    }
+
+    #[test]
     fn save_as_rebases_paths_without_unpacking_external_levels() {
         let dir = tempfile::tempdir().unwrap();
         let path = fixture(dir.path());
@@ -621,11 +877,70 @@ mod tests {
         fs::create_dir(&target).unwrap();
         let copy = target.join("new.ldtk");
         p.save(&copy).unwrap();
+        assert_cold(&p);
         let alpha = |path: &Path| {
             Project::load(path).unwrap().layer(FIRST, 0).unwrap()["autoLayerTiles"][0]["a"].clone()
         };
         assert_eq!(alpha(&path), 1);
         assert_eq!(alpha(&copy), 0.5);
+
+        // A real rule change must still remove stale tiles from a packed level.
+        p.json["defs"]["layers"][0]["autoRuleGroups"] = json!([]);
+        p.reconcile_cached_auto_tiles();
+        assert_eq!(p.layer(FIRST, 0).unwrap()["autoLayerTiles"], json!([]));
+    }
+
+    #[test]
+    fn copying_definitions_preserves_packed_tiles_and_existing_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.ldtk");
+        let mut p = Project::new();
+        let ground = p.add_layer("Ground", "IntGrid", 16).unwrap();
+        let atlas = p.add_tileset(Path::new("tiles.png"), 16, 64, 64).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        let kind = p.add_enum_definition("Mood", &["Happy"]).unwrap();
+        p.update_entity_definition(actor, &json!({"exportToToc":true}))
+            .unwrap();
+        p.layer_mut(FIRST, 0).unwrap()["seed"] = json!(701);
+        p.update_layer_properties(ground, &json!({
+            "tilesetDefUid":atlas,
+            "autoRuleGroups":[{"uid":100,"active":true,"rules":[{
+                "uid":101,"active":true,"size":1,"pattern":[1],"tileRectsIds":[[2],[3]],"chance":1
+            }]}]
+        })).unwrap();
+        p.paint_int_grid(FIRST, 0, 0, 0, 1).unwrap();
+        // An imported project can contain a different valid variant of the rule.
+        let tile = &mut p.layer_mut(FIRST, 0).unwrap()["autoLayerTiles"][0];
+        let variant = if tile["t"] == 2 { 3 } else { 2 };
+        tile["t"] = json!(variant);
+        tile["src"] = json!([variant * 16, 0]);
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        assert_cold(&p);
+        let before = p.clone();
+        let level_path = dir.path().join(rel(&p, FIRST));
+        let original = fs::read(&level_path).unwrap();
+        for (list, uid, name) in [
+            ("entities", actor, "ActorCopy"),
+            ("enums", kind, "MoodCopy"),
+            ("tilesets", atlas, "AtlasCopy"),
+        ] {
+            p.duplicate_definition(list, uid, name).unwrap();
+            assert_cold(&p);
+            let clip = p.copy_definition(list, uid).unwrap();
+            p.paste_definition(&clip, Some(uid)).unwrap();
+            assert_cold(&p);
+        }
+        assert_eq!(p.json["toc"].as_array().unwrap().len(), 3);
+        assert!(document(&p, FIRST).shares_buffers(document(&before, FIRST)));
+        p.save(&path).unwrap();
+        assert_eq!(fs::read(level_path).unwrap(), original);
+        let saved = Project::load(&path).unwrap();
+        assert_eq!(
+            saved.layer(FIRST, 0).unwrap()["autoLayerTiles"][0]["t"],
+            variant
+        );
     }
 
     #[test]

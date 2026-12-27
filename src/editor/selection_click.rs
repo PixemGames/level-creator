@@ -1,5 +1,6 @@
 //! Canvas picking for individual elements and saved tile stamps.
 use super::*;
+use ldtk_core::WorldLayer;
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -79,9 +80,13 @@ pub(super) enum Element {
         index: usize,
     },
 }
-pub(super) fn tiles_at_cell(layer: &Value, cell: [i32; 2]) -> impl Iterator<Item = &Value> {
+fn tile_pixel(layer: &Value, cell: [i32; 2]) -> [i64; 2] {
     let grid = number(layer, "__gridSize", 16.) as i64;
-    let px = cell.map(|axis| i64::from(axis) * grid);
+    cell.map(|axis| i64::from(axis) * grid)
+}
+
+pub(super) fn tiles_at_cell(layer: &Value, cell: [i32; 2]) -> impl Iterator<Item = &Value> {
+    let px = tile_pixel(layer, cell);
     layer["gridTiles"]
         .as_array()
         .into_iter()
@@ -125,7 +130,7 @@ pub(super) fn cell_at(
 ) -> ([f32; 2], [i32; 2]) {
     let pos = canvas::pointer_to_layer(project, key, index, viewport, point);
     let grid = project
-        .layer(key, index)
+        .layer_summary(key, index)
         .map_or(16., |l| number(l, "__gridSize", 16.).max(1.));
     (pos, pos.map(|p| (p / grid).floor() as i32))
 }
@@ -133,11 +138,12 @@ pub(super) fn cell_at(
 pub(super) fn layer_hit(
     project: &Project,
     layer: &Value,
+    packed: Option<&WorldLayer>,
     local: [f32; 2],
     cell: [i32; 2],
 ) -> Option<Element> {
     let mut top = None;
-    visit_hits(project, layer, local, cell, |element, interior| {
+    visit_hits(project, layer, packed, local, cell, |element, interior| {
         if !interior {
             top = Some(element);
         }
@@ -149,6 +155,7 @@ pub(super) fn layer_hit(
 pub(super) fn visit_hits(
     project: &Project,
     layer: &Value,
+    packed: Option<&WorldLayer>,
     local: [f32; 2],
     cell: [i32; 2],
     mut emit: impl FnMut(Element, bool),
@@ -157,20 +164,27 @@ pub(super) fn visit_hits(
         "IntGrid" => {
             let width = number(layer, "__cWid", 0.) as i32;
             let height = number(layer, "__cHei", 0.) as i32;
-            if cell[0] >= 0
-                && cell[1] >= 0
-                && cell[0] < width
-                && cell[1] < height
-                && layer["intGridCsv"][(cell[0] + cell[1] * width) as usize]
-                    .as_i64()
-                    .unwrap_or(0)
-                    > 0
-            {
+            if cell[0] < 0 || cell[1] < 0 || cell[0] >= width || cell[1] >= height {
+                return;
+            }
+            let index = (cell[0] + cell[1] * width) as usize;
+            let occupied = match packed {
+                Some(data) => data.cells.get(index).is_some_and(|&v| v > 0),
+                None => layer["intGridCsv"][index].as_i64().is_some_and(|v| v > 0),
+            };
+            if occupied {
                 emit(Element::Grid, false);
             }
         }
         "Tiles" => {
-            if tiles_at_cell(layer, cell).next().is_some() {
+            let occupied = match packed {
+                Some(data) => {
+                    let px = tile_pixel(layer, cell);
+                    data.manual.iter().any(|tile| tile.px.map(i64::from) == px)
+                }
+                None => tiles_at_cell(layer, cell).next().is_some(),
+            };
+            if occupied {
                 emit(Element::Grid, false);
             }
         }
@@ -227,16 +241,20 @@ impl EditorApp {
         let key = self.selected?;
         let project = self.project.as_ref()?;
         let in_level = entity_tools::placement_in_level(project, key, world);
+        // Hover needs cell occupancy, never flip flags or the editable tile JSON.
+        let packed = project.world_layers(key).unwrap_or_default();
+        let layers = project.level_summary(key)?["layerInstances"].as_array()?;
         self.pick_layers(key, active_only)
             .into_iter()
             .find_map(|index| {
-                let layer = project.layer(key, index)?;
+                let layer = layers.get(index)?;
                 if !in_level && is_parallax_grid(project, layer) {
                     return None;
                 }
                 let (local, cell) =
                     cell_at(project, key, index, &self.viewport, world.map(f32::round));
-                layer_hit(project, layer, local, cell).map(|element| (index, cell, element))
+                layer_hit(project, layer, packed.get(index), local, cell)
+                    .map(|element| (index, cell, element))
             })
     }
     pub(super) fn pick_layers(&self, key: LevelKey, active_only: bool) -> Vec<usize> {
@@ -252,16 +270,35 @@ impl EditorApp {
         let Some(project) = self.project.as_ref() else {
             return vec![];
         };
-        let Some(level) = project.level(key) else {
+        let Some(level) = project.level_summary(key) else {
             return vec![];
         };
         let layers = canvas::values(&level["layerInstances"]);
-        let mut order = project.json["defs"]["layers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|d| layers.iter().position(|l| l["layerDefUid"] == d["uid"]))
-            .filter(|index| !active_only || *index == self.layer)
+        let defs = canvas::values(&project.json["defs"]["layers"]);
+        // Normal projects store instances in definition order. Imported or incomplete
+        // levels still pick in definition order, with the first matching instance.
+        let aligned = defs.len() == layers.len()
+            && defs
+                .iter()
+                .zip(layers)
+                .all(|(d, l)| d["uid"] == l["layerDefUid"]);
+        let mut order = defs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, def)| {
+                let uid = def["uid"].as_i64()?;
+                let index = if aligned {
+                    i
+                } else {
+                    layers.iter().position(|l| l["layerDefUid"] == uid)?
+                };
+                let layer = &layers[index];
+                ((!active_only || index == self.layer)
+                    && (index == origin || def["canSelectWhenInactive"] != false)
+                    && canvas::layer_opacity(layer, def, index == self.layer) > 0.
+                    && self.layer_editable(key, index))
+                .then_some(index)
+            })
             .collect::<Vec<_>>();
         if (self.single_layer || self.active_tool() == EditTool::Select)
             && let Some(pos) = order.iter().position(|i| *i == origin)
@@ -269,18 +306,6 @@ impl EditorApp {
             let active = order.remove(pos);
             order.insert(0, active);
         }
-        order.retain(|&index| {
-            let layer = &layers[index];
-            let Some(uid) = layer["layerDefUid"].as_i64() else {
-                return false;
-            };
-            let Some(def) = project.layer_def(uid) else {
-                return false;
-            };
-            self.layer_editable(key, index)
-                && (index == origin || def["canSelectWhenInactive"] != false)
-                && canvas::layer_opacity(layer, def, index == self.layer) > 0.
-        });
         order
     }
 
@@ -806,6 +831,77 @@ mod tests {
         app.fit = false;
         app
     }
+
+    #[test]
+    fn packed_world_canvas_pick_preserves_grid_tile_and_entity_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.ldtk");
+        let mut p = Project::new();
+        p.add_layer("Ground", "IntGrid", 16).unwrap();
+        let layer = p.add_layer("Art", "Tiles", 16).unwrap();
+        let ts = p
+            .add_tileset(std::path::Path::new("art.png"), 16, 64, 32)
+            .unwrap();
+        p.assign_tileset(layer, ts).unwrap();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        p.add_entity(K, 0, actor, 72, 72).unwrap();
+        p.paint_tile(K, 1, 1, 1, 1, [16, 0], 0, false).unwrap();
+        p.paint_tile_stacked(K, 1, 1, 1, 2, [32, 0], 3, false, true)
+            .unwrap();
+        p.paint_int_grid(K, 2, 2, 2, 1).unwrap();
+        let mut inline = app(p.clone());
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let mut a = app(Project::load(&path).unwrap());
+        for view in [&mut inline, &mut a] {
+            view.world = false;
+            view.details = true;
+            view.single_layer = false;
+            view.layer = 0;
+            for (pos, expected) in [
+                ([72., 72.], Some((0, [4, 4], Element::Entity(0)))),
+                ([24., 24.], Some((1, [1, 1], Element::Grid))),
+                ([40., 40.], Some((2, [2, 2], Element::Grid))),
+                ([8., 8.], None),
+                ([-8., 40.], None),
+            ] {
+                assert_eq!(view.generic_element_at(pos, false), expected);
+            }
+            assert_eq!(view.generic_element_at([24., 24.], true), None);
+            view.cycle_canvas_pick(K, [8., 8.]);
+            assert!(view.selection_group.is_none());
+        }
+        let p = a.project.as_mut().unwrap();
+        assert!(p.world_layers(K).is_some());
+        assert_eq!(
+            p.external_levels.release_unused() + p.external_levels.release_unused(),
+            0
+        );
+    }
+
+    #[test]
+    fn picking_uses_definition_order_for_reordered_and_missing_instances() {
+        let mut p = Project::new();
+        for name in ["Ground", "Path", "Art"] {
+            p.add_layer(name, "IntGrid", 16).unwrap();
+        }
+        let mut a = app(p);
+        a.details = true;
+        a.single_layer = false;
+        a.edit_tool = EditTool::Brush;
+        a.project.as_mut().unwrap().json["defs"]["layers"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 2);
+        assert_eq!(a.pick_layers(K, false), [2, 1, 0]);
+        a.project.as_mut().unwrap().level_mut(K).unwrap()["layerInstances"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        assert_eq!(a.pick_layers(K, false), [1, 0]);
+    }
+
     #[test]
     fn copying_an_entity_by_drag_moves_the_inspector_to_the_duplicate() {
         let mut project = Project::new();
@@ -1644,7 +1740,7 @@ mod preview_154_sort_tests {
             assert_eq!(order.last().copied(), Some(expected));
             assert_eq!(hit_entity(&p, layer, [32., 32.]).unwrap().0, expected);
             assert!(
-                matches!(layer_hit(&p, layer, [32., 32.], [2, 2]), Some(Element::Entity(i)) if i == expected)
+                matches!(layer_hit(&p, layer, None, [32., 32.], [2, 2]), Some(Element::Entity(i)) if i == expected)
             );
         }
     }

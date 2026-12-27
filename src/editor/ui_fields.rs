@@ -942,21 +942,7 @@ fn scalar_editor_inner(
             modified |= uid != old_uid;
         }
         _ if kind.starts_with("LocalEnum.") || kind.starts_with("ExternEnum.") => {
-            let name = kind.split_once('.').map(|(_, n)| n).unwrap_or(kind);
-            let defs = project.json["defs"]["enums"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(
-                    project.json["defs"]["externalEnums"]
-                        .as_array()
-                        .into_iter()
-                        .flatten(),
-                );
-            if let Some(def) = defs
-                .into_iter()
-                .find(|d| d["identifier"].as_str() == Some(name))
-            {
+            if let Some(def) = project.field_enum_definition(definition, kind) {
                 return enum_picker::show(ui, project, def, definition, &current, using_default);
             }
         }
@@ -1357,7 +1343,7 @@ pub(super) fn field_value_editor(
         .strip_prefix("Array<")
         .and_then(|s| s.strip_suffix('>'))
     {
-        let values = value.as_array().cloned().unwrap_or_default();
+        let values = value.as_array().map_or(&[][..], Vec::as_slice);
         let mut edit = None;
         let len = values.len();
         let append_focus_id = ui.id().with("appended-array-item");
@@ -1668,6 +1654,27 @@ mod tests {
             p.level(LEVEL).unwrap()["fieldInstances"][0]["realEditorValues"],
             json!([null])
         );
+    }
+    #[test]
+    fn enum_picker_uses_the_linked_enum_after_its_old_name_is_reused() {
+        let mut project = Project::new();
+        project.json["identifierStyle"] = json!("Capitalize");
+        project.json["defs"]["enums"] = json!([
+            {"uid":1,"identifier":"Old","values":[{"id":"Other"}]},
+            {"uid":2,"identifier":"Current","values":[{"id":"Heavy_sword"}]}
+        ]);
+        let field = json!({"__type":"LocalEnum.Old","__value":"Heavy sword",
+                           "realEditorValues":[{"id":"V_String","params":["Heavy sword"]}]});
+        for ty in [json!("F_Enum(2)"), json!({"id":"F_Enum","params":[2]})] {
+            let def = json!({"uid":1000,"__type":field["__type"],"type":ty,"isArray":false});
+            let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(field_value_editor(ui, &project, &field, &def).is_none());
+                });
+            });
+            assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="Heavy_sword")));
+        }
     }
     #[test]
     fn enum_instance_display_and_icon_resolve_legacy_identifier_without_changing_wrappers() {

@@ -1,6 +1,5 @@
 //! Read-only preflight over the live session. Game-specific rules are opt-in.
 use super::{Arguments, Session, ToolResult, dimensions, items};
-use ldtk_core::{LevelKey, Project};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -36,12 +35,9 @@ impl<'a> Area<'a> {
 }
 
 fn report_fields(
-    p: &Project,
-    key: LevelKey,
     owner: &Value,
-    entity: Option<&str>,
     defs: &Value,
-    diagnose: bool,
+    mut diagnose: impl FnMut(&Value, &Value) -> Vec<String>,
     report: &mut impl FnMut(&str, String),
 ) {
     let values = &owner["fieldInstances"];
@@ -57,15 +53,8 @@ fn report_fields(
         if field["__type"] != def["__type"] || field["__identifier"] != def["identifier"] {
             report("field_definition_mismatch", name.to_owned());
         }
-        if diagnose {
-            match p.field_value_errors(key, entity, uid) {
-                Ok(errors) => {
-                    for message in errors {
-                        report("field_value", format!("{name}: {message}"));
-                    }
-                }
-                Err(e) => report("field_value", e.to_string()),
-            }
+        for message in diagnose(def, field) {
+            report("field_value", format!("{name}: {message}"));
         }
     }
     for f in items(values) {
@@ -133,9 +122,9 @@ impl Session {
         let mut seen = HashSet::new();
         let mut unique_values = HashMap::new();
         let mut counts = HashMap::new();
-        let mut diagnose = p.entity_field_validator();
+        let mut diagnose = p.field_value_reporter();
         for key in p.iter_level_keys() {
-            let level = p.level(key).ok_or("level is not loaded")?;
+            let level = p.level_summary(key).ok_or("level is not loaded")?;
             let level_iid = &level["iid"];
             let group = group_by
                 .and_then(|name| {
@@ -144,12 +133,9 @@ impl Session {
                 .map(|f| f["__value"].to_string());
             let mut areas = Vec::<Area>::new();
             report_fields(
-                p,
-                key,
                 level,
-                None,
                 &defs["levelFields"],
-                true,
+                |def, field| diagnose(def, field, None),
                 &mut |code, message| {
                     issues.push(json!({"code":code,"level_iid":level_iid,"message":message}));
                 },
@@ -204,12 +190,9 @@ impl Session {
                         }
                     }
                     report_fields(
-                        p,
-                        key,
                         e,
-                        Some(iid),
                         &def["fieldDefs"],
-                        diagnose(e, def),
+                        |def, field| diagnose(def, field, Some(e)),
                         &mut report,
                     );
                     for f in items(&e["fieldInstances"]) {

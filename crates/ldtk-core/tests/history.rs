@@ -481,6 +481,43 @@ fn source_timeline_capacity_is_independent_for_each_level() {
 }
 
 #[test]
+fn transfer_undo_is_atomic_and_respects_later_destination_edits() {
+    let mut p = Project::new();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    let def = p.add_entity_def("Actor", 16, 16).unwrap();
+    let link = p
+        .add_field_definition(None, "Link", "EntityRef", false)
+        .unwrap();
+    let destination = p.add_level(None, "Second", 64, 64).unwrap();
+    let owner = p.add_level(None, "Third", 64, 64).unwrap();
+    p.add_entity(K, 0, def, 16, 16).unwrap();
+    let id = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"].clone();
+    p.set_field_value(owner, None, link, id.clone()).unwrap();
+    let mut h = History::default();
+    h.begin(&p, K);
+    p.transfer_entity(K, 0, 0, destination, 0, 32, 32).unwrap();
+    h.commit(&p);
+
+    for (redo, current, empty) in [(false, K, destination), (true, destination, K)] {
+        assert!(h.try_level_change(&mut p, K, redo).unwrap());
+        assert_eq!(
+            p.layer(current, 0).unwrap()["entityInstances"][0]["iid"],
+            id
+        );
+        assert_eq!(p.layer(empty, 0).unwrap()["entityInstances"], json!([]));
+        assert_eq!(
+            p.level(owner).unwrap()["fieldInstances"][0]["__value"]["levelIid"],
+            p.level(current).unwrap()["iid"]
+        );
+    }
+    p.move_entity(destination, 0, 0, 48, 32).unwrap();
+    let before = p.json.clone();
+    assert!(h.try_level_change(&mut p, K, false).is_err());
+    assert_eq!(p.json, before);
+    assert!(h.can_undo_level(&p, K));
+}
+
+#[test]
 fn selective_entity_undo_repairs_later_inbound_references() {
     let mut p = Project::new();
     p.add_layer("Actors", "Entities", 16).unwrap();

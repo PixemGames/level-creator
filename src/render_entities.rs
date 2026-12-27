@@ -33,18 +33,23 @@ pub(crate) fn entity_smart_color(
         } else {
             std::slice::from_ref(value.as_ref())
         };
+        let color_field = super::fields::field_kind(fd) == "Color";
         for value in items {
             if value.is_null() {
                 continue;
             }
-            if text(fd, "__type", "").contains("Color") {
-                if let Some(color) = value.as_str() {
-                    return theme::color(color);
-                }
-            } else if let Some(ev) = super::fields::enum_value(project, fd, value)
-                && let Some(color) = ev["color"].as_str()
-            {
+            let color = if color_field {
+                value
+            } else if let Some(ev) = super::fields::enum_value(project, fd, value) {
+                &ev["color"]
+            } else {
+                continue;
+            };
+            if let Some(color) = color.as_str() {
                 return theme::color(color);
+            }
+            if let Some(rgb) = color.as_i64() {
+                return Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
             }
         }
     }
