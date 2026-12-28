@@ -160,11 +160,11 @@ def main():
         ("entities", "Entities.ldtk", {"VIEW": [408, 232, 1, False]}),
         ("entity-form", "Entities.ldtk", {"VIEW": [408, 232, 1, False], "KEY": "E"}),
         # Same PlayerStart and world delta as the recorded entity_move scenario.
-        ("entity-drag", "Entities.ldtk", {"VIEW": [72, 360, 1, False], "ACTIONS": [
+        ("entity-drag", "Entities.ldtk", {"VIEW": [72, 360, 1, False], "KEY": "B", "ACTIONS": [
             {"frame": 0, "pointer": [870, 450], "button": "primary", "pressed": True},
             {"frame": 10, "pointer": [934, 418]}]}),
         ("world", "WorldMap_Free_layout.ldtk", {"VIEW": [256, -144, 0.5, True]}),
-        ("paint", "AutoLayers_1_basic.ldtk", {"VIEW": [148, 104, 2, False], "KEY": "F1",
+        ("paint", "AutoLayers_1_basic.ldtk", {"VIEW": [148, 104, 2, False], "KEY": "F1,B",
          "STROKE": [[x, 330] for x in range(750, 951, 8)]}),
     ]
     source_commit = args.source_commit

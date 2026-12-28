@@ -30,7 +30,7 @@ def scenarios():
         "drag": {"VIEW": [1856, 864, 0.45, False], "ACTIONS": drag},
         "seam-pan": {"VIEW": [3712, 864, 2, False], "ACTIONS": drag},
         "world-pan": {"VIEW": [2240, 1696, 0.75, True], "ACTIONS": drag},
-        "paint": {"VIEW": [512, 512, 1, False], "KEY": "F4", "STROKE": paint},
+        "paint": {"VIEW": [512, 512, 1, False], "KEY": "F4,B", "STROKE": paint},
     }
 
 

@@ -97,6 +97,8 @@ impl BackupInfo {
 struct BackupMetadata {
     iid: Option<String>,
     backup_rel_path: Option<String>,
+    // A scan can reuse this result only for a byte-identical, complete manifest.
+    source: Vec<u8>,
 }
 struct MetadataString(Option<String>);
 impl<'de> serde::Deserialize<'de> for MetadataString {
@@ -192,13 +194,14 @@ impl<'de> serde::Deserialize<'de> for BackupMetadata {
         deserializer.deserialize_map(Visitor)
     }
 }
-fn read_backup_metadata(path: &Path) -> Result<BackupMetadata> {
+fn read_backup_metadata(path: &Path, previous: Option<BackupMetadata>) -> Result<BackupMetadata> {
     use std::io::BufRead;
     let file = fs::File::open(path).map_err(|source| Error::Io {
         path: path.into(),
         source,
     })?;
     let mut reader = std::io::BufReader::new(file);
+    let mut skipped_prefix = false;
     let object = loop {
         let bytes = reader.fill_buf().map_err(|source| Error::Io {
             path: path.into(),
@@ -215,14 +218,16 @@ fn read_backup_metadata(path: &Path) -> Result<BackupMetadata> {
         }
         let length = bytes.len();
         reader.consume(length);
+        skipped_prefix = true;
     };
-    // Rotation reads each backup in turn. Parse small manifests from a slice
-    // to avoid the per-byte reader overhead. Large inline worlds still stream.
-    const SLICE_LIMIT: u64 = 2 * 1024 * 1024;
+    // Rotation reads one manifest at a time. Keep multi-megabyte project
+    // definitions on the slice parser while still streaming larger worlds.
+    const SLICE_LIMIT: u64 = 4 * 1024 * 1024;
     if object
         && let Ok(meta) = reader.get_ref().metadata()
         && meta.len() <= SLICE_LIMIT
     {
+        let previous = previous.filter(|m| m.source.len() as u64 == meta.len());
         let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
         reader
             .by_ref()
@@ -235,8 +240,18 @@ fn read_backup_metadata(path: &Path) -> Result<BackupMetadata> {
         if bytes.len() as u64 > meta.len() {
             // The file grew after stat. Validate the rest before accepting it.
             serde_json::from_reader(bytes.as_slice().chain(reader))
-        } else {
+        } else if skipped_prefix || bytes.len() as u64 != meta.len() {
             serde_json::from_slice(&bytes)
+        } else {
+            if let Some(previous) = previous
+                && previous.source == bytes
+            {
+                return Ok(previous);
+            }
+            serde_json::from_slice::<BackupMetadata>(&bytes).map(|mut metadata| {
+                metadata.source = bytes;
+                metadata
+            })
         }
     } else if object {
         serde_json::from_reader(reader)
@@ -250,6 +265,30 @@ fn read_backup_metadata(path: &Path) -> Result<BackupMetadata> {
         path: path.into(),
         source,
     })
+}
+
+#[test]
+fn backup_metadata_reuses_only_complete_identical_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Map.ldtk");
+    let bytes = br#"{"iid":"A"} "#;
+    fs::write(&path, bytes).unwrap();
+    let first = read_backup_metadata(&path, None).unwrap();
+    assert_eq!(first.iid.as_deref(), Some("A"));
+    assert_eq!(first.source, bytes);
+    // A second read must return the first validated buffer, not another copy.
+    let original = first.source.as_ptr();
+    let second = read_backup_metadata(&path, Some(first)).unwrap();
+    assert_eq!(second.source.as_ptr(), original);
+
+    fs::write(&path, br#"{"iid":"B"} "#).unwrap();
+    let changed = read_backup_metadata(&path, Some(second)).unwrap();
+    assert_eq!(changed.iid.as_deref(), Some("B"));
+    fs::write(&path, br#"{"iid":"B"}!"#).unwrap();
+    assert!(matches!(
+        read_backup_metadata(&path, Some(changed)),
+        Err(Error::Json { .. })
+    ));
 }
 
 fn backup_directory(path: &Path, relative: Option<&str>) -> PathBuf {
@@ -357,6 +396,7 @@ fn discover_backups(path: &Path, id: &str, relative: Option<&str>) -> Result<Vec
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    let mut previous = None;
     for entry in fs::read_dir(&dir).map_err(|source| Error::Io {
         path: dir.clone(),
         source,
@@ -402,8 +442,12 @@ fn discover_backups(path: &Path, id: &str, relative: Option<&str>) -> Result<Vec
             {
                 continue;
             }
-            let belongs = match read_backup_metadata(&path) {
-                Ok(metadata) => metadata.iid.as_deref() == Some(id),
+            let belongs = match read_backup_metadata(&path, previous.take()) {
+                Ok(metadata) => {
+                    let matches = metadata.iid.as_deref() == Some(id);
+                    previous = (!metadata.source.is_empty()).then_some(metadata);
+                    matches
+                }
                 Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => false,
                 Err(_) => matches_iid,
             };
@@ -557,11 +601,15 @@ impl Project {
     /// Discover saved backups without loading project data, external levels or resources.
     pub fn list_backups_at(path: impl AsRef<Path>) -> Result<Vec<BackupInfo>> {
         let path = absolute(path.as_ref())?;
-        let metadata = read_backup_metadata(&path)?;
-        let Some(iid) = metadata.iid else {
+        let BackupMetadata {
+            iid,
+            backup_rel_path,
+            ..
+        } = read_backup_metadata(&path, None)?;
+        let Some(iid) = iid else {
             return Ok(Vec::new());
         };
-        discover_backups(&path, &iid, metadata.backup_rel_path.as_deref())
+        discover_backups(&path, &iid, backup_rel_path.as_deref())
     }
     pub fn load_backup(backup: impl AsRef<Path>, original: impl AsRef<Path>) -> Result<Self> {
         let mut project = Self::load(backup)?;

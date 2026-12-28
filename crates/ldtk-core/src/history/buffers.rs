@@ -133,7 +133,7 @@ impl Journal {
             }
         }
         for edit in &self.edits {
-            apply(json, edit, false);
+            apply(json, std::slice::from_ref(edit), false);
         }
     }
 }
@@ -334,40 +334,171 @@ pub(super) struct Edit {
     after: Run,
 }
 
-pub(super) fn restore(level: &mut Value, edits: &[Edit], undo: bool) {
-    if undo {
-        for edit in edits.iter().rev() {
-            apply(level, edit, true);
-        }
-    } else {
-        for edit in edits {
-            apply(level, edit, false);
+impl Edit {
+    fn runs(&self, undo: bool) -> (&Run, &Run) {
+        if undo {
+            (&self.after, &self.before)
+        } else {
+            (&self.before, &self.after)
         }
     }
 }
 
-fn apply(level: &mut Value, edit: &Edit, undo: bool) {
-    let Some(layers) = level["layerInstances"].as_array_mut() else {
+pub(super) fn restore(level: &mut Value, edits: &[Edit], undo: bool) {
+    let groups = edits.chunk_by(|a, b| a.key == b.key);
+    if undo {
+        groups.rev().for_each(|group| apply(level, group, true));
+    } else {
+        groups.for_each(|group| apply(level, group, false));
+    }
+}
+
+fn apply(level: &mut Value, edits: &[Edit], undo: bool) {
+    let (uid, field) = edits[0].key;
+    let Some(items) = level["layerInstances"]
+        .as_array_mut()
+        .and_then(|layers| layers.iter_mut().find(|l| l["layerDefUid"] == uid))
+        .and_then(|layer| layer.get_mut(field))
+        .and_then(Value::as_array_mut)
+    else {
         return;
     };
-    let (uid, field) = edit.key;
-    let (from, to) = if undo {
-        (&edit.after, &edit.before)
-    } else {
-        (&edit.before, &edit.after)
-    };
-    if let Some(layer) = layers.iter_mut().find(|l| l["layerDefUid"] == uid)
-        && let Some(items) = layer.get_mut(field).and_then(Value::as_array_mut)
-        && from.start + from.len <= items.len()
+    // As in TileUpdate, only batch when many splices would shift the tail.
+    if edits
+        .iter()
+        .filter(|e| e.before.len != e.after.len)
+        .nth(16)
+        .is_some()
+        && merge_splices(items, edits, undo)
     {
-        items.splice(from.start..from.start + from.len, to.values());
+        return;
     }
+    let splice = |edit: &Edit| {
+        let (from, to) = edit.runs(undo);
+        if from.start + from.len <= items.len() {
+            items.splice(from.start..from.start + from.len, to.values());
+        }
+    };
+    if undo {
+        edits.iter().rev().for_each(splice);
+    } else {
+        edits.iter().for_each(splice);
+    }
+}
+
+fn merge_splices(items: &mut Vec<Value>, edits: &[Edit], undo: bool) -> bool {
+    // Packed edits are right-to-left in the original array. A journal can
+    // revisit a cell or use newer offsets, so check the whole run first.
+    let start = edits.last().unwrap().before.start;
+    let (mut before, mut after) = (start, start);
+    for edit in edits.iter().rev() {
+        if edit.before.start != edit.after.start || edit.before.start < before {
+            return false;
+        }
+        after += edit.before.start - before + edit.after.len;
+        before = edit.before.start + edit.before.len;
+    }
+    let (end, target_end) = if undo {
+        (after, before)
+    } else {
+        (before, after)
+    };
+    if end > items.len() {
+        return false;
+    }
+
+    // Untouched gaps have the same length in both directions. Move their
+    // current values, retaining stack order and edits outside this stroke.
+    let mut merged = Vec::with_capacity(target_end - start);
+    let (mut cursor, mut read) = (start, start);
+    for edit in edits.iter().rev() {
+        let gap = edit.before.start - cursor;
+        merged.extend(items[read..read + gap].iter_mut().map(std::mem::take));
+        let (from, to) = edit.runs(undo);
+        if to.len != 0 {
+            merged.extend(to.values());
+        }
+        read += gap + from.len;
+        cursor = edit.before.start + edit.before.len;
+    }
+    items.splice(start..end, merged);
+    true
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Edit, Run, restore};
     use crate::{History, LevelKey, Project};
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn fragmented_tile_erase_restores_stacks_and_keeps_unrelated_changes() {
+        let mut p = Project::new();
+        let key = p.level_keys()[0];
+        p.add_layer("Tiles", "Tiles", 16).unwrap();
+        p.resize_level(key, 256, 256, 0, 0).unwrap();
+        let mut tiles = Vec::new();
+        let mut cells = Vec::new();
+        for y in 0..16 {
+            for x in 0..16 {
+                let px = [x * 16, y * 16];
+                tiles.push(json!({"px":px, "t":0}));
+                if x % 4 == 1 || y == 14 {
+                    tiles.push(json!({"px":px, "t":1}));
+                    cells.push([x, y]);
+                }
+            }
+        }
+        p.layer_mut(key, 0).unwrap()["gridTiles"] = Value::Array(tiles);
+        let mut original = p.layer(key, 0).unwrap().clone();
+        let mut history = History::default();
+        history.begin_layer(&p, key, 0);
+        p.erase_tile_cells_with_deferred(key, 0, &cells, None)
+            .unwrap();
+        assert!(history.commit(&p));
+        // The third cell lies between two removed stacks.
+        p.layer_mut(key, 0).unwrap()["gridTiles"][1]["t"] = json!(9);
+        original["gridTiles"][3]["t"] = json!(9);
+        let edited = p.layer(key, 0).unwrap().clone();
+        assert!(history.undo_level(&mut p, key));
+        assert_eq!(p.layer(key, 0).unwrap(), &original);
+        assert!(history.redo_level(&mut p, key));
+        assert_eq!(p.layer(key, 0).unwrap(), &edited);
+    }
+
+    #[test]
+    fn mixed_tile_splices_follow_original_offsets_or_journal_order() {
+        for ordered in [true, false] {
+            let values = (0..128).map(Value::from).collect::<Vec<_>>();
+            let original = json!({"layerInstances":[{"layerDefUid":1,"autoLayerTiles":values}]});
+            let mut expected = values;
+            let mut edits = Vec::new();
+            for i in (0..32).rev() {
+                let start = if ordered { i * 4 } else { i % 3 };
+                let end = start + i % 3;
+                let run = |values: &[Value]| Run {
+                    start,
+                    len: values.len(),
+                    bytes: serde_json::to_vec(values).unwrap(),
+                };
+                let added = vec![json!(-1); (i + 1) % 3];
+                edits.push(Edit {
+                    key: (1, "autoLayerTiles"),
+                    before: run(&expected[start..end]),
+                    after: run(&added),
+                });
+                expected.splice(start..end, added);
+            }
+            let mut actual = original.clone();
+            restore(&mut actual, &edits, false);
+            assert_eq!(
+                actual["layerInstances"][0]["autoLayerTiles"],
+                Value::Array(expected)
+            );
+            restore(&mut actual, &edits, true);
+            assert_eq!(actual, original);
+        }
+    }
 
     #[test]
     fn sparse_stroke_replays_cell_changes_and_ordered_stack_splices() {

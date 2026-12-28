@@ -518,6 +518,89 @@ fn transfer_undo_is_atomic_and_respects_later_destination_edits() {
 }
 
 #[test]
+fn undo_cut_and_paste_preserves_unrelated_external_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Links.ldtk");
+    let mut p = Project::new();
+    let dest = p.add_level(None, "Dest", 160, 80).unwrap();
+    let idle = p.add_level(None, "Idle", 160, 80).unwrap();
+    let observer = p.add_level(None, "Observer", 160, 80).unwrap();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    p.add_layer("Triggers", "Entities", 16).unwrap();
+    let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+    p.update_entity_definition(actor, &json!({"exportToToc":true}))
+        .unwrap();
+    let links = p
+        .add_field_definition(None, "Targets", "EntityRef", true)
+        .unwrap();
+    for layer in 0..2 {
+        p.add_entity(K, layer, actor, 8, 8).unwrap();
+    }
+    let ids = [0, 1].map(|i| p.layer(K, i).unwrap()["entityInstances"][0]["iid"].clone());
+    p.set_field_value(K, None, links, json!(ids)).unwrap();
+    p.set_external_levels(true).unwrap();
+    // A project under repair may still contain a broken link in a different level.
+    let broken = &mut p.level_mut(idle).unwrap()["fieldInstances"][0];
+    broken["__value"] = json!([{"entityIid":"missing"}]);
+    broken["realEditorValues"] = json!([{"id":"V_String","params":["missing"]}]);
+    p.save(&file).unwrap();
+    let (mut p, snapshot) = Project::load_with_snapshot(&file).unwrap();
+    let idle_path = dir.path().join(
+        p.json["levels"][idle.level]["externalRelPath"]
+            .as_str()
+            .unwrap(),
+    );
+    let original = std::fs::read(&idle_path).unwrap();
+    let revision = p.level_revision(idle);
+    let geo = json!([0, 1].map(
+        |i| json!({"layerDefUid":p.layer(K,i).unwrap()["layerDefUid"],"origin":[0.,0.],"scale":1.})
+    ));
+    let group = p.copy_selection_group(K, &[0, 1], [0, 0, 16, 16]).unwrap();
+    let mut h = History::default();
+    h.begin(&p, K);
+    let cut = p.cut_group_for_paste(K, &group).unwrap();
+    assert!(h.commit(&p));
+    h.begin(&p, dest);
+    cut.paste(&mut p, dest, &group, [32., 0.], &geo, false)
+        .unwrap();
+    assert!(h.commit(&p));
+    // Newly added links are absent from the recorded diff but must also be
+    // cleared when undoing the paste removes their targets.
+    p.set_field_value(observer, None, links, json!(ids))
+        .unwrap();
+    assert!(p.level_revision(idle) == revision);
+    for (level, redo, target) in [
+        (dest, false, None),
+        (K, false, Some(K)),
+        (K, true, None),
+        (dest, true, Some(dest)),
+    ] {
+        assert!(h.try_level_change(&mut p, level, redo).unwrap());
+        let values = &p.level(K).unwrap()["fieldInstances"][0]["__value"];
+        if let Some(target) = target {
+            for (index, id) in ids.iter().enumerate() {
+                assert_eq!(values[index]["entityIid"], *id);
+                assert_eq!(values[index]["levelIid"], p.level(target).unwrap()["iid"]);
+                assert_eq!(
+                    values[index]["layerIid"],
+                    p.layer(target, index).unwrap()["iid"]
+                );
+            }
+        } else {
+            assert_eq!(values, &json!([]));
+            assert_eq!(
+                p.level(observer).unwrap()["fieldInstances"][0]["__value"],
+                json!([])
+            );
+        }
+        assert!(p.level_revision(idle) == revision);
+    }
+    p.save_with_snapshot_and_progress(&file, Some(&snapshot), |_, _, _, _| {})
+        .unwrap();
+    assert_eq!(std::fs::read(idle_path).unwrap(), original);
+}
+
+#[test]
 fn selective_entity_undo_repairs_later_inbound_references() {
     let mut p = Project::new();
     p.add_layer("Actors", "Entities", 16).unwrap();
@@ -542,6 +625,93 @@ fn selective_entity_undo_repairs_later_inbound_references() {
     assert!(
         p.layer(second, 0).unwrap()["entityInstances"][0]["fieldInstances"][0]["__value"].is_null()
     );
+}
+
+#[test]
+fn missing_link_source_blocks_cut_and_undo_without_consuming_history() {
+    let mut p = Project::new();
+    let owner = p.add_level(None, "Owner", 128, 64).unwrap();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+    p.set_external_levels(true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Missing.ldtk");
+    p.save(&file).unwrap();
+    let mut p = Project::load(&file).unwrap();
+    let mut history = History::default();
+    history.begin(&p, K);
+    p.add_entity(K, 0, actor, 8, 8).unwrap();
+    assert!(history.commit(&p));
+    history.clear_modified_levels();
+    let group = p.copy_selection_group(K, &[0], [0, 0, 16, 16]).unwrap();
+    let path = p.json["levels"][owner.level]["externalRelPath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let document = p.external_levels.remove(&path).unwrap();
+    let before = p.level_revision(K);
+    assert!(history.try_level_change(&mut p, K, false).is_err());
+    assert!(p.cut_group_for_paste(K, &group).is_err());
+    assert!(p.level_revision(K) == before);
+    assert!(history.modified_levels().is_empty());
+    p.external_levels.insert(path, document);
+    assert!(history.undo_level(&mut p, K));
+    assert!(
+        p.layer(K, 0).unwrap()["entityInstances"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn undo_marks_later_incoming_links_only_if_their_values_change() {
+    for external in [false, true] {
+        let mut p = Project::new();
+        p.enable_multiworlds().unwrap();
+        let source = LevelKey {
+            world: Some(0),
+            ..K
+        };
+        let other = p.add_world("Other").unwrap();
+        let owner = p.add_level(Some(other), "Owner", 128, 64).unwrap();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        let targets = p
+            .add_field_definition(None, "Links", "EntityRef", true)
+            .unwrap();
+        p.add_entity(owner, 0, actor, 8, 8).unwrap();
+        let existing = p.layer(owner, 0).unwrap()["entityInstances"][0]["iid"].clone();
+        p.set_external_levels(external).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Links.ldtk");
+        p.save(&file).unwrap();
+        let mut p = Project::load(&file).unwrap();
+        assert_eq!(p.level_revision(owner).is_some(), external);
+        let owner_id = p.level(owner).unwrap()["iid"].as_str().unwrap().to_owned();
+        let mut history = History::default();
+        history.begin(&p, source);
+        p.add_entity(source, 0, actor, 8, 8).unwrap();
+        assert!(history.commit(&p));
+        let added = p.layer(source, 0).unwrap()["entityInstances"][0]["iid"].clone();
+        p.set_field_value(owner, None, targets, json!([added, existing]))
+            .unwrap();
+        let linked = p.level(owner).unwrap()["fieldInstances"].clone();
+        history.clear_modified_levels();
+        assert!(history.undo_level(&mut p, source));
+        let values = &p.level(owner).unwrap()["fieldInstances"][0]["__value"];
+        assert_eq!(values.as_array().unwrap().len(), 1);
+        assert_eq!(values[0]["entityIid"], existing);
+        assert!(history.modified_levels().contains(&owner_id));
+
+        // An external edit may already contain the exact reference being
+        // restored. Merely visiting this level must not mark it as modified.
+        p.level_mut(owner).unwrap()["fieldInstances"] = linked.clone();
+        history.clear_modified_levels();
+        assert!(history.redo_level(&mut p, source));
+        assert_eq!(p.level(owner).unwrap()["fieldInstances"], linked);
+        assert!(!history.modified_levels().contains(&owner_id));
+    }
 }
 
 #[test]
@@ -582,6 +752,152 @@ fn selective_entity_undo_does_not_overwrite_newer_reference_edits_in_other_level
         p.layer(second, 0).unwrap()["entityInstances"][0]["fieldInstances"][0]["__value"]["entityIid"],
         later
     );
+}
+
+fn actor_layer(count: i32) -> Project {
+    let mut project = Project::new();
+    project.resize_level(K, 128 * 16, 64 * 16, 0, 0).unwrap();
+    project.add_layer("Actors", "Entities", 16).unwrap();
+    let def_uid = project.add_entity_def("Actor", 16, 16).unwrap();
+    let actors = (0..count)
+        .map(|i| {
+            json!({
+                "iid":format!("actor-{i}"), "defUid":def_uid, "fieldInstances":[],
+                "px":[(i%64)*16+8,(i/64)*16+8]
+            })
+        })
+        .collect();
+    project.layer_mut(K, 0).unwrap()["entityInstances"] = serde_json::Value::Array(actors);
+    project.refresh_derived_data().unwrap();
+    project
+}
+
+#[test]
+fn batch_entity_history_preserves_manual_depth_and_later_field_edits() {
+    for external in [false, true] {
+        let mut project = actor_layer(6);
+        let dir = tempfile::tempdir().unwrap();
+        if external {
+            project.set_external_levels(true).unwrap();
+            project.save(dir.path().join("Map.ldtk")).unwrap();
+            assert_eq!(project.external_levels.len(), 1);
+        }
+        let mut before = project.layer(K, 0).unwrap()["entityInstances"].clone();
+        let mut history = History::default();
+        history.begin(&project, K);
+        let actors = &mut project.layer_mut(K, 0).unwrap()["entityInstances"];
+        *actors = json!([before[4], before[0], before[2]]);
+        assert!(history.commit(&project));
+
+        // Only IIDs and order identify the survivors. Keep their live fields.
+        project.layer_mut(K, 0).unwrap()["entityInstances"][0]["future"] = json!(42);
+        before[4]["future"] = json!(42);
+        let after = project.layer(K, 0).unwrap()["entityInstances"].clone();
+        assert!(history.undo_level(&mut project, K));
+        assert_eq!(project.layer(K, 0).unwrap()["entityInstances"], before);
+        assert!(history.redo_level(&mut project, K));
+        assert_eq!(project.layer(K, 0).unwrap()["entityInstances"], after);
+    }
+}
+
+#[test]
+fn batch_entity_history_handles_conflicts_and_changed_membership_before_retry() {
+    let mut project = actor_layer(5);
+    let other = project.add_level(None, "Other", 256, 256).unwrap();
+    let before = project.layer(K, 0).unwrap()["entityInstances"].clone();
+    let mut history = History::default();
+    history.begin(&project, K);
+    project.layer_mut(K, 0).unwrap()["entityInstances"] = json!([before[0], before[4]]);
+    assert!(history.commit(&project));
+
+    // A separate paste in another level owns one of the removed IIDs.
+    project.layer_mut(other, 0).unwrap()["entityInstances"] = json!([before[2]]);
+    let conflicted = project.json.clone();
+    assert!(history.try_level_change(&mut project, K, false).is_err());
+    assert_eq!(project.json, conflicted);
+    assert!(history.can_undo_level(&project, K));
+
+    // The count still matches, but a restored IID is already here. The
+    // ordinary per-item restore must update it rather than insert a duplicate.
+    project.layer_mut(other, 0).unwrap()["entityInstances"] = json!([]);
+    project.layer_mut(K, 0).unwrap()["entityInstances"] = json!([before[2], before[0]]);
+    assert!(history.undo_level(&mut project, K));
+    assert_eq!(
+        project.layer(K, 0).unwrap()["entityInstances"],
+        json!([before[0], before[1], before[2], before[3]])
+    );
+    assert!(history.redo_level(&mut project, K));
+    assert_eq!(
+        project.layer(K, 0).unwrap()["entityInstances"],
+        json!([before[0]])
+    );
+}
+
+fn move_actors(project: &mut Project) -> History {
+    let mut history = History::default();
+    history.begin(project, K);
+    for actor in project.layer_mut(K, 0).unwrap()["entityInstances"]
+        .as_array_mut()
+        .unwrap()
+    {
+        actor["px"][0] = json!(actor["px"][0].as_i64().unwrap() + 16);
+    }
+    project.refresh_derived_data().unwrap();
+    assert!(history.commit(project));
+    history
+}
+
+#[test]
+fn translation_history_follows_entity_ids_after_an_insert_and_reorder() {
+    let mut project = actor_layer(3);
+    let before = project.layer(K, 0).unwrap()["entityInstances"].clone();
+    let mut history = move_actors(&mut project);
+    let after = project.layer(K, 0).unwrap()["entityInstances"].clone();
+    let mut extra = before[2].clone();
+    extra["iid"] = json!("unrelated");
+    let reordered = |actors: &serde_json::Value| json!([extra, actors[2], actors[1], actors[0]]);
+    project.layer_mut(K, 0).unwrap()["entityInstances"] = reordered(&after);
+
+    assert!(history.undo_level(&mut project, K));
+    assert_eq!(
+        project.layer(K, 0).unwrap()["entityInstances"],
+        reordered(&before)
+    );
+    assert!(history.redo_level(&mut project, K));
+    assert_eq!(
+        project.layer(K, 0).unwrap()["entityInstances"],
+        reordered(&after)
+    );
+}
+
+#[test]
+#[ignore = "release undo and redo latency for a large entity translation"]
+fn benchmark_large_entity_translation() {
+    use std::time::{Duration, Instant};
+
+    let mut project = actor_layer(2_000);
+    let before = project.layer(K, 0).unwrap()["entityInstances"].clone();
+    let mut history = move_actors(&mut project);
+    let after = project.layer(K, 0).unwrap()["entityInstances"].clone();
+    let mut undo = [Duration::ZERO; 5];
+    let mut redo = undo;
+    for sample in 0..undo.len() {
+        let start = Instant::now();
+        assert!(history.undo_level(&mut project, K));
+        undo[sample] = start.elapsed();
+        assert_eq!(project.layer(K, 0).unwrap()["entityInstances"], before);
+        let start = Instant::now();
+        assert!(history.redo_level(&mut project, K));
+        redo[sample] = start.elapsed();
+        assert_eq!(project.layer(K, 0).unwrap()["entityInstances"], after);
+    }
+    for (name, times) in [("undo", &mut undo), ("redo", &mut redo)] {
+        times.sort_unstable();
+        eprintln!(
+            "Large entity translation {name}: median {:?}; samples {times:?}",
+            times[2]
+        );
+    }
 }
 
 #[test]

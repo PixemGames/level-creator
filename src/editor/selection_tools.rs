@@ -1,14 +1,6 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn group_entity_ids(group: &Value) -> HashSet<&str> {
-    canvas::values(&group["layers"])
-        .iter()
-        .flat_map(|l| canvas::values(&l["clipboard"]["entityInstances"]))
-        .filter_map(|e| e["iid"].as_str())
-        .collect()
-}
-
 // Marquees contain records for empty layers too. Only actual contents
 // identify destination layers, including for the blank cells around them.
 pub(super) fn group_writes_layer(group: &Value, layer: &Value) -> bool {
@@ -28,6 +20,42 @@ fn entry_has_contents(entry: &Value) -> bool {
     ]
     .into_iter()
     .any(|items| !canvas::values(items).is_empty())
+}
+
+fn selected_entity_hit(project: &Project, layer: &Value, entry: &Value, point: [f32; 2]) -> bool {
+    let selected = canvas::values(&entry["clipboard"]["entityInstances"]);
+    if selected.is_empty() {
+        return false;
+    }
+    let entities = canvas::values(&layer["entityInstances"]);
+    let hit = |entity| selection_click::entity_is_over(project, entity, point);
+
+    // Keep small selections and early hits allocation-free.
+    let (first, rest) = selected.split_at(selected.len().min(4));
+    if first.iter().any(|item| {
+        let id = &item["iid"];
+        entities.iter().find(|e| &e["iid"] == id).is_some_and(hit)
+    }) {
+        return true;
+    }
+    if rest.is_empty() {
+        return false;
+    }
+
+    // Scan the layer once for the remaining selection. Removing each ID on
+    // sight preserves the first-match rule even for duplicate live IDs.
+    let mut pending: HashSet<_> = rest.iter().map(|e| &e["iid"]).collect();
+    for entity in entities {
+        if pending.remove(&entity["iid"]) {
+            if hit(entity) {
+                return true;
+            }
+            if pending.is_empty() {
+                break;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn selection_drag_started(ctx: &egui::Context, press: egui::Pos2) -> bool {
@@ -278,18 +306,7 @@ impl EditorApp {
                 }) {
                     return true;
                 }
-                entry["clipboard"]["entityInstances"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|selected| {
-                        layer["entityInstances"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|e| e["iid"] == selected["iid"])
-                            .is_some_and(|e| selection_click::entity_is_over(project, e, p))
-                    })
+                selected_entity_hit(project, layer, entry, p)
             })
     }
     // Paste maps source layers to destination instances by definition UID.
@@ -603,8 +620,8 @@ impl EditorApp {
             self.edit_level_marked("Selection cut", key, |p, history| {
                 let value = p.refresh_selection_group_geometry(key, &group, &geometries)?;
                 bleep::mark_group(history, p, key, &value, true);
-                p.delete_selection_group(key, &value)?;
-                Ok(value)
+                let links = p.cut_group_for_paste(key, &value)?;
+                Ok((value, Some(links)))
             })
         } else {
             self.project.as_ref().and_then(|p| {
@@ -613,10 +630,21 @@ impl EditorApp {
                         self.status = e.to_string();
                     })
                     .ok()
+                    .map(|value| (value, None))
             })
         };
-        if let Some(value) = result {
-            self.cut_pending = cut && !group_entity_ids(&value).is_empty();
+        if let Some((value, links)) = result {
+            self.cut = links.and_then(|links| {
+                let movable = canvas::values(&value["layers"]).iter().any(|entry| {
+                    !canvas::values(&entry["clipboard"]["entityInstances"]).is_empty()
+                        || !canvas::values(&entry["points"]).is_empty()
+                });
+                movable.then_some(LocalCut {
+                    action: self.history.latest_action_id(false)?,
+                    pending: true,
+                    links: Arc::new(links),
+                })
+            });
             ctx.copy_text(value.to_string());
             self.clipboard = Some(value);
             if cut {
@@ -637,6 +665,13 @@ impl EditorApp {
         self.stamp = self.clipboard.clone();
     }
 
+    pub(super) fn pending_cut(&self) -> Option<&Arc<ldtk_core::CutLinks>> {
+        self.cut
+            .as_ref()
+            .filter(|cut| cut.pending)
+            .map(|cut| &cut.links)
+    }
+
     pub(super) fn paste_at(&mut self, cell: [i32; 2]) {
         let Some(key) = self.selected else {
             return;
@@ -649,8 +684,11 @@ impl EditorApp {
             return;
         }
         // Never trust a cut flag from the OS clipboard. Only the first successful
-        // paste of the editor's current cut may reuse instance identities.
-        let cut = self.cut_pending && self.clipboard.as_ref() == Some(&value);
+        // paste of the editor's current cut may reuse instance identities and path slots.
+        let cut = self
+            .pending_cut()
+            .filter(|_| self.clipboard.as_ref() == Some(&value))
+            .cloned();
         let index = self.layer;
         let flips = self.flips;
         let stack = self.tile_stacking;
@@ -670,14 +708,8 @@ impl EditorApp {
         let geometries = self.destination_geometries(key, &value);
         let result = self.edit_level_marked("Selection pasted", key, |p, history| {
             if value["type"] == "SelectionGroup" {
-                let group = if cut {
-                    p.paste_cut_selection_group_with_geometry(
-                        key,
-                        &value,
-                        origin,
-                        &geometries,
-                        stack,
-                    )?
+                let group = if let Some(links) = &cut {
+                    links.paste(p, key, &value, origin, &geometries, stack)?
                 } else {
                     p.paste_selection_group_with_geometry(
                         key,
@@ -707,8 +739,8 @@ impl EditorApp {
             }
         });
         if let Some(Some(group)) = result {
-            if cut {
-                self.cut_pending = false;
+            if cut.is_some() {
+                self.cut = None;
             }
             self.set_selection_group(group);
         }
@@ -768,6 +800,209 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn select_actors(count: usize) -> (EditorApp, LevelKey) {
+        let mut project = Project::new();
+        let key = project.level_keys()[0];
+        project.resize_level(key, 2048, 1280, 0, 0).unwrap();
+        project.add_layer("Actors", "Entities", 16).unwrap();
+        let def = project.add_entity_def("Actor", 16, 16).unwrap();
+        project.json["defs"]["entities"][0]["pivotX"] = json!(0.5);
+        project.json["defs"]["entities"][0]["pivotY"] = json!(0.5);
+        project.add_entity(key, 0, def, 16, 16).unwrap();
+        let actors = project.layer_mut(key, 0).unwrap()["entityInstances"]
+            .as_array_mut()
+            .unwrap();
+        for i in 1..count {
+            let mut actor = actors[0].clone();
+            actor["iid"] = json!(format!("actor-{i}"));
+            actor["px"] = json!([i % 64 * 32 + 16, i / 64 * 32 + 16]);
+            actors.push(actor);
+        }
+        project.refresh_derived_data().unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        app.settings.value["emptySpaceSelection"] = json!(false);
+        app.select_all();
+        assert_eq!(app.selection_group.as_ref().unwrap()["elementCount"], count);
+        (app, key)
+    }
+
+    #[test]
+    fn cut_path_without_its_owner_can_retry_and_undo_as_one_edit() {
+        let ctx = egui::Context::default();
+        let mut p = Project::new();
+        let key = p.level_keys()[0];
+        p.resize_level(key, 128, 64, 0, 0).unwrap();
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        let path = p
+            .add_field_definition(Some(actor), "Path", "Point", true)
+            .unwrap();
+        p.add_entity(key, 0, actor, 80, 48).unwrap();
+        let owner = p.layer(key, 0).unwrap()["entityInstances"][0]["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        p.set_field_value(
+            key,
+            Some(&owner),
+            path,
+            json!([{"cx":0,"cy":0},{"cx":1,"cy":0}]),
+        )
+        .unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(p);
+        app.world = false;
+        app.capture_selection([0, 0, 2, 1]);
+        app.copy_selection(&ctx, true);
+        let cut = app.project.as_ref().unwrap().json.clone();
+        app.toggle_layer_visibility(key, 0, false);
+        app.undo_action(false);
+        assert!(app.pending_cut().is_some());
+        app.undo_action(false);
+        assert!(app.pending_cut().is_none());
+        app.undo_action(true);
+        assert!(app.pending_cut().is_some());
+        app.paste_at([7, 0]);
+        assert!(app.pending_cut().is_some());
+        assert_eq!(app.project.as_ref().unwrap().json, cut);
+        app.paste_at([2, 0]);
+        assert!(app.pending_cut().is_none());
+        assert_eq!(app.selection_group.as_ref().unwrap()["elementCount"], 2);
+        assert_eq!(
+            app.project.as_ref().unwrap().layer(key, 0).unwrap()["entityInstances"][0]["fieldInstances"]
+                [0]["__value"],
+            json!([{"cx":2,"cy":0},{"cx":3,"cy":0}])
+        );
+        app.undo_action(false);
+        assert_eq!(app.project.as_ref().unwrap().json, cut);
+        app.undo_action(false);
+        // Replaying an already completed cut must not re-arm it.
+        app.undo_action(true);
+        assert!(app.pending_cut().is_none());
+        app.undo_action(false);
+        app.capture_selection([0, 0, 2, 1]);
+        app.copy_selection(&ctx, true);
+        app.undo_action(false);
+        assert!(app.pending_cut().is_none());
+        app.paste_at([2, 0]);
+        assert_eq!(
+            app.selection_group.as_ref().unwrap()["layers"][0]["points"][1]["arrayIndex"],
+            2
+        );
+    }
+
+    #[test]
+    fn redo_mixed_cut_restores_repeated_point_slots_and_linked_entity_ids_once() {
+        let ctx = egui::Context::default();
+        let mut p = Project::new();
+        let key = p.level_keys()[0];
+        p.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        let path = p
+            .add_field_definition(Some(actor), "Path", "Point", true)
+            .unwrap();
+        let link = p
+            .add_field_definition(Some(actor), "Link", "EntityRef", false)
+            .unwrap();
+        for x in [120, 8, 24] {
+            p.add_entity(key, 0, actor, x, 8).unwrap();
+        }
+        let ids: Vec<_> = p
+            .iter_entities()
+            .map(|e| e.entity["iid"].as_str().unwrap().to_owned())
+            .collect();
+        let points = |xs: [i32; 5]| json!(xs.map(|cx| json!({"cx":cx,"cy":0})));
+        p.set_field_value(key, Some(&ids[0]), path, points([7, 0, 0, 5, 6]))
+            .unwrap();
+        p.set_field_value(key, Some(&ids[1]), link, json!(ids[2]))
+            .unwrap();
+        // The path owner stays outside the marquee and points into the selection.
+        p.set_field_value(key, Some(&ids[0]), link, json!(ids[1]))
+            .unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(p);
+        app.world = false;
+        app.capture_selection([0, 0, 2, 1]);
+        app.copy_selection(&ctx, true);
+        app.undo_action(false);
+        app.undo_action(true);
+        app.paste_at([2, 0]);
+        let layer = app.project.as_ref().unwrap().layer(key, 0).unwrap();
+        let entities = canvas::values(&layer["entityInstances"]);
+        assert_eq!(
+            entities[0]["fieldInstances"][0]["__value"],
+            points([7, 2, 2, 5, 6])
+        );
+        assert_eq!(entities[1]["iid"], ids[1]);
+        assert_eq!(entities[2]["iid"], ids[2]);
+        assert_eq!(
+            entities[0]["fieldInstances"][1]["__value"]["entityIid"],
+            ids[1]
+        );
+        assert_eq!(
+            entities[1]["fieldInstances"][1]["__value"]["entityIid"],
+            ids[2]
+        );
+        app.paste_at([4, 0]);
+        let layer = app.project.as_ref().unwrap().layer(key, 0).unwrap();
+        let entities = canvas::values(&layer["entityInstances"]);
+        assert_ne!(entities[3]["iid"], ids[1]);
+        assert_ne!(entities[4]["iid"], ids[2]);
+        assert_eq!(
+            entities[0]["fieldInstances"][1]["__value"]["entityIid"],
+            ids[1]
+        );
+        assert_eq!(
+            entities[3]["fieldInstances"][1]["__value"]["entityIid"],
+            entities[4]["iid"]
+        );
+    }
+
+    #[test]
+    fn selection_hit_resolves_the_first_live_instance_after_reordering() {
+        let (mut app, key) = select_actors(10);
+        let project = app.project.as_mut().unwrap();
+        let layer = project.layer_mut(key, 0).unwrap();
+        layer["visible"] = json!(false);
+        let actors = layer["entityInstances"].as_array_mut().unwrap();
+        // A later duplicate at the old position must not shadow the first match.
+        actors.push(actors[7].clone());
+        actors[7]["px"] = json!([240, 80]);
+        actors.swap(7, 1);
+        actors[8]["iid"] = json!("not-selected");
+        assert!(app.can_drag_selection_at([240., 80.]));
+        assert!(!app.can_drag_selection_at([240., 16.]));
+        assert!(!app.can_drag_selection_at([272., 16.]));
+        app.project.as_mut().unwrap().json["defs"]["entities"][0]["hollow"] = json!(true);
+        assert!(!app.can_drag_selection_at([240., 80.]));
+        assert!(app.can_drag_selection_at([248., 80.]));
+    }
+
+    #[test]
+    #[ignore = "large selection hover and drag hit-test benchmark"]
+    fn benchmark_multi_entity_selection_hits() {
+        use std::time::{Duration, Instant};
+        let (app, _) = select_actors(2_000);
+        for (label, point, hit) in [
+            ("first", [16., 16.], true),
+            ("last", [496., 1008.], true),
+            ("empty", [16., 1200.], false),
+        ] {
+            let mut times = [Duration::ZERO; 5];
+            for sample in &mut times {
+                let start = Instant::now();
+                assert_eq!(app.can_drag_selection_at(std::hint::black_box(point)), hit);
+                *sample = start.elapsed();
+            }
+            times.sort_unstable();
+            eprintln!(
+                "Selection hit {label}: median {:?}; samples {times:?}",
+                times[2]
+            );
+        }
+    }
 
     #[test]
     fn select_all_includes_hidden_layers_except_inactive_protected_layers() {

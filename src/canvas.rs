@@ -8,14 +8,41 @@ mod overview;
 pub(crate) mod tile_groups;
 #[path = "render_world_layers.rs"]
 mod world_layers;
-pub fn configure_gpu(state: Option<&eframe::egui_wgpu::RenderState>) {
+pub fn configure_gpu(ctx: &egui::Context, state: Option<&eframe::egui_wgpu::RenderState>) {
     blur::configure(state);
+    if state.is_some() {
+        ctx.add_plugin(TextureCleanup::default());
+    }
 }
 pub fn submit_pending_gpu_uploads() {
     if let Some(state) = blur::gpu() {
         state.queue.submit(std::iter::empty());
     }
 }
+
+// egui-wgpu destroys textures after painting. Drain the deferred texture views
+// and bind groups on the next frame, once for all frees across layout passes.
+#[derive(Default)]
+struct TextureCleanup {
+    pending: bool,
+}
+impl egui::Plugin for TextureCleanup {
+    fn debug_name(&self) -> &'static str {
+        "wgpu texture cleanup"
+    }
+    fn output_hook(&mut self, output: &mut egui::FullOutput) {
+        self.pending |= !output.textures_delta.free.is_empty();
+    }
+    fn on_begin_pass(&mut self, ctx: &egui::Context) {
+        if self.pending && ctx.current_pass_index() == 0 {
+            self.pending = false;
+            if let Some(state) = blur::gpu() {
+                let _ = state.device.poll(wgpu::PollType::Poll);
+            }
+        }
+    }
+}
+
 pub fn begin_picker_filter(painter: &egui::Painter, active: bool) -> Option<usize> {
     if active {
         Some(blur::begin(painter))

@@ -1092,6 +1092,25 @@ fn preview_154_migration_reconciles_level_and_entity_fields() {
 }
 
 #[test]
+fn backup_metadata_checks_the_whole_file_across_the_buffer_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("World.ldtk");
+    let limit = 4 * 1024 * 1024;
+    for length in [limit, limit + 1] {
+        let mut bytes = br#"{"iid":"project-id"}"#.to_vec();
+        bytes.resize(length, b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(Project::list_backups_at(&path).unwrap().is_empty());
+        bytes[length - 1] = b'!';
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            Project::list_backups_at(&path),
+            Err(ldtk_core::Error::Json { .. })
+        ));
+    }
+}
+
+#[test]
 fn backup_retention_does_not_remove_unrecognized_or_other_project_folders() {
     let t = tempfile::tempdir().unwrap();
     let mut p = Project::new();
@@ -2607,35 +2626,58 @@ fn benchmark_large_external_project_repeat_save() {
 #[test]
 #[ignore = "release cache ordering benchmark for the pinned upstream large world fixture"]
 fn benchmark_large_world_cached_tile_order() {
+    fn edit_caches(project: &mut Project, edit: impl Fn(&mut [serde_json::Value])) {
+        let mut tiles = 0;
+        for key in project.level_keys() {
+            let level = project.level_mut(key).unwrap();
+            for layer in level["layerInstances"].as_array_mut().unwrap() {
+                if let Some(cache) = layer["autoLayerTiles"].as_array_mut()
+                    && cache.len() > 1
+                {
+                    tiles += cache.len();
+                    edit(cache);
+                }
+            }
+        }
+        assert!(tiles > 100_000);
+    }
+
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../.reference/ldtk/tests/largeLevels/world1.ldtk");
     let mut expected = Project::load(&path).unwrap();
     expected.migrate_to_current().unwrap();
     expected.reconcile_cached_auto_tiles();
-    let mut times = [std::time::Duration::ZERO; 7];
-    for elapsed in &mut times {
-        let mut project = expected.clone();
-        let mut tiles = 0;
-        for key in project.level_keys() {
-            let level = project.level_mut(key).unwrap();
-            for layer in level["layerInstances"].as_array_mut().unwrap() {
-                if let Some(cache) = layer["autoLayerTiles"].as_array_mut() {
-                    tiles += cache.len();
-                    cache.reverse();
-                }
-            }
+    // The fixture's sprites occupy distinct cells. Reversing their order
+    // must survive a save, even when the cache is no longer rule-major.
+    edit_caches(&mut expected, |cache| cache.reverse());
+    for overlap in [false, true] {
+        if overlap {
+            // Force a real overlap in each cache while keeping unique sort keys.
+            edit_caches(&mut expected, |cache| {
+                cache[1]["px"] = cache[0]["px"].clone()
+            });
+            expected.reconcile_cached_auto_tiles();
         }
-        assert!(tiles > 100_000);
-        let start = std::time::Instant::now();
-        project.reconcile_cached_auto_tiles();
-        *elapsed = start.elapsed();
-        assert_eq!(project.json, expected.json);
+        let mut times = [std::time::Duration::ZERO; 7];
+        for elapsed in &mut times {
+            let mut project = expected.clone();
+            if overlap {
+                edit_caches(&mut project, |cache| cache.reverse());
+            }
+            let start = std::time::Instant::now();
+            project.reconcile_cached_auto_tiles();
+            *elapsed = start.elapsed();
+            assert!(
+                project.json == expected.json,
+                "order mismatch, overlap={overlap}"
+            );
+        }
+        times.sort_unstable();
+        eprintln!(
+            "Large world cached tile order (overlap={overlap}): median {:?}; samples {times:?}",
+            times[3]
+        );
     }
-    times.sort_unstable();
-    eprintln!(
-        "Large world cached tile order: median {:?}; samples {times:?}",
-        times[3]
-    );
 }
 
 #[test]
@@ -3037,8 +3079,8 @@ fn saving_unrelated_edits_preserves_disjoint_auto_tiles_but_sorts_overlaps() {
     p.json["defs"]["layers"][0]["tilesetDefUid"] = json!(31);
     let key = p.level_keys()[0];
     let cached = json!([
-        {"d":[11,0],"px":[0,0],"t":1,"a":1},
-        {"d":[12,1],"px":[16,0],"t":2,"a":1}
+        {"d":[11,0],"px":[0,0],"src":[16,0],"t":1,"a":1,"f":0},
+        {"d":[12,1],"px":[16,0],"src":[32,0],"t":2,"a":1,"f":0}
     ]);
     let other = p.add_level(None, "Other", 32, 32).unwrap();
     p.layer_mut(other, 0).unwrap()["intGridCsv"][0] = json!(1);
@@ -3053,9 +3095,19 @@ fn saving_unrelated_edits_preserves_disjoint_auto_tiles_but_sorts_overlaps() {
     // Follow the application open path before changing only level metadata.
     reopened.migrate_to_current().unwrap();
     reopened.reconcile_cached_auto_tiles();
+    assert!(reopened.world_layers(key).is_some());
     reopened.set_playtest_position(key, Some([5, 7])).unwrap();
     reopened.save(&path).unwrap();
     let mut reopened = Project::load(&path).unwrap();
+    assert!(reopened.world_layers(key).is_some());
+    // The saved order is only safe while each sprite fits a single cell.
+    let mut larger_tiles = reopened.clone();
+    larger_tiles.json["defs"]["tilesets"][0]["tileGridSize"] = json!(32);
+    larger_tiles.reconcile_cached_auto_tiles();
+    assert_eq!(
+        larger_tiles.layer(key, 0).unwrap()["autoLayerTiles"][0]["t"],
+        2
+    );
     assert_eq!(
         Project::playtest_position(reopened.level(key).unwrap()),
         Some([5, 7])

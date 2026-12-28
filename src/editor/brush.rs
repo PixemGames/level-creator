@@ -805,76 +805,138 @@ impl EditorApp {
             return Vec::new();
         }
         let kind = text(layer, "__type", "");
-        let mut values = vec![0i64; (width * height) as usize];
+        let Some(count) = width.checked_mul(height).map(|n| n as usize) else {
+            return Vec::new();
+        };
+        let start_index = (start[0] + start[1] * width) as usize;
         if kind == "IntGrid" {
-            for (dst, src) in values
-                .iter_mut()
-                .zip(layer["intGridCsv"].as_array().into_iter().flatten())
-            {
-                *dst = src.as_i64().unwrap_or(0);
-            }
-        } else if kind == "Tiles" {
-            values.fill(-1);
-            let grid = number(layer, "__gridSize", 16.0) as i32;
-            for tile in layer["gridTiles"].as_array().into_iter().flatten() {
-                let x = tile["px"][0].as_i64().unwrap_or(0) as i32 / grid;
-                let y = tile["px"][1].as_i64().unwrap_or(0) as i32 / grid;
-                if x >= 0 && y >= 0 && x < width && y < height {
-                    values[(x + y * width) as usize] = tile["t"].as_i64().unwrap_or(-1);
-                }
-            }
-        } else {
+            // A fill preview often covers only a few cells. Read those directly
+            // instead of decoding and copying the entire layer on each hover.
+            let values = layer["intGridCsv"].as_array();
+            let value = |i: usize| {
+                values
+                    .and_then(|v| v.get(i))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+            };
+            let target = value(start_index);
+            return Self::collect_matching_cells(width, height, start, connected, |i| {
+                value(i) == target
+            });
+        }
+        if kind != "Tiles" {
             return Vec::new();
         }
-        let target = values[(start[0] + start[1] * width) as usize];
-        if kind == "Tiles" && target >= 0 {
-            let grid = number(layer, "__gridSize", 16.0) as i32;
-            values.fill(0);
-            for tile in layer["gridTiles"].as_array().into_iter().flatten() {
-                if tile["t"].as_i64() != Some(target) {
-                    continue;
-                }
-                let x = tile["px"][0].as_i64().unwrap_or(0) as i32 / grid;
-                let y = tile["px"][1].as_i64().unwrap_or(0) as i32 / grid;
-                if x >= 0 && y >= 0 && x < width && y < height {
-                    values[(x + y * width) as usize] = 1;
-                }
+        let grid = number(layer, "__gridSize", 16.0) as i32;
+        if grid <= 0 {
+            return Vec::new();
+        }
+        let tiles = canvas::values(&layer["gridTiles"]);
+        let pixel_cell = |tile: &Value| {
+            [
+                tile["px"][0].as_i64().unwrap_or(0) as i32 / grid,
+                tile["px"][1].as_i64().unwrap_or(0) as i32 / grid,
+            ]
+        };
+        // Sample the top tile, then match it at any depth in neighbouring stacks.
+        let target = tiles
+            .iter()
+            .rev()
+            .find(|tile| pixel_cell(tile) == start)
+            .and_then(|tile| tile["t"].as_i64())
+            .unwrap_or(-1);
+        let mut selected = vec![target == -1; count];
+        for tile in tiles {
+            let id = tile["t"].as_i64().unwrap_or(-1);
+            if target >= 0 && id != target {
+                continue;
+            }
+            let [x, y] = pixel_cell(tile);
+            if x >= 0 && y >= 0 && x < width && y < height {
+                selected[(x + y * width) as usize] = id == target;
             }
         }
-        let target = if kind == "Tiles" && target >= 0 {
-            1
-        } else {
-            target
-        };
+        Self::collect_matching_cells(width, height, start, connected, |i| selected[i])
+    }
+
+    fn collect_matching_cells(
+        width: i32,
+        height: i32,
+        start: [i32; 2],
+        connected: bool,
+        matches: impl Fn(usize) -> bool,
+    ) -> Vec<[i32; 2]> {
+        let count = (width * height) as usize;
         if !connected {
-            return values
-                .into_iter()
-                .enumerate()
-                .filter(|(_, v)| *v == target)
-                .map(|(i, _)| [i as i32 % width, i as i32 / width])
+            return (0..count)
+                .filter(|&i| matches(i))
+                .map(|i| [i as i32 % width, i as i32 / width])
                 .collect();
         }
-        let mut seen = vec![false; values.len()];
-        let mut pending = vec![start];
+        // Follow the previous stack's pop order so seeded fills stay identical.
+        // Undecoded rows are candidates until we actually reach them.
+        let neighbour = |[x, y]: [i32; 2], blocked: &[bool]| {
+            let index = (y * width + x) as usize;
+            if y + 1 < height && !blocked[index + width as usize] {
+                Some([x, y + 1])
+            } else if y > 0 && !blocked[index - width as usize] {
+                Some([x, y - 1])
+            } else if x + 1 < width && !blocked[index + 1] {
+                Some([x + 1, y])
+            } else if x > 0 && !blocked[index - 1] {
+                Some([x - 1, y])
+            } else {
+                None
+            }
+        };
+        let mut blocked = vec![false; count];
+        let mut decoded = vec![false; height as usize];
         let mut cells = Vec::new();
-        while let Some(cell) = pending.pop() {
-            if cell[0] < 0 || cell[1] < 0 || cell[0] >= width || cell[1] >= height {
-                continue;
+        // Each uninterrupted DFS path is already contiguous in the output.
+        // Save only its range when branching, rather than queuing every edge.
+        let mut parents = Vec::new();
+        let mut path = 0..0;
+        let mut next = start;
+        loop {
+            let [x, y] = next;
+            let first = (y * width) as usize;
+            if !decoded[y as usize] {
+                decoded[y as usize] = true;
+                for (i, candidate) in blocked[first..first + width as usize]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *candidate = !matches(first + i);
+                }
             }
-            let index = (cell[0] + cell[1] * width) as usize;
-            if seen[index] || values[index] != target {
-                continue;
+            let index = first + x as usize;
+            if !std::mem::replace(&mut blocked[index], true) {
+                cells.push(next);
+                if cells.len() == count {
+                    return cells;
+                }
+                if let Some(step) = neighbour(next, &blocked) {
+                    path.end += 1;
+                    next = step;
+                    continue;
+                }
             }
-            seen[index] = true;
-            cells.push(cell);
-            pending.extend([
-                [cell[0] - 1, cell[1]],
-                [cell[0] + 1, cell[1]],
-                [cell[0], cell[1] - 1],
-                [cell[0], cell[1] + 1],
-            ]);
+            loop {
+                if path.is_empty() {
+                    let Some(parent) = parents.pop() else {
+                        return cells;
+                    };
+                    path = parent;
+                }
+                if let Some(step) = neighbour(cells[path.end - 1], &blocked) {
+                    parents.push(path);
+                    path = cells.len()..cells.len();
+                    next = step;
+                    break;
+                }
+                path.end -= 1;
+            }
         }
-        cells
     }
 
     // Preview and paint resolve the same cells, including holes in a tile stamp.
@@ -984,6 +1046,110 @@ mod tests {
         app.assets.embedded(&egui::Context::default());
         let key = app.selected.unwrap();
         (app, key)
+    }
+
+    #[test]
+    fn matching_cells_keeps_flood_order_and_all_matches_are_row_major() {
+        let layer = serde_json::json!({
+            "__type":"IntGrid", "__cWid":4, "__cHei":2,
+            "intGridCsv":[7,7,0,7, 7,7,0,0]
+        });
+        assert_eq!(
+            EditorApp::matching_cells(&layer, [0, 0], true),
+            [[0, 0], [0, 1], [1, 1], [1, 0]]
+        );
+        assert_eq!(
+            EditorApp::matching_cells(&layer, [0, 0], false),
+            [[0, 0], [1, 0], [3, 0], [0, 1], [1, 1]]
+        );
+        assert!(EditorApp::matching_cells(&layer, [4, 0], true).is_empty());
+    }
+
+    #[test]
+    fn matching_cells_preserves_depth_first_order_across_branches() {
+        // Compare every 3x3 shape and start against a plain four-way stack.
+        for shape in 0..512 {
+            for seed in 0..9 {
+                let start = [seed % 3, seed / 3];
+                let matches = |i: usize| (shape >> i) & 1 == (shape >> seed) & 1;
+                let mut expected = Vec::new();
+                let mut stack = vec![start];
+                while let Some([x, y]) = stack.pop() {
+                    if (0..3).contains(&x)
+                        && (0..3).contains(&y)
+                        && matches((y * 3 + x) as usize)
+                        && !expected.contains(&[x, y])
+                    {
+                        expected.push([x, y]);
+                        stack.extend([[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]);
+                    }
+                }
+                assert_eq!(
+                    EditorApp::collect_matching_cells(3, 3, start, true, matches),
+                    expected,
+                    "shape {shape:09b} at {start:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matching_cells_samples_top_tile_and_matches_buried_tiles_and_empty_cells() {
+        let mut layer = serde_json::json!({
+            "__type":"Tiles", "__gridSize":16, "__cWid":5, "__cHei":1,
+            "gridTiles":[{"px":[0,0],"t":1},{"px":[0,0],"t":2},{"px":[16,0],"t":2},
+                         {"px":[16,0],"t":1},{"px":[64,0],"t":2}]
+        });
+        assert_eq!(
+            EditorApp::matching_cells(&layer, [0, 0], true),
+            [[0, 0], [1, 0]]
+        );
+        assert_eq!(
+            EditorApp::matching_cells(&layer, [0, 0], false),
+            [[0, 0], [1, 0], [4, 0]]
+        );
+        assert_eq!(
+            EditorApp::matching_cells(&layer, [2, 0], true),
+            [[2, 0], [3, 0]]
+        );
+        layer["__gridSize"] = Value::from(0);
+        assert!(EditorApp::matching_cells(&layer, [0, 0], true).is_empty());
+    }
+
+    #[test]
+    #[ignore = "release latency of small and full IntGrid fill previews"]
+    fn benchmark_int_grid_fill() {
+        use std::time::{Duration, Instant};
+        let size = 1024;
+        let mut layer = serde_json::json!({"__cWid":size,"__cHei":size,"__type":"IntGrid"});
+        layer["intGridCsv"] = Value::Array(vec![Value::from(1); size * size]);
+        for (inside, connected) in [(4, true), (128, true), (1024, true), (4, false)] {
+            for (i, cell) in layer["intGridCsv"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                *cell = Value::from(if i % size < inside && i / size < inside {
+                    7
+                } else {
+                    0
+                });
+            }
+            let mut times = [Duration::ZERO; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                let cells =
+                    EditorApp::matching_cells(std::hint::black_box(&layer), [0, 0], connected);
+                *time = start.elapsed();
+                assert_eq!(cells.len(), inside * inside);
+            }
+            times.sort_unstable();
+            eprintln!(
+                "IntGrid {size}² fill {inside}² connected {connected} median {:?} all {times:?}",
+                times[3]
+            );
+        }
     }
 
     #[test]

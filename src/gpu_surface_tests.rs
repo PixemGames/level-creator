@@ -40,7 +40,7 @@ fn surface_error_submits_pending_uploads_without_a_present() {
             Default::default(),
         ))),
     };
-    crate::canvas::configure_gpu(Some(&state));
+    crate::canvas::configure_gpu(&eframe::egui::Context::default(), Some(&state));
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pending surface-error upload"),
         size: 4,

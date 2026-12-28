@@ -6,6 +6,200 @@ const K: LevelKey = LevelKey {
 };
 
 #[test]
+#[ignore = "release overlapping selection append benchmark"]
+fn benchmark_append_intgrid_selections() {
+    use std::time::{Duration, Instant};
+
+    let mut project = Project::new();
+    let side = 128;
+    let width = side + side / 2;
+    project
+        .resize_level(K, width * 16, side * 16, 0, 0)
+        .unwrap();
+    let layer = project.add_layer("Cells", "IntGrid", 16).unwrap();
+    let geometry = json!([{"layerDefUid":layer,"origin":[0.,0.],"scale":1.}]);
+    let cells: Value = (0..side * width)
+        .map(|i| i32::from(i % 7 != 0))
+        .collect::<Vec<_>>()
+        .into();
+    project.layer_mut(K, 0).unwrap()["intGridCsv"] = cells.clone();
+    let select = |x| {
+        project
+            .copy_selection_group(K, &[0], [x * 16, 0, side * 16, side * 16])
+            .unwrap()
+    };
+    let previous = select(side / 2);
+    let added = select(0);
+    let mask: Value = (0..side * width)
+        .filter(|i| i % 7 != 0)
+        .collect::<Vec<_>>()
+        .into();
+    let mut times = [Duration::ZERO; 7];
+    for time in &mut times {
+        let more = added.clone();
+        let start = Instant::now();
+        let merged = project
+            .append_selection_group(K, &previous, more, &geometry)
+            .unwrap();
+        *time = start.elapsed();
+        assert_eq!(merged["layers"][0]["clipboard"]["intGridCsv"], cells);
+        assert_eq!(merged["layers"][0]["cellMask"], mask);
+    }
+    times.sort_unstable();
+    eprintln!(
+        "Append IntGrid selection: median {:?}; samples {times:?}",
+        times[3]
+    );
+}
+
+#[test]
+fn appending_after_a_scaled_move_preserves_fractional_bounds_and_unselected_cells() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Cells", "IntGrid", 16).unwrap();
+    for x in [0, 2, 4] {
+        p.paint_int_grid(K, 0, x, 0, 1).unwrap();
+    }
+    for delta in [8_f64, 8.5] {
+        let geometry = json!([{"layerDefUid":layer,"origin":[0.,0.],"scale":delta / 16.}]);
+        let select = |p: &Project, x: i32| {
+            let regions = json!([{"layerIndex":0,"rect":[x,0,1,1],"geometry":geometry[0]}]);
+            let size = delta.ceil() as i32;
+            p.copy_selection_group_from_regions(
+                K,
+                &regions,
+                [(f64::from(x) * delta) as i32, 0, size, size],
+            )
+            .unwrap()
+        };
+        let mut edited = p.clone();
+        let (moved, _) = edited
+            .drag_selection_group_with_report(
+                K,
+                &select(&p, 0),
+                [delta, 0.],
+                &geometry,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let merged = edited
+            .append_selection_group(K, &moved, select(&edited, 4), &geometry)
+            .unwrap();
+        assert_eq!(merged["origin"][0].as_f64(), Some(delta));
+        assert_eq!(merged["size"][0].as_f64(), Some(3. * delta + delta.ceil()));
+        assert_eq!(merged["layers"][0]["rect"], json!([1, 0, 4, 1]));
+        assert_eq!(merged["layers"][0]["cellMask"], json!([0, 3]));
+        assert_eq!(
+            merged["layers"][0]["clipboard"]["intGridCsv"],
+            json!([1, 0, 0, 1])
+        );
+        let (moved, _) = edited
+            .drag_selection_group_with_report(
+                K,
+                &merged,
+                [0., delta],
+                &geometry,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(moved["origin"], json!([delta, delta]));
+        assert_eq!(moved["layers"][0]["rect"], json!([1, 1, 4, 1]));
+        let copied = edited
+            .refresh_selection_group_geometry(K, &moved, &geometry)
+            .unwrap();
+        let pasted = edited
+            .paste_selection_group_with_geometry(
+                K,
+                &copied,
+                [delta * 3.; 2],
+                &geometry,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(pasted["layers"][0]["rect"], json!([3, 3, 4, 1]));
+        assert_eq!(pasted["layers"][0]["cellMask"], json!([0, 3]));
+        edited.delete_selection_group(K, &moved).unwrap();
+        assert_eq!(edited.layer(K, 0).unwrap()["intGridCsv"][2], 1);
+    }
+}
+
+#[test]
+fn missing_arrival_rectangles_fall_back_to_fractional_world_bounds() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Cells", "IntGrid", 16).unwrap();
+    p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
+    let geometry = json!([{"layerDefUid":layer,"origin":[0.,0.],"scale":0.5}]);
+    let mut group = p.copy_selection_group(K, &[0], [0, 0, 16, 16]).unwrap();
+    group["emptySpace"] = json!(true);
+    group["origin"] = json!([0.25, 0.5]);
+    group["size"] = json!([8.5, 8.75]);
+    let pasted = p
+        .paste_selection_group_with_geometry(K, &group, [8.25, 0.5], &geometry, false, false, false)
+        .unwrap();
+    assert_eq!(
+        pasted["originalRects"],
+        json!([{
+            "leftPx":8.25,"rightPx":15.75,"topPx":0.5,"bottomPx":8.25
+        }])
+    );
+}
+
+#[test]
+fn appending_overlapping_cells_deduplicates_the_mask_and_keeps_both_rectangles() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Cells", "IntGrid", 16).unwrap();
+    let geometry = json!([{"layerDefUid":layer,"origin":[0.,0.],"scale":1.}]);
+    for (x, y) in [(0, 0), (1, 1), (2, 2)] {
+        p.paint_int_grid(K, 0, x, y, 1).unwrap();
+    }
+    let select = |x| {
+        let regions = json!([{"layerIndex":0,"rect":[x,x,2,2],"geometry":geometry[0]}]);
+        p.copy_selection_group_from_regions(K, &regions, [x * 16, x * 16, 32, 32])
+            .unwrap()
+    };
+    let mut first = select(1);
+    first["layers"][0]["clipboard"]["extension"] = json!("keep");
+    let second = select(0);
+    let rects = json!([first["originalRects"][0], second["originalRects"][0]]);
+    let merged = p
+        .append_selection_group(K, &first, second, &geometry)
+        .unwrap();
+    assert_eq!(merged["originalRects"], rects);
+    assert_eq!(merged["elementCount"], 3);
+    assert_eq!(merged["layers"][0]["cellMask"], json!([0, 4, 8]));
+    assert_eq!(merged["layers"][0]["clipboard"]["extension"], "keep");
+    assert_eq!(
+        merged["layers"][0]["clipboard"]["intGridCsv"],
+        json!([1, 0, 0, 0, 1, 0, 0, 0, 1])
+    );
+}
+
+#[test]
+fn append_rejects_invalid_intgrid_masks_without_mutating_the_source() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Cells", "IntGrid", 16).unwrap();
+    p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
+    let geometry = json!([{"layerDefUid":layer,"origin":[0.,0.],"scale":1.}]);
+    let group = p.copy_selection_group(K, &[0], [0, 0, 16, 16]).unwrap();
+    let original = p.json.clone();
+    for (index, width) in [(1, 1), (-1, 1), (0, 0), (0, i64::MAX), (0, 2)] {
+        let mut more = group.clone();
+        more["layers"][0]["cellMask"] = json!([index]);
+        more["layers"][0]["clipboard"]["width"] = json!(width);
+        assert!(
+            p.append_selection_group(K, &group, more, &geometry)
+                .is_err()
+        );
+        assert_eq!(p.json, original);
+    }
+}
+
+#[test]
 #[ignore = "manual IntGrid clipboard performance comparison"]
 fn benchmark_large_intgrid_group_paste() {
     use std::time::{Duration, Instant};
@@ -276,6 +470,8 @@ fn benchmark_large_tile_selection() {
         .collect::<Vec<_>>();
     let mut paste_times = [Duration::ZERO; 5];
     let mut move_times = paste_times;
+    let mut drag_times = paste_times;
+    let geometry = json!([{"layerDefUid":layer,"origin":[0.,0.],"scale":1.}]);
     for (paste_time, move_time) in paste_times.iter_mut().zip(&mut move_times) {
         let mut pasted = source.clone();
         let start = Instant::now();
@@ -304,9 +500,33 @@ fn benchmark_large_tile_selection() {
             &expected
         );
     }
+    for drag_time in &mut drag_times {
+        let mut dragged = source.clone();
+        let start = Instant::now();
+        let (next, _) = dragged
+            .drag_selection_group_with_report(
+                K,
+                &group,
+                [64. * 16., 0.],
+                &geometry,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        *drag_time = start.elapsed();
+        assert_eq!(next["elementCount"], expected.len());
+        assert_eq!(
+            dragged.layer(K, 0).unwrap()["gridTiles"]
+                .as_array()
+                .unwrap(),
+            &expected
+        );
+    }
     for (name, times) in [
         ("stack paste", &mut paste_times),
         ("group move", &mut move_times),
+        ("editor drag", &mut drag_times),
     ] {
         times.sort_unstable();
         eprintln!(
@@ -314,6 +534,63 @@ fn benchmark_large_tile_selection() {
             times[2]
         );
     }
+}
+
+#[test]
+fn dragging_tile_stacks_counts_live_cells_once_and_preserves_draw_order() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Art", "Tiles", 16).unwrap();
+    let atlas = p
+        .add_tileset(std::path::Path::new("art.png"), 16, 32, 32)
+        .unwrap();
+    p.assign_tileset(layer, atlas).unwrap();
+    let tile = |x, id| json!({"px":[x*16,0],"src":[id*16,0],"t":id,"f":0,"d":[x],"tag":id});
+    p.layer_mut(K, 0).unwrap()["gridTiles"] = json!([tile(0, 0), tile(1, 0), tile(0, 1)]);
+    let geometry = json!([{"layerDefUid":layer,"origin":[0.,0.],"scale":1.}]);
+    let mut group = p.copy_selection_group(K, &[0], [0, 0, 32, 16]).unwrap();
+    assert_eq!(group["elementCount"], 2);
+    group["extension"] = json!({"keep":true});
+    group["layers"][0]["extension"] = json!(123);
+    // Captured counts and tile instances can both be stale by the next drag.
+    group["elementCount"] = json!(0);
+    p.layer_mut(K, 0).unwrap()["gridTiles"][2]["tag"] = json!("updated");
+    let before = group.clone();
+    let (moved, _) = p
+        .drag_selection_group_with_report(K, &group, [32., 0.], &geometry, false, false, None)
+        .unwrap();
+    assert_eq!(group, before);
+    assert_eq!(moved["extension"], group["extension"]);
+    assert_eq!(moved["layers"][0]["extension"], 123);
+    assert_eq!(moved["elementCount"], 2);
+    let mut top = tile(2, 1);
+    top["tag"] = json!("updated");
+    assert_eq!(
+        p.layer(K, 0).unwrap()["gridTiles"],
+        json!([tile(2, 0), tile(3, 0), top])
+    );
+    p.layer_mut(K, 0).unwrap()["gridTiles"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    let refreshed = p
+        .refresh_selection_group_geometry(K, &moved, &geometry)
+        .unwrap();
+    assert_eq!(refreshed["elementCount"], 1);
+    assert_eq!(
+        refreshed["layers"][0]["clipboard"]["gridTiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // A tile-only clipboard may omit the empty list of entity points.
+    let mut clip = refreshed;
+    clip["layers"][0].as_object_mut().unwrap().remove("points");
+    let copied = p
+        .paste_selection_group_with_geometry(K, &clip, [64., 0.], &geometry, false, false, false)
+        .unwrap();
+    assert_eq!(copied["elementCount"], 1);
+    assert_eq!(copied["layers"][0]["points"], json!([]));
 }
 
 #[test]
@@ -708,8 +985,7 @@ fn result_groups_can_move_repeatedly_without_collecting_other_cells() {
     assert_eq!(p.layer(K, 0).unwrap()["intGridCsv"][17], 1);
     assert_eq!(p.layer(K, 0).unwrap()["intGridCsv"][1], 0);
 }
-#[test]
-fn pasted_point_result_tracks_inserted_indices_and_can_move_again() {
+fn project_with_two_path_points() -> Project {
     let mut p = Project::new();
     p.add_layer("Actors", "Entities", 16).unwrap();
     let e = p.add_entity_def("Actor", 16, 16).unwrap();
@@ -723,6 +999,12 @@ fn pasted_point_result_tracks_inserted_indices_and_can_move_again() {
         .to_owned();
     p.set_field_value(K, Some(&id), f, json!([{"cx":0,"cy":0},{"cx":1,"cy":0}]))
         .unwrap();
+    p
+}
+
+#[test]
+fn pasted_point_result_tracks_inserted_indices_and_can_move_again() {
+    let mut p = project_with_two_path_points();
     let group = p.copy_selection_group(K, &[0], [0, 0, 32, 16]).unwrap();
     let group = p
         .paste_selection_group_with_result(K, &group, [16, 0], false, false, false)
@@ -741,6 +1023,336 @@ fn pasted_point_result_tracks_inserted_indices_and_can_move_again() {
         json!([{"cx":2,"cy":0},{"cx":0,"cy":0},{"cx":3,"cy":0},{"cx":1,"cy":0}])
     );
 }
+
+#[test]
+fn cut_path_points_keep_their_slots_across_layers_and_history() {
+    let mut p = Project::new();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    p.add_layer("Paths", "Entities", 16).unwrap();
+    let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+    let path = p
+        .add_field_definition(Some(actor), "Path", "Point", true)
+        .unwrap();
+    for x in [8, 24] {
+        p.add_entity(K, 0, actor, x, 8).unwrap();
+    }
+    p.add_entity(K, 1, actor, 128, 128).unwrap();
+    let owner = p.layer(K, 1).unwrap()["entityInstances"][0]["iid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let points = |xs: [i32; 5]| json!(xs.map(|cx| json!({"cx":cx,"cy":0})));
+    p.set_field_value(K, Some(&owner), path, points([7, 0, 1, 5, 6]))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Paths.ldtk");
+    p.set_external_levels(true).unwrap();
+    p.save(&file).unwrap();
+    let (mut p, snapshot) = Project::load_with_snapshot(&file).unwrap();
+    let geo = json!([0, 1].map(
+        |i| json!({"layerDefUid":p.layer(K,i).unwrap()["layerDefUid"],"origin":[0.,0.],"scale":1.})
+    ));
+    let group = p.copy_selection_group(K, &[0, 1], [0, 0, 32, 16]).unwrap();
+    let group = p.refresh_selection_group_geometry(K, &group, &geo).unwrap();
+    assert_eq!(group["elementCount"], 4);
+    let mut history = ldtk_core::History::default();
+    let before = p.level(K).unwrap().clone();
+    history.begin(&p, K);
+    p.delete_selection_group(K, &group).unwrap();
+    assert!(history.commit(&p));
+    let cut = p.level(K).unwrap().clone();
+    history.begin(&p, K);
+    let pasted = p
+        .paste_cut_selection_group_with_geometry(K, &group, [32., 0.], &geo, false)
+        .unwrap();
+    assert!(history.commit(&p));
+    let after = p.level(K).unwrap().clone();
+    let values = |p: &Project| {
+        p.layer(K, 1).unwrap()["entityInstances"][0]["fieldInstances"][0]["__value"].clone()
+    };
+    assert_eq!(values(&p), points([7, 2, 3, 5, 6]));
+    for (redo, expected) in [
+        (false, &cut),
+        (false, &before),
+        (true, &cut),
+        (true, &after),
+    ] {
+        assert!(history.try_level_change(&mut p, K, redo).unwrap());
+        assert_eq!(p.level(K).unwrap(), expected);
+    }
+    p.move_selection_group_with_geometry(K, &pasted, [16., 0.], &geo, false, false)
+        .unwrap();
+    assert_eq!(values(&p), points([7, 3, 4, 5, 6]));
+    p.save_with_snapshot_and_progress(&file, Some(&snapshot), |_, _, _, _| {})
+        .unwrap();
+    assert_eq!(values(&Project::load(&file).unwrap()), values(&p));
+}
+
+#[test]
+fn copied_path_points_stay_selected_for_the_next_drag_and_undo() {
+    for drag_copy in [false, true] {
+        let mut p = project_with_two_path_points();
+        let uid = &p.layer(K, 0).unwrap()["layerDefUid"];
+        let geo = json!([{"layerDefUid":uid,"origin":[0.,0.],"scale":1.}]);
+        let regions = json!([{"layerIndex":0,"rect":[0,0,2,1],"geometry":geo[0]}]);
+        let group = p
+            .copy_selection_group_from_regions(K, &regions, [0, 0, 32, 16])
+            .unwrap();
+        let mut history = ldtk_core::History::default();
+        let before = p.level(K).unwrap().clone();
+        history.begin(&p, K);
+        let copied = if drag_copy {
+            p.drag_selection_group_with_geometry(K, &group, [48., 0.], &geo, true, false, None)
+        } else {
+            p.paste_selection_group_with_geometry(K, &group, [48., 0.], &geo, false, false, false)
+        }
+        .unwrap();
+        assert!(history.commit(&p));
+        assert_eq!(copied["elementCount"], 2);
+        assert_eq!(copied["layers"][0]["points"][1]["arrayIndex"], 2);
+        let pasted = p.level(K).unwrap().clone();
+        history.begin(&p, K);
+        p.drag_selection_group_with_geometry(K, &copied, [16., 0.], &geo, false, false, None)
+            .unwrap();
+        assert!(history.commit(&p));
+        assert_eq!(
+            p.layer(K, 0).unwrap()["entityInstances"][0]["fieldInstances"][0]["__value"],
+            json!([{"cx":4,"cy":0},{"cx":0,"cy":0},{"cx":5,"cy":0},{"cx":1,"cy":0}])
+        );
+        let moved = p.level(K).unwrap().clone();
+        for (redo, expected) in [
+            (false, &pasted),
+            (false, &before),
+            (true, &pasted),
+            (true, &moved),
+        ] {
+            assert!(history.try_level_change(&mut p, K, redo).unwrap());
+            assert_eq!(p.level(K).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "release selection paste with long point paths"]
+fn benchmark_paste_entity_with_path() {
+    use std::time::{Duration, Instant};
+
+    let mut p = Project::new();
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+    let field = p
+        .add_field_definition(Some(actor), "Path", "Point", true)
+        .unwrap();
+    p.add_entity(K, 0, actor, 8, 8).unwrap();
+    let iid = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for size in [512, 2048] {
+        let path = (0..size)
+            .map(|i| json!({"cx":i % 8, "cy":i / 8 % 8}))
+            .collect();
+        p.set_field_value(K, Some(&iid), field, Value::Array(path))
+            .unwrap();
+        let group = p.copy_selection_group(K, &[0], [0, 0, 128, 128]).unwrap();
+        let mut times = [Duration::ZERO; 5];
+        for time in &mut times {
+            let mut edited = p.clone();
+            let start = Instant::now();
+            let result = edited
+                .paste_selection_group_with_result(K, &group, [128, 0], true, false, false)
+                .unwrap();
+            *time = start.elapsed();
+            let points = result["layers"][0]["points"].as_array().unwrap();
+            assert_eq!(points.len(), size);
+            for (i, point) in points.iter().enumerate() {
+                assert_eq!(point["arrayIndex"], i);
+                assert_eq!(point["value"], json!({"cx":15 - i % 8, "cy":i / 8 % 8}));
+            }
+        }
+        times.sort_unstable();
+        eprintln!(
+            "Paste {size} points: median {:?}; samples {times:?}",
+            times[2]
+        );
+    }
+}
+
+fn cut_link_fixture(
+    symmetric: bool,
+    incoming: bool,
+) -> (Project, LevelKey, Vec<String>, Value, Value, i64) {
+    let mut p = Project::new();
+    let dest = p.add_level(None, "Dest", 160, 80).unwrap();
+    let layer = p.add_layer("Actors", "Entities", 16).unwrap();
+    let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+    let link = p
+        .add_field_definition(Some(actor), "Target", "EntityRef", false)
+        .unwrap();
+    p.update_field_definition(
+        link,
+        &json!({"symmetricalRef":symmetric, "allowOutOfLevelRef":symmetric}),
+    )
+    .unwrap();
+    for x in [8, 56, 88] {
+        p.add_entity(K, 0, actor, x, 8).unwrap();
+    }
+    let ids: Vec<_> = p
+        .iter_entities()
+        .map(|e| e.entity["iid"].as_str().unwrap().to_owned())
+        .collect();
+    let (from, to) = if incoming { (1, 0) } else { (0, 1) };
+    p.set_field_value(K, Some(&ids[from]), link, json!(ids[to]))
+        .unwrap();
+    p.set_external_levels(true).unwrap();
+    let geometry = json!([{"layerDefUid":layer,"origin":[0,0],"scale":1.}]);
+    let group = p.copy_selection_group(K, &[0], [0, 0, 16, 16]).unwrap();
+    let group = p
+        .refresh_selection_group_geometry(K, &group, &geometry)
+        .unwrap();
+    (p, dest, ids, group, geometry, link)
+}
+
+fn cut_target(p: &Project, id: &str) -> Value {
+    p.entity_by_iid(id).unwrap().entity["fieldInstances"][0]["__value"]["entityIid"].clone()
+}
+
+#[test]
+fn cut_rejects_disallowed_cross_level_links_in_both_directions() {
+    for incoming in [false, true] {
+        let (mut p, dest, ids, group, geometry, _) = cut_link_fixture(false, incoming);
+        let cut = p.cut_group_for_paste(K, &group).unwrap();
+        assert!(
+            cut.paste(&mut p, dest, &group, [96., 0.], &geometry, false)
+                .is_err()
+        );
+        assert!(p.entity_by_iid(&ids[0]).is_none());
+        cut.paste(&mut p, K, &group, [96., 0.], &geometry, false)
+            .unwrap();
+        let (from, to) = if incoming { (1, 0) } else { (0, 1) };
+        assert_eq!(cut_target(&p, &ids[from]), ids[to]);
+    }
+}
+
+#[test]
+fn cut_preserves_a_new_symmetric_partner_without_a_stale_backlink() {
+    let (mut p, dest, ids, group, geometry, field) = cut_link_fixture(true, false);
+    let cut = p.cut_group_for_paste(K, &group).unwrap();
+    p.set_field_value(K, Some(&ids[1]), field, json!(ids[2]))
+        .unwrap();
+    cut.paste(&mut p, dest, &group, [96., 0.], &geometry, false)
+        .unwrap();
+    assert!(cut_target(&p, &ids[0]).is_null());
+    assert_eq!(cut_target(&p, &ids[1]), ids[2]);
+    assert_eq!(cut_target(&p, &ids[2]), ids[1]);
+}
+
+#[test]
+fn cut_entity_rejects_clipped_attached_points_and_can_retry() {
+    for array in [false, true] {
+        let mut p = Project::new();
+        p.resize_level(K, 128, 64, 0, 0).unwrap();
+        let layer = p.add_layer("Actors", "Entities", 16).unwrap();
+        let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+        let field = p
+            .add_field_definition(Some(actor), "Path", "Point", array)
+            .unwrap();
+        p.add_entity(K, 0, actor, 24, 8).unwrap();
+        let iid = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let points = |dx| {
+            let end = json!({"cx":6 + dx,"cy":0});
+            if array {
+                json!([{"cx":1 + dx,"cy":0}, null, end])
+            } else {
+                end
+            }
+        };
+        p.set_field_value(K, Some(&iid), field, points(0)).unwrap();
+        // The far endpoint belongs to the actor even outside the marquee.
+        let group = p.copy_selection_group(K, &[0], [16, 0, 16, 16]).unwrap();
+        let geo = json!([{"layerDefUid":layer,"origin":[0,0],"scale":1.}]);
+        p.delete_selection_group(K, &group).unwrap();
+        let cut = p.level(K).unwrap().clone();
+        let failed = p.paste_cut_selection_group_with_geometry(K, &group, [48., 0.], &geo, false);
+        assert!(failed.is_err(), "array={array}");
+        assert_eq!(p.level(K).unwrap(), &cut);
+        p.paste_cut_selection_group_with_geometry(K, &group, [32., 0.], &geo, false)
+            .unwrap();
+        let moved = &p.layer(K, 0).unwrap()["entityInstances"][0];
+        assert_eq!(moved["iid"], iid);
+        assert_eq!(moved["fieldInstances"][0]["__value"], points(1));
+    }
+}
+
+#[test]
+fn copied_path_indices_skip_clipped_points_but_keep_null_slots() {
+    let mut source = Project::new();
+    source.resize_level(K, 128, 64, 0, 0).unwrap();
+    let layer = source.add_layer("Actors", "Entities", 16).unwrap();
+    let actor = source.add_entity_def("Actor", 16, 16).unwrap();
+    let field = source
+        .add_field_definition(Some(actor), "Path", "Point", true)
+        .unwrap();
+    source.add_entity(K, 0, actor, 56, 8).unwrap();
+    let iid = source.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pt = |x| json!({"cx":x,"cy":0});
+    let original = json!([pt(0), null, pt(2), pt(1), pt(3), pt(6)]);
+    source
+        .set_field_value(K, Some(&iid), field, original.clone())
+        .unwrap();
+    let group = source
+        .copy_selection_group(K, &[0], [0, 0, 64, 16])
+        .unwrap();
+    let geometry = json!([{"layerDefUid":layer,"origin":[0,0],"scale":1.}]);
+    for use_geometry in [false, true] {
+        let mut p = source.clone();
+        let pasted = if use_geometry {
+            p.paste_selection_group_with_geometry(
+                K,
+                &group,
+                [96., 0.],
+                &geometry,
+                true,
+                false,
+                false,
+            )
+        } else {
+            p.paste_selection_group_with_result(K, &group, [96, 0], true, false, false)
+        }
+        .unwrap();
+        let copied = &p.layer(K, 0).unwrap()["entityInstances"][1];
+        assert_eq!(
+            copied["fieldInstances"][0]["__value"],
+            json!([null, pt(7), pt(6), pt(3)])
+        );
+        let points = pasted["layers"][0]["points"].as_array().unwrap();
+        assert_eq!(points.len(), 2);
+        for (index, point) in points.iter().enumerate() {
+            assert_eq!(point["entityIid"], copied["iid"]);
+            assert_eq!(point["arrayIndex"], index + 1);
+            assert_eq!(point["value"], pt(7 - index));
+        }
+        if use_geometry {
+            p.move_selection_group_with_geometry(K, &pasted, [-16., 0.], &geometry, false, false)
+        } else {
+            p.move_selection_group_with_result(K, &pasted, [-16, 0], false, false)
+        }
+        .unwrap();
+        let actors = &p.layer(K, 0).unwrap()["entityInstances"];
+        assert_eq!(actors[0]["fieldInstances"][0]["__value"], original);
+        assert_eq!(
+            actors[1]["fieldInstances"][0]["__value"],
+            json!([null, pt(6), pt(5), pt(3)])
+        );
+    }
+}
+
 #[test]
 fn pasted_entity_result_tracks_new_iid_and_preserves_original_on_next_move() {
     let mut p = Project::new();
@@ -948,6 +1560,160 @@ fn geometry_copy_clears_visible_unselectable_layers_but_not_hidden_layers() {
         1,
         "copy retains original material"
     );
+}
+
+#[test]
+#[ignore = "release multi-rectangle arrival cleanup benchmark"]
+fn benchmark_disjoint_arrival_cleanup() {
+    use std::time::{Duration, Instant};
+
+    let mut p = Project::new();
+    let side = 128;
+    p.resize_level(K, side * 16, side * 16, 0, 0).unwrap();
+    let art = p.add_layer("Art", "Tiles", 16).unwrap();
+    let atlas = p
+        .add_tileset(std::path::Path::new("art.png"), 16, 32, 32)
+        .unwrap();
+    p.assign_tileset(art, atlas).unwrap();
+    let grid = p.add_layer("Grid", "IntGrid", 16).unwrap();
+    let geometry = json!([
+        {"layerDefUid":grid,"origin":[0.,0.],"scale":1.},
+        {"layerDefUid":art,"origin":[0.,0.],"scale":1.}
+    ]);
+    let mut previous = None;
+    let cells = (0..side)
+        .map(|n| [n % (side / 2) * 2, n / (side / 2) * 2])
+        .collect::<Vec<_>>();
+    for &[x, y] in &cells {
+        p.paint_int_grid(K, 0, x, y, 1).unwrap();
+        let regions = json!([{"layerIndex":0,"rect":[x,y,1,1],"geometry":geometry[0]}]);
+        let mut group = p
+            .copy_selection_group_from_regions(K, &regions, [x * 16, y * 16, 16, 16])
+            .unwrap();
+        group["emptySpace"] = json!(true);
+        previous = Some(match previous {
+            Some(previous) => p
+                .append_selection_group(K, &previous, group, &geometry)
+                .unwrap(),
+            None => group,
+        });
+    }
+    let group = previous.unwrap();
+    let mut tiles = Vec::new();
+    let mut expected = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            let tile = json!({"px":[x*16,y*16],"src":[0,0],"t":0,"f":0,"a":1,"d":[y*side+x]});
+            if !cells.contains(&[x, y - 64]) {
+                expected.push(tile.clone());
+            }
+            tiles.push(tile);
+        }
+    }
+    p.layer_mut(K, 1).unwrap()["gridTiles"] = Value::Array(tiles);
+    let mut times = [Duration::ZERO; 7];
+    for time in &mut times {
+        let mut edited = p.clone();
+        let start = Instant::now();
+        let pasted = edited
+            .paste_selection_group_with_geometry(
+                K,
+                &group,
+                [0., 64. * 16.],
+                &geometry,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        *time = start.elapsed();
+        assert_eq!(
+            pasted["originalRects"].as_array().unwrap().len(),
+            cells.len()
+        );
+        assert_eq!(
+            edited.layer(K, 1).unwrap()["gridTiles"].as_array().unwrap(),
+            &expected
+        );
+    }
+    times.sort_unstable();
+    eprintln!(
+        "Disjoint arrival cleanup: median {:?}; samples {times:?}",
+        times[3]
+    );
+}
+
+#[test]
+fn overlapping_arrival_rectangles_only_remove_covered_tile_stacks() {
+    let mut p = Project::new();
+    let art = p.add_layer("Art", "Tiles", 16).unwrap();
+    let atlas = p
+        .add_tileset(std::path::Path::new("art.png"), 16, 32, 32)
+        .unwrap();
+    p.assign_tileset(art, atlas).unwrap();
+    let grid = p.add_layer("Grid", "IntGrid", 16).unwrap();
+    p.layer_mut(K, 1).unwrap()["pxOffsetX"] = json!(4);
+    p.refresh_derived_data().unwrap();
+    p.paint_int_grid(K, 0, 0, 0, 1).unwrap();
+    let tile = |x, y, tag| json!({"px":[x*16,y*16],"src":[0,0],"t":0,"f":0,"d":[y*16+x],"tag":tag});
+    p.layer_mut(K, 1).unwrap()["gridTiles"] = json!([
+        tile(3, 1, "gap-a"),
+        tile(0, 1, "bottom"),
+        tile(4, 1, "covered"),
+        tile(2, 0, "above"),
+        tile(1, 1, "overlap"),
+        tile(0, 1, "top"),
+        tile(3, 1, "gap-b"),
+        tile(2, 1, "right"),
+        tile(4, 2, "below")
+    ]);
+    let geometry = json!([
+        {"layerDefUid":grid,"origin":[0.,0.],"scale":1.},
+        {"layerDefUid":art,"origin":[100.,100.],"scale":0.5}
+    ]);
+    let mut group = p.copy_selection_group(K, &[0], [0, 0, 96, 16]).unwrap();
+    group["emptySpace"] = json!(true);
+    group["originalRects"] = json!([
+        {"leftPx":4,"rightPx":35,"topPx":0,"bottomPx":15},
+        {"leftPx":20,"rightPx":51,"topPx":0,"bottomPx":15},
+        {"leftPx":68,"rightPx":83,"topPx":0,"bottomPx":15}
+    ]);
+    for with_large_off_layer_rect in [false, true] {
+        let mut edited = p.clone();
+        if with_large_off_layer_rect {
+            // Keep off-layer data in the clipboard without enumerating its area.
+            group["originalRects"].as_array_mut().unwrap().push(json!({
+                "leftPx":-1e20,"rightPx":1e20,"topPx":-1e20,"bottomPx":-80.
+            }));
+        }
+        let original = group.clone();
+        let pasted = edited
+            .paste_selection_group_with_geometry(
+                K,
+                &group,
+                [0., 16.],
+                &geometry,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(group, original);
+        assert_eq!(
+            pasted["originalRects"].as_array().unwrap().len(),
+            3 + usize::from(with_large_off_layer_rect)
+        );
+        assert_eq!(pasted["originalRects"][0]["topPx"], 16.);
+        assert_eq!(
+            edited.layer(K, 1).unwrap()["gridTiles"],
+            json!([
+                tile(3, 1, "gap-a"),
+                tile(2, 0, "above"),
+                tile(3, 1, "gap-b"),
+                tile(4, 2, "below")
+            ])
+        );
+    }
 }
 
 #[test]

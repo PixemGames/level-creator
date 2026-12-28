@@ -1,6 +1,42 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+#[test]
+fn texture_cleanup_waits_for_the_next_frame_and_the_last_handle() {
+    let ctx = egui::Context::default();
+    ctx.add_plugin(TextureCleanup::default());
+    let cleanup = ctx.plugin::<TextureCleanup>();
+    let texture = || {
+        ctx.load_texture(
+            "atlas",
+            egui::ColorImage::filled([4, 4], Color32::WHITE),
+            egui::TextureOptions::NEAREST,
+        )
+    };
+    let mut atlases = vec![texture(), texture(), texture()];
+    let held = atlases[0].clone();
+    let _ = ctx.run(Default::default(), |_| {});
+    assert!(!cleanup.lock().pending);
+    let output = ctx.run(Default::default(), |ctx| {
+        if ctx.current_pass_index() == 0 {
+            atlases.clear();
+            ctx.request_discard("repeat layout");
+        } else {
+            assert!(cleanup.lock().pending);
+        }
+    });
+    assert_eq!(output.platform_output.num_completed_passes, 2);
+    assert_eq!(output.textures_delta.free.len(), 2);
+    assert!(cleanup.lock().pending);
+    let _ = ctx.run(Default::default(), |_| assert!(!cleanup.lock().pending));
+    drop(held);
+    let output = ctx.run(Default::default(), |_| {});
+    assert_eq!(output.textures_delta.free.len(), 1);
+    assert!(cleanup.lock().pending);
+    let _ = ctx.run(Default::default(), |_| {});
+    assert!(!cleanup.lock().pending);
+}
+
 pub(super) fn options(hidden: &HashSet<i64>, selected: LevelKey) -> RenderOptions<'_> {
     RenderOptions {
         selected,

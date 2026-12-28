@@ -280,6 +280,13 @@ enum EditTool {
     Brush,
 }
 
+#[derive(Default)]
+struct LocalCut {
+    action: u64,
+    pending: bool,
+    links: Arc<ldtk_core::CutLinks>,
+}
+
 pub struct EditorApp {
     project: Option<canvas::tile_groups::EditorProject>,
     history: History,
@@ -352,7 +359,7 @@ pub struct EditorApp {
     mcp_server: Option<std::io::Result<crate::mcp::EditorServer>>,
     recent_entities: Vec<i64>,
     clipboard: Option<Value>,
-    cut_pending: bool,
+    cut: Option<LocalCut>,
     selection: Option<[i32; 4]>,
     stamp: Option<Value>,
     random_tiles: bool,
@@ -484,7 +491,7 @@ impl EditorApp {
         if app.window_placement.maximized || app.settings.bool("startFullScreen") {
             app.startup_window = Some(StartupWindow::NotYetMapped);
         }
-        canvas::configure_gpu(cc.wgpu_render_state.as_ref());
+        canvas::configure_gpu(&cc.egui_ctx, cc.wgpu_render_state.as_ref());
         app.repaint = Some(cc.egui_ctx.clone());
         crate::platform_files::set_context(&cc.egui_ctx);
         locale::configure(&cc.egui_ctx, app.settings.language());
@@ -612,7 +619,7 @@ impl EditorApp {
             mcp_server: None,
             recent_entities: Vec::new(),
             clipboard: None,
-            cut_pending: false,
+            cut: None,
             selection: None,
             stamp: None,
             random_tiles: false,
@@ -729,14 +736,34 @@ impl EditorApp {
         self.install_project(project, snapshot);
     }
 
+    fn reset_history(&mut self) {
+        // Cut action IDs belong to a single history.
+        self.history = History::default();
+        self.cut = None;
+    }
+
+    fn clear_project_resources(&mut self) {
+        self.assets.clear();
+        self.resource_checks.clear();
+        self.resource_missing.clear();
+        self.atlas_remaps.clear();
+        self.external_enum_reloads.clear();
+        self.pending_enum_sync = None;
+        self.pending_enum_removal = None;
+        self.animation_cache = None;
+        self.animation_started_at = None;
+        self.reference_index = Default::default();
+        self.file_snapshot = None;
+        self.external_changes = None;
+    }
+
     fn install_project(
         &mut self,
         project: Project,
         snapshot: Option<ldtk_core::FilesystemSnapshot>,
     ) {
+        self.clear_project_resources();
         self.tile_animation_editor = Default::default();
-        self.animation_cache = None;
-        self.animation_started_at = None;
         self.open_rule_groups = project.json["defs"]["layers"]
             .as_array()
             .into_iter()
@@ -803,7 +830,7 @@ impl EditorApp {
             .first()
             .copied()
             .unwrap_or(0);
-        self.history = History::default();
+        self.reset_history();
         if let Some(project) = self.project.as_ref().filter(|p| p.path.is_none()) {
             for key in project.level_keys() {
                 if let Some(level) = project.level(key) {
@@ -811,23 +838,14 @@ impl EditorApp {
                 }
             }
         }
-        self.assets.clear();
-        self.resource_checks.clear();
-        self.external_enum_reloads.clear();
-        self.pending_enum_sync = None;
-        self.pending_enum_removal = None;
         self.layer_bake = None;
         self.int_grid_removal = None;
         self.pending_auto_layer_rebuild = false;
         self.rebuilding_auto_layers = None;
         self.auto_layer_rebuild_progress = None;
-        self.resource_missing.clear();
         self.layer_dialog = None;
-        self.atlas_remaps.clear();
         self.hidden.clear();
         self.locked_layers.clear();
-        self.reference_index = Default::default();
-        self.cut_pending = false;
         self.dirty = false;
         self.clear_stroke_controls();
         self.edit_tool = EditTool::default();
@@ -865,7 +883,6 @@ impl EditorApp {
         self.atlas_selection = None;
         self.preview_tile = None;
         self.file_snapshot = snapshot;
-        self.external_changes = None;
         if let Some(project) = &self.project
             && let Some(path) = &project.path
         {
@@ -991,17 +1008,15 @@ impl EditorApp {
                 }
                 self.playtest.check_baseline(None);
                 self.project = None;
+                self.clear_project_resources();
                 self.sync_mcp_server();
-                self.animation_cache = None;
-                self.animation_started_at = None;
-                self.external_changes = None;
                 self.suggest_backups = false;
                 self.quick_notification = None;
                 self.canvas_notices.clear();
                 self.selected = None;
                 self.active_world = None;
                 self.dirty = false;
-                self.history = History::default();
+                self.reset_history();
                 self.panel = None;
                 self.stamp = None;
                 self.selection = None;
@@ -1919,6 +1934,40 @@ fn hit_entity<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_during_a_resource_scan_drops_textures_and_pending_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        let missing = dir.path().join("Missing.png");
+        let loaded = dir.path().join("Loaded.png");
+        for _ in 0..3 {
+            let mut project = Project::new();
+            project.add_tileset(&missing, 16, 32, 32).unwrap();
+            app.set_project(project);
+            app.assets
+                .store_file_image(&ctx, &loaded, image::RgbaImage::new(32, 32))
+                .unwrap();
+            app.resource_scan(&ctx);
+            assert_eq!(app.assets.stats().pending, 1);
+            assert!(app.assets.stats().bytes > 0);
+            app.cut = Some(LocalCut {
+                action: 1,
+                pending: true,
+                ..Default::default()
+            });
+            app.request(&ctx, Action::Close);
+            assert!(app.project.is_none() && app.file_snapshot.is_none());
+            assert!(app.cut.is_none());
+            assert!(app.resource_checks.is_empty());
+            app.assets.poll(&ctx);
+            app.poll_services(&ctx);
+            assert!(app.resource_missing.is_empty() && app.assets.errors.is_empty());
+            assert_eq!(app.assets.stats().pending, 0);
+            assert_eq!(app.assets.stats().bytes, 0);
+        }
+    }
 
     #[test]
     fn preview_154_title_minibar_precedes_the_project_title() {

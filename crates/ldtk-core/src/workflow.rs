@@ -28,37 +28,40 @@ enum RefreshScope {
 // Both editor wrappers and exported fields can hold an incoming link. Index
 // level fields as well as entity fields, including arrays and nullable values.
 pub(crate) fn reference_targets(level: &Value) -> BTreeSet<String> {
+    reference_fields(level)
+        .flat_map(|(_, field)| field_targets(field))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn reference_fields(level: &Value) -> impl Iterator<Item = (&Value, &Value)> {
     let entities = level["layerInstances"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|l| l["entityInstances"].as_array().into_iter().flatten());
-    let mut targets = BTreeSet::new();
-    for owner in std::iter::once(level).chain(entities) {
-        for field in owner["fieldInstances"].as_array().into_iter().flatten() {
-            if entity_ref_array(field).is_none() {
-                continue;
-            }
-            let value = &field["__value"];
-            let values = value
-                .as_array()
-                .map_or(std::slice::from_ref(value), Vec::as_slice);
-            let wrappers = field["realEditorValues"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(field.get("realEditorValue"))
-                .map(|v| &v["params"][0]);
-            targets.extend(
-                values
-                    .iter()
-                    .chain(wrappers)
-                    .filter_map(ref_iid)
-                    .map(str::to_owned),
-            );
-        }
-    }
-    targets
+    std::iter::once(level).chain(entities).flat_map(|owner| {
+        owner["fieldInstances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|field| entity_ref_array(field).is_some())
+            .map(move |field| (owner, field))
+    })
+}
+
+pub(crate) fn field_targets(field: &Value) -> impl Iterator<Item = &str> {
+    let value = &field["__value"];
+    let values = value
+        .as_array()
+        .map_or(std::slice::from_ref(value), Vec::as_slice);
+    let wrappers = field["realEditorValues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(field.get("realEditorValue"))
+        .map(|v| &v["params"][0]);
+    values.iter().chain(wrappers).filter_map(ref_iid)
 }
 
 impl EntityReferences {
@@ -364,13 +367,22 @@ impl Project {
     }
 
     pub fn edit_document<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let (candidate, result) = self.edited_document(edit)?;
+        *self = candidate;
+        Ok(result)
+    }
+
+    /// Stage an edit so history can compare the finished documents before committing.
+    pub(crate) fn edited_document<T>(
+        &self,
+        edit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(Self, T)> {
         let mut candidate = self.clone();
         let result = edit(&mut candidate)?;
         candidate
             .external_levels
             .reuse_equal_documents(&self.external_levels);
-        *self = candidate;
-        Ok(result)
+        Ok((candidate, result))
     }
     /// Enable original MultiWorlds serialization. Legacy keys move to world index zero.
     pub fn enable_multiworlds(&mut self) -> Result<bool> {
@@ -1244,6 +1256,26 @@ impl Project {
             }
         }
         Ok(refs)
+    }
+
+    /// Check links before editing. An unavailable external document must not
+    /// be mistaken for an empty level when cutting or restoring an entity.
+    pub(crate) fn level_referencing(
+        &self,
+        key: LevelKey,
+        targets: &BTreeSet<String>,
+    ) -> Result<Option<&Value>> {
+        let level = self
+            .level_summary(key)
+            .ok_or_else(|| invalid("all external levels must be loaded"))?;
+        let linked = if self.level_revision(key).is_some() {
+            !self.reference_targets(key).is_disjoint(targets)
+        } else {
+            // Inline levels have no cached index. Stop at the first match.
+            reference_fields(level)
+                .any(|(_, field)| field_targets(field).any(|id| targets.contains(id)))
+        };
+        Ok(linked.then_some(level))
     }
 
     /// Refresh exported values after structural edits, including references in other external documents.

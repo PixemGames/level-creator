@@ -1908,7 +1908,7 @@ mod tests {
             vec![egui::Event::Cut],
             egui::Modifiers::NONE,
         );
-        assert!(app.cut_pending);
+        assert!(app.pending_cut().is_some());
         canvas_key(&mut app, &ctx, Key::Delete);
         let layer = app.project.as_ref().unwrap().layer(K, 0).unwrap();
         assert_eq!(layer["entityInstances"].as_array().unwrap().len(), 1);
@@ -2396,7 +2396,7 @@ mod tests {
             frame(&mut a, &ctx, events, modifiers);
             assert!(!a.world_context.menu_open(), "{key:?}");
             assert_eq!(a.clipboard.is_some(), key != Key::Delete);
-            assert_eq!(a.cut_pending, key == Key::X);
+            assert_eq!(a.pending_cut().is_some(), key == Key::X);
             assert_eq!(
                 a.project.as_ref().unwrap().layer(K, 0).unwrap()["entityInstances"]
                     .as_array()
@@ -2458,14 +2458,14 @@ mod tests {
         let before = a.project.as_ref().unwrap().json.clone();
         a.paste_at([29, 8]);
         assert_eq!(a.project.as_ref().unwrap().json, before);
-        assert!(a.cut_pending);
+        assert!(a.pending_cut().is_some());
         a.paste_at([3, 6]);
         let layer = a.project.as_ref().unwrap().layer(K, 0).unwrap();
         assert_eq!(
             layer["entityInstances"][0]["fieldInstances"][0]["__value"],
             "eve"
         );
-        assert!(!a.cut_pending);
+        assert!(a.pending_cut().is_none());
     }
 
     #[test]

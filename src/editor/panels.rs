@@ -3050,16 +3050,29 @@ fn apply_level_form_patch(
             return Ok(removed);
         }
     }
-    let target = p
-        .level_mut(key)
-        .ok_or_else(|| ldtk_core::Error::Invalid("level missing".into()))?;
-    apply_patch(target, patch);
-    if patch.get("__bgColor").is_some() {
-        target["bgColor"] = patch["__bgColor"].clone();
+    let apply = |p: &mut Project| {
+        let target = p
+            .level_mut(key)
+            .ok_or_else(|| ldtk_core::Error::Invalid("level missing".into()))?;
+        apply_patch(target, patch);
+        if patch.get("__bgColor").is_some() {
+            target["bgColor"] = patch["__bgColor"].clone();
+        }
+        p.refresh_derived_data()?;
+        p.rebuild_auto_layers(key)?;
+        Ok(removed)
+    };
+    // A rename refreshes all summaries. Keep unchanged external revisions so
+    // the next save can skip encoding the other levels.
+    if p.external_levels.len() > 1
+        && patch
+            .as_object()
+            .is_some_and(|fields| fields.len() == 1 && fields.contains_key("identifier"))
+    {
+        p.edit_document(apply)
+    } else {
+        apply(p)
     }
-    p.refresh_derived_data()?;
-    p.rebuild_auto_layers(key)?;
-    Ok(removed)
 }
 
 fn snap_level_form_patch(p: &Project, key: LevelKey, patch: &mut Value) -> ldtk_core::Result<()> {
@@ -3363,6 +3376,42 @@ mod tests {
         assert_eq!(result["pxWid"], 512);
         assert_eq!(result["pxHei"], 320);
         assert_eq!(result["bgColor"], "#AABBCC");
+    }
+
+    #[test]
+    fn level_form_rename_preserves_other_external_revisions_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("World.ldtk");
+        let mut p = Project::new();
+        p.add_layer("Solid", "IntGrid", 16).unwrap();
+        let other = p.level_keys()[0];
+        let key = p.add_level(None, "Room", 128, 128).unwrap();
+        p.set_external_levels(true).unwrap();
+        p.save(&path).unwrap();
+        let mut p = Project::load(&path).unwrap();
+        let before = p.level_revision(other).unwrap();
+        let level = level_form_values(p.level(key).unwrap());
+        let mut history = History::default();
+        history.begin_project(&p);
+        apply_level_form_patch(&mut p, key, &level, &json!({"identifier":"Renamed"})).unwrap();
+        assert!(history.commit(&p));
+        assert!(p.level_revision(other).unwrap() == before);
+        p.save(&path).unwrap();
+        assert!(dir.path().join("World/Renamed.ldtkl").is_file());
+        assert!(!dir.path().join("World/Room.ldtkl").exists());
+        assert!(history.undo(&mut p));
+        p.save(&path).unwrap();
+        assert!(!dir.path().join("World/Renamed.ldtkl").exists());
+        let reopened = Project::load(&path).unwrap();
+        assert_eq!(reopened.level(key).unwrap()["identifier"], "Room");
+        assert_eq!(reopened.level(key).unwrap()["iid"], level["iid"]);
+
+        // Fail the auto-layer rebuild after the name and summaries have changed.
+        p.json["defs"]["layers"][0]["tilesetDefUid"] = json!(999);
+        let original = p.clone();
+        assert!(apply_level_form_patch(&mut p, key, &level, &json!({"identifier":"Bad"})).is_err());
+        assert_eq!(p.json, original.json);
+        assert_eq!(p.external_levels, original.external_levels);
     }
 
     #[test]

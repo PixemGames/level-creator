@@ -419,7 +419,7 @@ impl Project {
                 updates.push((index, TileUpdate::Replace(Vec::new())));
                 continue;
             }
-            let mut engine = Engine::new(level, layers, li, ld, source, source_def, atlas)?;
+            let engine = Engine::new(level, layers, li, ld, source, source_def, atlas)?;
             updates.push((index, engine.render(rect, self.auto_order(key, index))?));
         }
         if updates.is_empty() {
@@ -531,11 +531,15 @@ enum AutoTile {
 
 type AutoTilesByCell = BTreeMap<i32, Vec<AutoTile>>;
 
+type Bucket = [i32; 2]; // [row, column], sorted in source scan order.
+type SourceAreas = BTreeMap<i32, Vec<Bucket>>;
+
 struct Rule<'a> {
     json: &'a Value,
     // Non-wildcard conditions in source order, relative to the rule center.
     pattern: Vec<[i32; 3]>,
     center: i32,
+    required: Vec<i32>,
     outside: Option<i32>,
     rects: Vec<Vec<Option<i32>>>,
     random_span: [i32; 2],
@@ -634,6 +638,14 @@ impl<'a> Rule<'a> {
                 .map(|r| arr(r).iter().map(tile_id).collect::<Result<Vec<_>>>())
                 .collect::<Result<Vec<_>>>()?
         };
+        // Wildcards and negative conditions do not require a source bucket.
+        let mut required: Vec<_> = pattern
+            .iter()
+            .copied()
+            .filter(|&value| value > 0 && value != 1000001)
+            .collect();
+        required.sort_unstable();
+        required.dedup();
         let sym_x = (0..size).all(|y| {
             (0..size).all(|x| {
                 pattern[(x + y * size) as usize] == pattern[(size - 1 - x + y * size) as usize]
@@ -647,6 +659,7 @@ impl<'a> Rule<'a> {
         Ok(Self {
             json: v,
             center: pattern[pattern.len() / 2],
+            required,
             pattern: pattern
                 .into_iter()
                 .enumerate()
@@ -667,6 +680,18 @@ impl<'a> Rule<'a> {
             flip_x: flag(v, "flipX", false) && !sym_x,
             flip_y: flag(v, "flipY", false) && !sym_y,
         })
+    }
+
+    fn required_areas<'b>(&self, areas: &'b SourceAreas) -> Option<Vec<&'b [Bucket]>> {
+        self.required
+            .iter()
+            .map(|value| {
+                areas
+                    .get(value)
+                    .filter(|list| !list.is_empty())
+                    .map(Vec::as_slice)
+            })
+            .collect()
     }
 }
 enum Grid<'a> {
@@ -689,7 +714,6 @@ struct Engine<'a> {
     rules: Vec<Rule<'a>>,
     grid: Grid<'a>,
     groups: BTreeMap<i32, i32>,
-    areas: BTreeMap<i32, BTreeSet<i32>>,
     width: i32,
     height: i32,
     sw: i32,
@@ -721,12 +745,15 @@ impl CellLocks {
             Self::Sparse(ids) => ids.contains(&id),
         }
     }
-    fn insert(&mut self, id: i32) {
+    fn insert(&mut self, id: i32) -> bool {
         match self {
-            Self::Dense(bits) => bits[id as usize / 64] |= 1 << (id % 64),
-            Self::Sparse(ids) => {
-                ids.insert(id);
+            Self::Dense(bits) => {
+                let word = &mut bits[id as usize / 64];
+                let previous = *word;
+                *word |= 1 << (id % 64);
+                previous != *word
             }
+            Self::Sparse(ids) => ids.insert(id),
         }
     }
 }
@@ -850,29 +877,30 @@ impl Project {
         self.order_cached_tiles();
     }
 
+    fn single_cell_grid(&self, layer: &Value) -> Option<i64> {
+        let grid = layer["__gridSize"].as_i64()?;
+        let atlas = self.definition("tilesets", layer["__tilesetDefUid"].as_i64()?)?;
+        (1..=grid)
+            .contains(&atlas["tileGridSize"].as_i64()?)
+            .then_some(grid)
+    }
+
     // A rule-major sort of a valid, cell-major cache can rewrite every level
     // after a single field edit. Keep it when no two sprites can overlap.
-    fn disjoint_auto_tiles(&self, layer: &Value, tiles: &[Value]) -> bool {
-        let Some(grid) = layer["__gridSize"].as_i64().filter(|n| *n > 0) else {
-            return false;
-        };
-        let Some(size) = layer["__tilesetDefUid"]
-            .as_i64()
-            .and_then(|uid| self.definition("tilesets", uid))
-            .and_then(|def| def["tileGridSize"].as_i64())
-        else {
-            return false;
-        };
-        if size <= 0 || size > grid {
-            return false;
+    pub(crate) fn disjoint_tile_grid(
+        &self,
+        layer: &Value,
+        positions: impl ExactSizeIterator<Item = Option<[i64; 2]>>,
+    ) -> Option<i64> {
+        let grid = self.single_cell_grid(layer)?;
+        let mut occupied = std::collections::HashSet::with_capacity(positions.len());
+        for position in positions {
+            let [x, y] = position?;
+            if x % grid != 0 || y % grid != 0 || !occupied.insert((x, y)) {
+                return None;
+            }
         }
-        let mut occupied = std::collections::HashSet::with_capacity(tiles.len());
-        tiles.iter().all(
-            |tile| match (tile["px"][0].as_i64(), tile["px"][1].as_i64()) {
-                (Some(x), Some(y)) => x % grid == 0 && y % grid == 0 && occupied.insert((x, y)),
-                _ => false,
-            },
-        )
+        Some(grid)
     }
 
     pub(crate) fn cached_rule_order(
@@ -900,10 +928,6 @@ impl Project {
     fn order_cached_tiles(&mut self) {
         let validated = self.buffer_definitions_unchanged();
         for key in self.level_keys() {
-            if validated && self.deferred_level(key) {
-                continue;
-            }
-
             let Some(level) = self.level_summary(key) else {
                 continue;
             };
@@ -912,6 +936,16 @@ impl Project {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, layer)| {
+                    // Layer definitions alone cannot certify disjointness:
+                    // migration or a tileset edit may have changed the geometry.
+                    if validated
+                        && let Some(buffers) = packed
+                        && buffers[index]
+                            .disjoint_grid
+                            .is_none_or(|grid| self.single_cell_grid(layer) == Some(grid))
+                    {
+                        return None;
+                    }
                     let generated = packed.map(|layers| layers[index].generated_tiles());
                     let tiles = generated
                         .as_deref()
@@ -923,9 +957,10 @@ impl Project {
                     let Some(order) = self.cached_rule_order(level, layer, definition) else {
                         return Some((index, Vec::new()));
                     };
+                    let pair = |v: &Value| Some([v[0].as_i64()?, v[1].as_i64()?]);
                     let sort_key = |tile: &Value| {
-                        let rule = tile["d"][0].as_i64()?;
-                        Some((*order.get(&rule)?, tile["d"][1].as_i64()?))
+                        let [rule, cell] = pair(&tile["d"])?;
+                        Some((*order.get(&rule)?, cell))
                     };
                     let already_ordered = tiles
                         .iter()
@@ -933,23 +968,28 @@ impl Project {
                             sort_key(tile).filter(|key| *key >= previous)
                         })
                         .is_some();
-                    if already_ordered
-                        || tiles
-                            .iter()
-                            .any(|tile| !tile["d"][0].is_i64() || !tile["d"][1].is_i64())
-                    {
+                    if already_ordered {
                         return None;
                     }
-                    let mut sorted: Vec<_> = tiles
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, tile)| Some((sort_key(tile)?, index)))
-                        .collect();
-                    // Missing or inactive rules must still be filtered.
-                    if sorted.len() == tiles.len() && self.disjoint_auto_tiles(layer, tiles) {
+                    // Check rule membership and geometry together before
+                    // allocating a full sort buffer for the layer.
+                    let positions = tiles.iter().map(|tile| {
+                        sort_key(tile)?;
+                        pair(&tile["px"])
+                    });
+                    if self.disjoint_tile_grid(layer, positions).is_some() {
                         return None;
                     }
-                    sorted.sort_by_key(|(key, _)| *key);
+                    // Leave malformed data intact. Filter missing or inactive
+                    // rules and keep the original index as the tie breaker.
+                    let mut sorted = Vec::with_capacity(tiles.len());
+                    for (index, tile) in tiles.iter().enumerate() {
+                        let [rule, cell] = pair(&tile["d"])?;
+                        if let Some(&rank) = order.get(&rule) {
+                            sorted.push(((rank, cell), index));
+                        }
+                    }
+                    sorted.sort_unstable();
                     Some((index, sorted))
                 })
                 .collect::<Vec<_>>();
@@ -1027,7 +1067,6 @@ impl<'a> Engine<'a> {
             .enumerate()
             .map(|(index, v)| (int(v, "value", index as i32 + 1), int(v, "groupUid", 0)))
             .collect::<BTreeMap<_, _>>();
-        let areas = BTreeMap::new();
         let rules = active_rules(level, li, ld)
             .map(Rule::new)
             .collect::<Result<Vec<_>>>()?;
@@ -1039,7 +1078,6 @@ impl<'a> Engine<'a> {
             rules,
             grid,
             groups,
-            areas,
             width,
             height,
             sw,
@@ -1052,17 +1090,22 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn blocked_cells(&self, region: &CellRegion) -> BTreeSet<(i32, i32)> {
-        let mut killed = BTreeSet::new();
+    // Blockers and earlier rules both exclude a cell for this render. Use the
+    // target layer's stride even when a blocker has different dimensions.
+    fn lock_blockers(&self, region: &CellRegion, locked: &mut CellLocks) {
         let cell_count = std::cell::LazyCell::new(|| region.cell_count());
+        let mut covered = 0;
+        let mut block = |x, y| {
+            covered += usize::from(locked.insert(y * self.width + x));
+            covered == *cell_count
+        };
         for blocker in self.layers.iter().filter(|l| {
             l["layerDefUid"]
                 .as_i64()
                 .is_some_and(|uid| blocks_auto_layer(self.ld, uid))
         }) {
-            let cell_count = *cell_count;
-            if cell_count == 0 {
-                return killed;
+            if *cell_count == 0 {
+                return;
             }
             if blocker["__type"] == "IntGrid" {
                 let width = int(blocker, "__cWid", 0).max(0) as usize;
@@ -1082,8 +1125,8 @@ impl<'a> Engine<'a> {
                     for (index, value) in
                         row.get(left..right).unwrap_or_default().iter().enumerate()
                     {
-                        if value.as_i64().unwrap_or(0) != 0 {
-                            killed.insert(((left + index) as i32, y));
+                        if value.as_i64().unwrap_or(0) != 0 && block((left + index) as i32, y) {
+                            return;
                         }
                     }
                 }
@@ -1095,49 +1138,86 @@ impl<'a> Engine<'a> {
                     if let [x, y] = px {
                         let x = x.as_i64().unwrap_or(0) as i32 / blocker_grid;
                         let y = y.as_i64().unwrap_or(0) as i32 / blocker_grid;
-                        if region.contains(x, y)
-                            && killed.insert((x, y))
-                            && killed.len() == cell_count
-                        {
-                            return killed;
+                        if region.contains(x, y) && block(x, y) {
+                            return;
                         }
                     }
                 }
             }
-            if killed.len() == cell_count {
-                return killed;
+        }
+    }
+    fn source_areas(&self, bounds: impl Iterator<Item = [i32; 4]>) -> SourceAreas {
+        let mut areas = SourceAreas::new();
+        for &value in self.rules.iter().flat_map(|rule| &rule.required) {
+            areas.entry(value).or_default();
+        }
+        if areas.is_empty() {
+            return areas;
+        }
+        let needs_groups = areas.keys().any(|&value| value > 999);
+        let mut record = |value, bucket| {
+            if let Some(list) = areas.get_mut(&value)
+                && list.last() != Some(&bucket)
+            {
+                list.push(bucket);
+            }
+        };
+        // Relevance counts need only the 10-cell source buckets touched by rule
+        // footprints. A brush update does not scan or copy the whole IntGrid.
+        let radius = self.rules.iter().map(|r| r.size / 2).max().unwrap_or(0);
+        let bucket_end = |position: i32, extent: i32| {
+            let limit = extent / 10 + i32::from(extent % 10 != 0);
+            (position.saturating_add(radius) / 10 + 1).min(limit)
+        };
+        let source_buckets = CellRegion::new(bounds.map(|[left, top, right, bottom]| {
+            [
+                left.saturating_sub(radius).max(0) / 10,
+                top.saturating_sub(radius).max(0) / 10,
+                bucket_end(right, self.sw),
+                bucket_end(bottom, self.sh),
+            ]
+        }));
+        // Visit each bucket once, so duplicates are adjacent in each value's list.
+        for (row, columns) in source_buckets.spans() {
+            let bottom = (row + 1).saturating_mul(10).min(self.sh);
+            for column in columns {
+                let right = (column + 1).saturating_mul(10).min(self.sw);
+                let bucket = [row, column];
+                let mut previous = 0;
+                for y in row * 10..bottom {
+                    for x in column * 10..right {
+                        let value = self.grid.get(x + y * self.sw);
+                        if value == 0 || value == previous {
+                            continue;
+                        }
+                        previous = value;
+                        record(value, bucket);
+                        if needs_groups
+                            && let Some(&group) = self.groups.get(&value)
+                            && let Ok(id) = i32::try_from((i64::from(group) + 1) * 1000)
+                        {
+                            record(id, bucket);
+                        }
+                    }
+                }
             }
         }
-        killed
+        areas
     }
-    // Bind each distinct positive requirement once. No source bucket means
-    // this rule cannot generate tiles, even when rebuilding a partial region.
-    fn required_areas(&self, r: &Rule) -> Option<Vec<&BTreeSet<i32>>> {
-        let mut values: Vec<_> = r
-            .pattern
-            .iter()
-            .map(|entry| entry[2])
-            .chain(std::iter::once(r.center))
-            .filter(|&p| p > 0 && p != 1000001)
-            .collect();
-        values.sort_unstable();
-        values.dedup();
-        values.into_iter().map(|v| self.areas.get(&v)).collect()
-    }
-    fn relevant(required: &[&BTreeSet<i32>], rad: i32, x: i32, y: i32) -> bool {
+    fn relevant(required: &[&[Bucket]], rad: i32, x: i32, y: i32) -> bool {
         if required.is_empty() {
             return true;
         }
         let left = (x - rad) / 10;
         let right = (x + rad) / 10;
-        let top = (y - rad) / 10 * 10000;
-        let bottom = (y + rad) / 10 * 10000;
+        let top = (y - rad) / 10;
+        let bottom = (y + rad) / 10;
         required.iter().all(|areas| {
-            areas.contains(&(top + left))
-                || (left != right && areas.contains(&(top + right)))
+            let contains = |row, column| areas.binary_search(&[row, column]).is_ok();
+            contains(top, left)
+                || (left != right && contains(top, right))
                 || (top != bottom
-                    && (areas.contains(&(bottom + left))
-                        || (left != right && areas.contains(&(bottom + right)))))
+                    && (contains(bottom, left) || (left != right && contains(bottom, right))))
         })
     }
     fn matches_value(&self, r: &Rule, sx: i32, sy: i32, p: i32) -> bool {
@@ -1273,7 +1353,7 @@ impl<'a> Engine<'a> {
     }
 
     fn render(
-        &mut self,
+        &self,
         area: Option<&[[i32; 4]]>,
         previous: Option<&RuleOrder>,
     ) -> Result<TileUpdate> {
@@ -1294,38 +1374,9 @@ impl<'a> Engine<'a> {
             ]
         });
         let region = CellRegion::new(bounds.clone());
-        let killed = self.blocked_cells(&region);
-        // Relevance counts need only the 10-cell source buckets touched by rule
-        // footprints. A brush update does not scan or copy the whole IntGrid.
-        let radius = self.rules.iter().map(|r| r.size / 2).max().unwrap_or(0);
-        let bucket_end = |position: i32, extent: i32| {
-            let limit = extent / 10 + i32::from(extent % 10 != 0);
-            (position.saturating_add(radius) / 10 + 1).min(limit)
-        };
-        let source_buckets = CellRegion::new(bounds.map(|[left, top, right, bottom]| {
-            [
-                left.saturating_sub(radius).max(0) / 10,
-                top.saturating_sub(radius).max(0) / 10,
-                bucket_end(right, self.sw),
-                bucket_end(bottom, self.sh),
-            ]
-        }));
-        for (row, columns) in source_buckets.spans() {
-            let bottom = (row + 1).saturating_mul(10).min(self.sh);
-            let right = columns.end.saturating_mul(10).min(self.sw);
-            for y in row * 10..bottom {
-                for x in columns.start * 10..right {
-                    let v = self.grid.get(x + y * self.sw);
-                    if v != 0 {
-                        let bucket = x / 10 + row * 10000;
-                        self.areas.entry(v).or_default().insert(bucket);
-                        if let Some(g) = self.groups.get(&v) {
-                            self.areas.entry((g + 1) * 1000).or_default().insert(bucket);
-                        }
-                    }
-                }
-            }
-        }
+        let mut locked = CellLocks::new(area.is_none(), (self.width * self.height) as usize);
+        self.lock_blockers(&region, &mut locked);
+        let areas = self.source_areas(bounds);
         let ordered = area.and_then(|_| self.ordered_ranges(&region, previous));
         let mut preserved: BTreeMap<i32, AutoTilesByCell> = BTreeMap::new();
         if area.is_some() && ordered.is_none() {
@@ -1347,7 +1398,6 @@ impl<'a> Engine<'a> {
             }
         }
         let mut output = Vec::with_capacity(self.rules.len());
-        let mut locked = CellLocks::new(area.is_none(), (self.width * self.height) as usize);
         let opaque = self.atlas["cachedPixelData"]["opaqueTiles"]
             .as_str()
             .unwrap_or("")
@@ -1356,8 +1406,8 @@ impl<'a> Engine<'a> {
             let mut cells = preserved.remove(&r.uid).unwrap_or_default();
             let j = r.json;
             let chance = float(j, "chance", 1.);
-            let Some(required) = self
-                .required_areas(r)
+            let Some(required) = r
+                .required_areas(&areas)
                 .filter(|_| !r.rects.is_empty() && chance > 0.)
             else {
                 output.push(cells);
@@ -1393,7 +1443,6 @@ impl<'a> Engine<'a> {
                 for x in span {
                     let id = x + y * self.width;
                     if locked.contains(id)
-                        || killed.contains(&(x, y))
                         // The center is invariant under all four flips.
                         || (r.center != 0 && !self.matches_value(r,x,y,r.center))
                         || !Self::relevant(&required, r.size / 2, x, y)

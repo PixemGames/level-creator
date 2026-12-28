@@ -461,17 +461,12 @@ impl EditorApp {
             };
             self.dirty |= changed;
             if changed {
-                // Undoing an unrelated edit must not turn a pending move into a copy.
-                if self.cut_pending
-                    && let Some(clip) = &self.clipboard
-                    && let Some(level) = project.level(key)
-                    && clip["levelIid"] == level["iid"]
+                // Only the exact cut just moved to the opposite stack can
+                // suspend or re-arm a local move. Point values may repeat.
+                if let Some(cut) = &mut self.cut
+                    && Some(cut.action) == self.history.latest_action_id(!redo)
                 {
-                    let ids = selection_tools::group_entity_ids(clip);
-                    self.cut_pending = !canvas::values(&level["layerInstances"])
-                        .iter()
-                        .flat_map(|l| canvas::values(&l["entityInstances"]))
-                        .any(|e| e["iid"].as_str().is_some_and(|id| ids.contains(id)));
+                    cut.pending = redo;
                 }
                 self.point_pick = None;
                 self.async_paint = None;
@@ -1049,7 +1044,9 @@ impl EditorApp {
                         if let Ok(value) = serde_json::from_str::<Value>(contents)
                             && value["gridSize"].is_number()
                         {
-                            self.cut_pending &= self.clipboard.as_ref() == Some(&value);
+                            if self.clipboard.as_ref() != Some(&value) {
+                                self.cut = None;
+                            }
                             self.clipboard = Some(value);
                         }
                         self.start_paste();

@@ -3,21 +3,33 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, SyncSender},
     },
 };
 
 const WORKERS: usize = 2;
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+// A long, narrow atlas can fit the cache but exceed the device's texture limit.
+fn validate_texture_size(ctx: &Context, [width, height]: [usize; 2]) -> Result<(), String> {
+    let limit = ctx.input(|input| input.max_texture_side);
+    if width == 0 || height == 0 || width > limit || height > limit {
+        return Err(format!(
+            "Invalid image size {width}x{height}. Each side must be between 1 and {limit} pixels."
+        ));
+    }
+    Ok(())
+}
+
 struct Job {
     path: PathBuf,
-    generation: u64,
+    request: Weak<()>,
     ctx: Context,
 }
 struct Decoded {
     path: PathBuf,
-    generation: u64,
+    request: Weak<()>,
     image: Result<(ColorImage, Vec<u8>), String>,
 }
 struct Cached {
@@ -40,8 +52,9 @@ pub struct CacheStats {
 /// per atlas or accumulating unbounded decoded images while the UI is idle.
 pub struct Assets {
     textures: HashMap<PathBuf, Cached>,
-    generations: HashMap<PathBuf, u64>,
-    pending: HashMap<PathBuf, u64>,
+    // Only an active request owns its token. Removing it cancels queued work,
+    // even if the same path is requested again before the old result arrives.
+    pending: HashMap<PathBuf, Arc<()>>,
     pub errors: HashMap<PathBuf, String>,
     jobs: SyncSender<Job>,
     results: Receiver<Decoded>,
@@ -64,6 +77,9 @@ impl Default for Assets {
                         Err(_) => break,
                     };
                     let Ok(job) = job else { break };
+                    if job.request.strong_count() == 0 {
+                        continue;
+                    }
                     let image = ldtk_core::exports::load_image_rgba(&job.path)
                         .map_err(|e| e.to_string())
                         .and_then(|rgba| {
@@ -80,10 +96,13 @@ impl Default for Assets {
                                 rgba.into_raw(),
                             ))
                         });
+                    if job.request.strong_count() == 0 {
+                        continue;
+                    }
                     if sender
                         .send(Decoded {
                             path: job.path,
-                            generation: job.generation,
+                            request: job.request,
                             image,
                         })
                         .is_err()
@@ -96,7 +115,6 @@ impl Default for Assets {
         }
         Self {
             textures: HashMap::new(),
-            generations: HashMap::new(),
             pending: HashMap::new(),
             errors: HashMap::new(),
             jobs,
@@ -120,6 +138,7 @@ impl Assets {
             .textures
             .keys()
             .chain(self.pending.keys())
+            .chain(self.errors.keys())
             .filter(|path| path.is_absolute() && !is_referenced(path))
             .cloned()
             .collect::<Vec<_>>();
@@ -140,6 +159,7 @@ impl Assets {
                 "Image exceeds the 128 MiB atlas cache budget".into(),
             ));
         }
+        validate_texture_size(ctx, size).map_err(ldtk_core::Error::Invalid)?;
         let image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
         self.invalidate(path);
         let _ = self.install_pixels(ctx, path.to_owned(), image, rgba.into_raw());
@@ -152,11 +172,19 @@ impl Assets {
         }
     }
     fn install_decoded(&mut self, ctx: &Context, result: Decoded) {
-        if self.generations.get(&result.path).copied().unwrap_or(0) != result.generation {
+        if self
+            .pending
+            .get(&result.path)
+            .is_none_or(|active| !result.request.ptr_eq(&Arc::downgrade(active)))
+        {
             return;
         }
         self.pending.remove(&result.path);
-        match result.image {
+        let image = result.image.and_then(|(image, rgba)| {
+            validate_texture_size(ctx, image.size)?;
+            Ok((image, rgba))
+        });
+        match image {
             Ok((image, rgba)) => {
                 self.errors.remove(&result.path);
                 self.loaded_images.push((result.path.clone(), image.size));
@@ -167,7 +195,7 @@ impl Assets {
             }
         }
     }
-    /// Successful external-image decodes since the previous drain. Stale generations never emit.
+    /// Successful external-image decodes since the previous drain. Stale requests never emit.
     pub fn take_loaded_images(&mut self) -> Vec<(PathBuf, [usize; 2])> {
         std::mem::take(&mut self.loaded_images)
     }
@@ -240,17 +268,20 @@ impl Assets {
         if self.pending.contains_key(path) || self.errors.contains_key(path) {
             return None;
         }
-        let generation = self.generations.get(path).copied().unwrap_or(0);
-        if self
-            .jobs
-            .try_send(Job {
-                path: path.to_owned(),
-                generation,
-                ctx: ctx.clone(),
-            })
-            .is_ok()
-        {
-            self.pending.insert(path.to_owned(), generation);
+        let request = Arc::new(());
+        match self.jobs.try_send(Job {
+            path: path.to_owned(),
+            request: Arc::downgrade(&request),
+            ctx: ctx.clone(),
+        }) {
+            Ok(()) => {
+                self.pending.insert(path.to_owned(), request);
+            }
+            // Cancelled jobs do not send results that would wake the renderer.
+            Err(mpsc::TrySendError::Full(_)) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {}
         }
         None
     }
@@ -317,26 +348,20 @@ impl Assets {
             }
         }
     }
-    /// Discards failed/stale generations, including results already being decoded.
+    /// Discard a cached image or failure and cancel any outstanding request.
     pub fn invalidate(&mut self, path: &Path) {
-        *self.generations.entry(path.to_owned()).or_default() += 1;
         self.pending.remove(path);
         self.loaded_images.retain(|(loaded, _)| loaded != path);
         self.errors.remove(path);
         self.remove_texture(path);
     }
     pub fn clear(&mut self) {
+        self.pending.clear();
+        self.results.try_iter().for_each(drop);
         self.loaded_images.clear();
-        let paths = self
-            .textures
-            .keys()
-            .chain(self.pending.keys())
-            .chain(self.errors.keys())
-            .cloned()
-            .collect::<Vec<_>>();
-        for path in paths {
-            self.invalidate(&path)
-        }
+        self.errors.clear();
+        self.textures.clear();
+        self.bytes = 0;
     }
     pub fn tile_is_opaque(&self, path: &Path, src: [i32; 2], size: [i32; 2]) -> Option<bool> {
         let cached = self.textures.get(path)?;
@@ -426,17 +451,108 @@ impl Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn texture_context(limit: usize) -> Context {
+        let ctx = Context::default();
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                max_texture_side: Some(limit),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        ctx
+    }
+
+    #[test]
+    fn texture_limit_rejects_long_png_and_allows_retry_at_the_limit() {
+        let ctx = texture_context(8192);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strip.png");
+        let mut assets = Assets::default();
+        let load = |assets: &mut Assets, width| {
+            image::RgbaImage::new(width, 16).save(&path).unwrap();
+            assert!(assets.texture(&ctx, &path).is_none());
+            let result = assets
+                .results
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+            assets.install_decoded(&ctx, result);
+        };
+        load(&mut assets, 8208);
+        assert!(assets.errors[&path].contains("8192"));
+        assert!(assets.take_loaded_images().is_empty());
+        assert!(assets.texture(&ctx, &path).is_none());
+        assert_eq!(assets.stats().pending, 0);
+        assert_eq!(assets.stats().bytes, 0);
+
+        assets.invalidate(&path);
+        load(&mut assets, 8192);
+        assert!(assets.errors.is_empty());
+        assert_eq!(assets.texture(&ctx, &path).unwrap().size(), [8192, 16]);
+        assert_eq!(assets.take_loaded_images(), vec![(path, [8192, 16])]);
+    }
+
+    #[test]
+    fn texture_limit_rejects_a_tall_replacement_without_evicting_the_previous_image() {
+        let ctx = texture_context(1024);
+        let path = Path::new("strip.png");
+        let mut assets = Assets::default();
+        assets
+            .store_file_image(&ctx, path, image::RgbaImage::new(8, 1024))
+            .unwrap();
+        let id = assets.texture(&ctx, path).unwrap().id();
+        let bytes = assets.stats().bytes;
+        let err = assets
+            .store_file_image(&ctx, path, image::RgbaImage::new(8, 1025))
+            .unwrap_err();
+        assert!(err.to_string().contains("1024"));
+        assert!(
+            assets
+                .store_file_image(&ctx, path, image::RgbaImage::new(0, 8))
+                .is_err()
+        );
+        assert_eq!(assets.texture(&ctx, path).unwrap().id(), id);
+        assert_eq!(assets.stats().bytes, bytes);
+    }
+
+    #[test]
+    fn discarded_failed_files_can_be_loaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let removed = dir.path().join("Removed.png");
+        let retained = dir.path().join("Retained.png");
+        let mut assets = Assets::default();
+        let ctx = Context::default();
+        for path in [&removed, &retained] {
+            assets.errors.insert(path.clone(), "missing".into());
+        }
+        assets.discard_unused_file_images(|path| path == retained);
+        assert!(assets.errors.contains_key(&retained));
+        image::RgbaImage::new(2, 2).save(&removed).unwrap();
+        assets.texture(&ctx, &removed);
+        assert_eq!(assets.stats().pending, 1);
+        let result = assets
+            .results
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assets.install_decoded(&ctx, result);
+        assert!(assets.texture(&ctx, &removed).is_some());
+    }
+
     #[test]
     fn loaded_image_events_report_each_successful_generation_once_and_never_stale_results() {
         let ctx = Context::default();
         let mut assets = Assets::default();
         let path = PathBuf::from("loaded.png");
-        assets.pending.insert(path.clone(), 0);
+        let (jobs, queued) = mpsc::sync_channel(1);
+        assets.jobs = jobs;
+        assets.texture(&ctx, &path);
+        let old = queued.try_recv().unwrap().request;
         assets.install_decoded(
             &ctx,
             Decoded {
                 path: path.clone(),
-                generation: 0,
+                request: old.clone(),
                 image: Ok((
                     ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255]),
                     vec![0, 0, 0, 255],
@@ -450,7 +566,7 @@ mod tests {
             &ctx,
             Decoded {
                 path: path.clone(),
-                generation: 0,
+                request: old,
                 image: Ok((
                     ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255]),
                     vec![0, 0, 0, 255],
@@ -458,12 +574,12 @@ mod tests {
             },
         );
         assert!(assets.take_loaded_images().is_empty());
-        assets.pending.insert(path.clone(), 1);
+        assets.texture(&ctx, &path);
         assets.install_decoded(
             &ctx,
             Decoded {
                 path: path.clone(),
-                generation: 1,
+                request: queued.try_recv().unwrap().request,
                 image: Ok((
                     ColorImage::from_rgba_unmultiplied([2, 1], &[0; 8]),
                     vec![0; 8],
@@ -538,12 +654,18 @@ mod tests {
         let ctx = Context::default();
         let mut assets = Assets::default();
         let path = Path::new("changed.png");
+        let (jobs, queued) = mpsc::sync_channel(1);
+        assets.jobs = jobs;
         let (tx, rx) = mpsc::sync_channel(2);
         assets.results = rx;
+        assets.texture(&ctx, path);
         assets.invalidate(path);
+        let old = queued.try_recv().unwrap().request;
+        assert_eq!(old.strong_count(), 0);
+        assets.texture(&ctx, path);
         tx.send(Decoded {
             path: path.into(),
-            generation: 0,
+            request: old,
             image: Ok((
                 ColorImage::filled([2, 2], eframe::egui::Color32::RED),
                 vec![255; 16],
@@ -552,9 +674,10 @@ mod tests {
         .unwrap();
         assets.poll(&ctx);
         assert_eq!(assets.stats().textures, 0);
+        assert_eq!(assets.stats().pending, 1);
         tx.send(Decoded {
             path: path.into(),
-            generation: 1,
+            request: queued.try_recv().unwrap().request,
             image: Ok((
                 ColorImage::filled([2, 2], eframe::egui::Color32::GREEN),
                 vec![255; 16],
@@ -563,6 +686,52 @@ mod tests {
         .unwrap();
         assets.poll(&ctx);
         assert_eq!(assets.stats().textures, 1);
+    }
+
+    #[test]
+    fn reopening_the_same_path_retries_a_full_queue_and_ignores_late_results() {
+        let ctx = Context::default();
+        let mut assets = Assets::default();
+        let (jobs, queued) = mpsc::sync_channel(1);
+        assets.jobs = jobs;
+        let path = Path::new("shared.png");
+        assets.texture(&ctx, path);
+        assets.clear();
+        assets.texture(&ctx, path);
+        assert_eq!(
+            assets.stats().pending,
+            0,
+            "full queue cannot accept a request"
+        );
+        let stale = queued.try_recv().unwrap().request;
+        assert_eq!(stale.strong_count(), 0);
+        assets.texture(&ctx, path);
+        let active = queued.try_recv().unwrap().request;
+        assert!(!stale.ptr_eq(&active));
+        let failure = || Decoded {
+            path: path.into(),
+            request: stale.clone(),
+            image: Err("previous project".into()),
+        };
+        assets.install_decoded(&ctx, failure());
+        assert!(assets.errors.is_empty());
+        assert_eq!(assets.stats().pending, 1);
+        assets.install_decoded(
+            &ctx,
+            Decoded {
+                path: path.into(),
+                request: active,
+                image: Ok((
+                    ColorImage::filled([2, 2], eframe::egui::Color32::GREEN),
+                    vec![255; 16],
+                )),
+            },
+        );
+        assets.install_decoded(&ctx, failure());
+        assert!(assets.errors.is_empty());
+        assert_eq!(assets.stats().pending, 0);
+        assert_eq!(assets.stats().textures, 1);
+        assert_eq!(assets.take_loaded_images(), vec![(path.to_owned(), [2, 2])]);
     }
     #[test]
     fn world_average_uses_original_alpha_weighted_rms_and_keeps_rgb_unpremultiplied() {

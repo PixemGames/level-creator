@@ -23,7 +23,7 @@ pub use autotile::{
 };
 pub use definitions::{AnimationRemapRisk, BakeMode, TilesetRemap};
 pub use edit::{EntityPlacement, TilePaint, constrained_area_size};
-pub use field_edit::FieldArrayEdit;
+pub use field_edit::{CutLinks, FieldArrayEdit};
 pub use history::History;
 pub use project::{
     BackupInfo, EntityMatch, ExternalLevels, FilesystemSnapshot, LevelKey, LevelRevision, Project,

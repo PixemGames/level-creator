@@ -63,6 +63,13 @@ pub(crate) fn append_stacked_tiles(dst: &mut Vec<Value>, additions: Vec<Value>) 
     );
 }
 
+fn grid_len(width: i64, height: i64) -> Result<usize> {
+    width
+        .checked_mul(height)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| invalid("invalid grid dimensions"))
+}
+
 fn dims(layer: &Value) -> Result<(i64, i64, i64)> {
     let w = layer["__cWid"]
         .as_i64()
@@ -108,9 +115,7 @@ fn erase_region(p: &mut Project, key: LevelKey, layer: usize, rect: [i32; 4]) ->
                 let csv = layer["intGridCsv"]
                     .as_array_mut()
                     .ok_or_else(|| invalid("IntGrid missing"))?;
-                if csv.len()
-                    != usize::try_from(w * h).map_err(|_| invalid("invalid grid dimensions"))?
-                {
+                if csv.len() != grid_len(w, h)? {
                     return Err(invalid("invalid IntGrid length"));
                 }
                 for y in i64::from(rect[1]).max(0)..i64::from(rect[1] + rect[3]).min(h) {
@@ -176,16 +181,17 @@ fn paste(
             let src = clip["intGridCsv"]
                 .as_array()
                 .ok_or_else(|| invalid("clipboard IntGrid missing"))?;
-            if cw.checked_mul(ch).is_none_or(|n| n as usize != src.len()) {
+            if src.len() != grid_len(cw, ch)? {
                 return Err(invalid("clipboard IntGrid size mismatch"));
             }
             let palette = p
                 .layer_def(layer["layerDefUid"].as_i64().unwrap_or(-1))
                 .and_then(|d| d["intGridValues"].as_array())
                 .ok_or_else(|| invalid("IntGrid palette missing"))?;
+            let mut palette = crate::edit::IntGridPalette::new(palette, src.len());
             if src.iter().any(|v| {
                 v.as_i64()
-                    .is_none_or(|n| n < 0 || n > 0 && !palette.iter().any(|d| d["value"] == *v))
+                    .is_none_or(|n| n < 0 || n > 0 && !palette.contains(n))
             }) {
                 return Err(invalid("clipboard IntGrid value is not defined"));
             }
@@ -193,7 +199,7 @@ fn paste(
                 let dst = layer["intGridCsv"]
                     .as_array_mut()
                     .ok_or_else(|| invalid("destination IntGrid missing"))?;
-                if dst.len() != w as usize * h as usize {
+                if dst.len() != grid_len(w, h)? {
                     return Err(invalid("destination IntGrid size mismatch"));
                 }
                 for cy in 0..ch {
@@ -403,7 +409,7 @@ impl Project {
             let csv = layer["intGridCsv"]
                 .as_array()
                 .ok_or_else(|| invalid("IntGrid missing"))?;
-            if csv.len() != w as usize * h as usize {
+            if csv.len() != grid_len(w, h)? {
                 return Err(invalid("IntGrid size mismatch"));
             }
             let mut cells = Vec::with_capacity(count as usize);

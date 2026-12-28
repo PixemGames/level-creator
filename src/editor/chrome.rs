@@ -2512,10 +2512,15 @@ mod tests {
             let mut app = EditorApp::empty();
             app.repaint = Some(ctx.clone());
             app.set_project(project);
+            let atlas = dir.path().join("Atlas.png");
+            app.assets
+                .store_file_image(&ctx, &atlas, image::RgbaImage::new(16, 16))
+                .unwrap();
             app.dirty = true;
             app_frame(&mut app, &ctx, vec![]);
             app_click(&mut app, &ctx, egui::pos2(285., 18.));
             assert!(app.project.is_some() && app.dirty);
+            assert!(app.assets.loaded_image_paths().any(|path| path == atlas));
             assert!(matches!(app.pending, Some(Action::Close)));
             let output = app_frame(&mut app, &ctx, vec![]);
             let pos = output
@@ -2538,12 +2543,14 @@ mod tests {
             assert!(app.pending.is_none() && !app.is_busy(), "{choice}");
             if choice == "CANCEL" {
                 assert!(app.project.is_some() && app.dirty);
+                assert!(app.assets.loaded_image_paths().any(|path| path == atlas));
                 assert_eq!(
                     app.project.as_ref().unwrap().level(key).unwrap()["identifier"],
                     "Unsaved"
                 );
             } else {
                 assert!(app.project.is_none(), "{choice} must close the project");
+                assert!(!app.assets.loaded_image_paths().any(|path| path == atlas));
             }
             if choice == "YES" {
                 assert_eq!(

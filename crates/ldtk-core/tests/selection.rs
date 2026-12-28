@@ -94,6 +94,85 @@ fn cut_and_move_intgrid_are_atomic_for_overlap() {
     );
 }
 #[test]
+fn intgrid_paste_checks_the_whole_clip_before_flipping_and_clipping() {
+    let mut p = Project::new();
+    p.add_layer("Cells", "IntGrid", 16).unwrap();
+    p.json["defs"]["layers"][0]["intGridValues"] = json!([{"value":7},{"value":90}]);
+    let mut clip = p.copy_region(K, 0, [0, 0, 3, 1]).unwrap();
+    clip["intGridCsv"] = json!([7, 0, 90]);
+    p.paint_int_grid(K, 0, 0, 0, 90).unwrap();
+    let before = p.json.clone();
+    for invalid in [json!(8), json!(-1), json!("7"), json!(7.0)] {
+        clip["intGridCsv"][2] = invalid;
+        assert!(
+            p.paste_region(K, 0, &clip, -1, 0, true, false, false)
+                .is_err()
+        );
+        assert_eq!(p.json, before);
+    }
+    clip["intGridCsv"][2] = json!(90);
+    assert_eq!(
+        p.paste_region(K, 0, &clip, -1, 0, true, false, false)
+            .unwrap(),
+        2
+    );
+    let cells = p.layer(K, 0).unwrap()["intGridCsv"].as_array().unwrap();
+    assert_eq!(&cells[..2], &[json!(0), json!(7)]);
+}
+
+#[test]
+fn intgrid_region_rejects_overflowing_dimensions_before_editing() {
+    let mut p = Project::new();
+    p.add_layer("Cells", "IntGrid", 16).unwrap();
+    let clip = p.copy_region(K, 0, [0, 0, 1, 1]).unwrap();
+    p.layer_mut(K, 0).unwrap()["__cWid"] = json!(i64::MAX);
+    let before = p.json.clone();
+    assert!(p.copy_region(K, 0, [0, 0, 1, 1]).is_err());
+    assert!(
+        p.paste_region(K, 0, &clip, 0, 0, false, false, false)
+            .is_err()
+    );
+    assert_eq!(p.json, before);
+}
+
+#[test]
+#[ignore = "manual IntGrid palette lookup performance comparison"]
+fn benchmark_intgrid_region_paste() {
+    use std::time::{Duration, Instant};
+
+    let mut project = Project::new();
+    project.add_layer("Cells", "IntGrid", 16).unwrap();
+    project.resize_level(K, 2048, 2048, 0, 0).unwrap();
+    let mut clip = project.copy_region(K, 0, [0, 0, 128, 128]).unwrap();
+    for size in [1, 16, 128] {
+        project.json["defs"]["layers"][0]["intGridValues"] =
+            (1..=size).map(|id| json!({"value":id})).collect();
+        clip["intGridCsv"] = (0..128 * 128).map(|i| json!(1 + i % size)).collect();
+        let mut times = [Duration::ZERO; 7];
+        for time in &mut times {
+            let mut edited = project.clone();
+            let start = Instant::now();
+            assert_eq!(
+                edited
+                    .paste_region(K, 0, &clip, 0, 0, false, false, false)
+                    .unwrap(),
+                128 * 128
+            );
+            *time = start.elapsed();
+            assert_eq!(
+                edited.layer(K, 0).unwrap()["intGridCsv"],
+                clip["intGridCsv"]
+            );
+        }
+        times.sort_unstable();
+        eprintln!(
+            "128x128 IntGrid paste, palette size {size}, median {:?}",
+            times[3]
+        );
+    }
+}
+
+#[test]
 fn entity_paste_generates_new_ids_but_move_preserves_identity() {
     let mut p = Project::new();
     p.add_layer("Actors", "Entities", 16).unwrap();

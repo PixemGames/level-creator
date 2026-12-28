@@ -17,6 +17,7 @@ mod updater;
 mod viewport;
 use eframe::egui;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc,
@@ -72,7 +73,7 @@ struct Smoke {
     measurement_started: Option<Instant>,
     requested: bool,
     home: bool,
-    shortcut: Option<egui::Key>,
+    shortcuts: VecDeque<egui::Key>,
     view: Option<CaptureView>,
     view_applied: bool,
     initial_inputs_done: bool,
@@ -167,10 +168,11 @@ impl Smoke {
             if self.app.capture_state()["clicktrap"] == true {
                 return; // source onAppFocus dismisses its mask after two updates.
             }
-            if let Some(pointer) = self.pointer {
+            if let Some(pointer) = self.pointer.take() {
                 input.events.push(egui::Event::PointerMoved(pointer));
             }
-            if let Some(key) = self.shortcut.take() {
+            // Apply layer and tool shortcuts on separate frames before timing the stroke.
+            if let Some(key) = self.shortcuts.pop_front() {
                 for pressed in [true, false] {
                     input.events.push(egui::Event::Key {
                         key,
@@ -182,7 +184,7 @@ impl Smoke {
                 }
                 eprintln!("Native smoke injected shortcut: {key:?}");
             }
-            self.initial_inputs_done = true;
+            self.initial_inputs_done = self.shortcuts.is_empty();
             self.ready_frames = 0;
             return;
         }
@@ -478,9 +480,10 @@ fn main() -> eframe::Result {
     let _open_files: platform_files::OpenFilesGuard = platform_files::install();
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     let home = path.is_none();
-    let shortcut = std::env::var("LDTK_SMOKE_KEY")
+    let shortcuts = std::env::var("LDTK_SMOKE_KEY")
         .ok()
-        .map(|value| shortcut(&value));
+        .map(|value| value.split(',').map(|key| shortcut(key.trim())).collect())
+        .unwrap_or_default();
     let view = std::env::var("LDTK_SMOKE_VIEW").ok().map(|value| {
         parse_view(&value).expect("LDTK_SMOKE_VIEW must be [centerX,centerY,zoom,world]")
     });
@@ -560,7 +563,7 @@ fn main() -> eframe::Result {
                 measurement_started: None,
                 requested: false,
                 home,
-                shortcut,
+                shortcuts,
                 view,
                 view_applied: false,
                 initial_inputs_done: false,

@@ -1,6 +1,43 @@
 use super::{selection_click::Element, *};
 use serde_json::json;
 
+fn preview_tiles(
+    def: &Value,
+    grid: f32,
+    rect: [i32; 4],
+    flips: i32,
+    mut ids: Vec<i32>,
+    random_id: Option<i32>,
+) -> Value {
+    let columns = number(def, "__cWid", 1.0).max(1.0) as i32;
+    let atlas_grid = number(def, "tileGridSize", 16.0);
+    let stride = atlas_grid + number(def, "spacing", 0.0);
+    let padding = number(def, "padding", 0.0);
+    let source = |cell: [i32; 2]| cell.map(|v| padding + v as f32 * stride);
+
+    // The random brush paints a single tile at the cursor, independent of
+    // its location in the stamp. Reuse the choice already made this frame.
+    if let Some(id) = random_id {
+        let src = source([id % columns, id / columns]);
+        return json!([{"px":[0,0],"src":src,"t":id,"f":flips,"a":1.0}]);
+    }
+
+    // Sort only this temporary selection. Stamp order and flips still come
+    // from the same placement routine used to paint the actual tiles.
+    ids.sort_unstable();
+    let scale = (atlas_grid / grid).round().max(1.0);
+    let tiles = tools::stamp_cells([0, 0], rect, 1, flips)
+        .into_iter()
+        .filter_map(|(dest, src)| {
+            let id = src[0] + src[1] * columns;
+            ids.binary_search(&id).ok()?;
+            let px = dest.map(|v| v as f32 * grid * scale);
+            Some(json!({"px":px,"src":source(src),"t":id,"f":flips,"a":1.0}))
+        })
+        .collect();
+    Value::Array(tiles)
+}
+
 impl EditorApp {
     pub(super) fn draw_brush_preview(&mut self, ui: &egui::Ui, rect: Rect, hovered: bool) {
         if self.world
@@ -160,29 +197,8 @@ impl EditorApp {
                 } else {
                     None
                 };
-                let columns = number(def, "__cWid", 1.0).max(1.0) as i32;
-                let atlas_grid = number(def, "tileGridSize", 16.0);
-                let spacing = number(def, "spacing", 0.0);
-                let padding = number(def, "padding", 0.0);
-                let scale = (atlas_grid / grid).round().max(1.0);
-                let tiles=tools::stamp_cells([0,0],self.tile_rect,1,self.flips).into_iter().filter_map(|(dest,src)|{
-                    let id=src[0]+src[1]*columns;if !ids.contains(&id){return None;}
-                    Some(json!({"px":[dest[0]as f32*grid*scale,dest[1]as f32*grid*scale],"src":[padding+src[0]as f32*(atlas_grid+spacing),padding+src[1]as f32*(atlas_grid+spacing)],"t":id,"f":self.flips,"a":1.0}))
-                }).collect::<Vec<_>>();
-                clipboard["gridTiles"] = if self.random_tiles {
-                    json!(
-                        tiles
-                            .into_iter()
-                            .filter(|t| t["t"].as_i64() == random_id.map(i64::from))
-                            .map(|mut t| {
-                                t["px"] = json!([0, 0]);
-                                t
-                            })
-                            .collect::<Vec<_>>()
-                    )
-                } else {
-                    json!(tiles)
-                };
+                clipboard["gridTiles"] =
+                    preview_tiles(def, grid, self.tile_rect, self.flips, ids, random_id);
             }
             "Entities" if self.details => {
                 let Some(def) = project.json["defs"]["entities"]
@@ -231,7 +247,8 @@ impl EditorApp {
             }
             _ => return,
         }
-        let group = json!({"origin":origin,"size":[grid,grid],"layers":[{"layerDefUid":layer["layerDefUid"],"origin":origin,"rect":[cell[0],cell[1],1,1],"clipboard":clipboard,"points":[]}]});
+        let mut group = json!({"origin":origin,"size":[grid,grid],"layers":[{"layerDefUid":layer["layerDefUid"],"origin":origin,"rect":[cell[0],cell[1],1,1],"clipboard":null,"points":[]}]});
+        group["layers"][0]["clipboard"] = clipboard;
         canvas::draw_group_ghost(
             ui.ctx(),
             ui.painter(),
@@ -435,6 +452,30 @@ pub(super) fn paint_pick_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_tile_preview_uses_only_the_sampled_tile_at_the_cursor() {
+        let def = json!({"__cWid":8,"tileGridSize":32,"spacing":2,"padding":1});
+        let tiles = preview_tiles(&def, 16., [1, 2, 3, 2], 3, vec![27, 19, 17], Some(19));
+        assert_eq!(
+            tiles,
+            json!([{"px":[0,0],"src":[103.,69.],"t":19,"f":3,"a":1.0}])
+        );
+    }
+
+    #[test]
+    fn tile_preview_preserves_sparse_stamp_holes_flip_offsets_and_paint_order() {
+        let def = json!({"__cWid":8,"tileGridSize":32,"spacing":2,"padding":1});
+        let tiles = preview_tiles(&def, 16., [1, 2, 3, 2], 3, vec![27, 19, 17], None);
+        assert_eq!(
+            tiles,
+            json!([
+                {"px":[64.,32.],"src":[35.,69.],"t":17,"f":3,"a":1.0},
+                {"px":[0.,32.],"src":[103.,69.],"t":19,"f":3,"a":1.0},
+                {"px":[0.,0.],"src":[103.,103.],"t":27,"f":3,"a":1.0}
+            ])
+        );
+    }
 
     #[test]
     fn alt_hover_shows_intgrid_entity_and_point_cursors() {

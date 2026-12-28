@@ -1,6 +1,6 @@
 //! Mixed-layer selections retain stable object identities and original layer-local data.
-use crate::workflow::{iid, invalid, remap_field_refs};
-use crate::{DeferredAutoLayers, Error, LevelKey, Project, Result};
+use crate::workflow::{MAX_LAYER_CELLS, iid, invalid, remap_field_refs};
+use crate::{CutLinks, DeferredAutoLayers, Error, LevelKey, Project, Result};
 use serde_json::{Value, json};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -389,6 +389,29 @@ fn delete(p: &mut Project, key: LevelKey, group: &Value, delete_objects: bool) -
     }
     Ok(count)
 }
+impl CutLinks {
+    /// Restore unchanged incoming fields atomically with the moved instances.
+    pub fn paste(
+        &self,
+        project: &mut Project,
+        key: LevelKey,
+        group: &Value,
+        origin_world: [f64; 2],
+        geometries: &Value,
+        stack: bool,
+    ) -> Result<Value> {
+        project.paste_group_geometry(
+            key,
+            group,
+            origin_world,
+            geometries,
+            [false; 2],
+            stack,
+            Some(self),
+        )
+    }
+}
+
 impl Project {
     pub fn copy_selection_group(
         &self,
@@ -406,11 +429,18 @@ impl Project {
     }
     /// Resolve stable selected objects from their current values before copy or movement.
     pub fn refresh_selection_group(&self, key: LevelKey, group: &Value) -> Result<Value> {
+        let mut group = group.clone();
+        self.refresh_selection_entries(key, &mut group)?;
+        update_group_stats(&mut group);
+        Ok(group)
+    }
+
+    // The caller owns a private working group and chooses raw or scaled grid stats.
+    fn refresh_selection_entries(&self, key: LevelKey, group: &mut Value) -> Result<()> {
         let level = self.level(key).ok_or_else(|| invalid("level not loaded"))?;
         if group["levelIid"] != level["iid"] {
             return Err(invalid("selection belongs to a different level"));
         }
-        let mut group = group.clone();
         for entry in group["layers"]
             .as_array_mut()
             .ok_or_else(|| invalid("selection layers missing"))?
@@ -518,8 +548,7 @@ impl Project {
             entry["clipboard"]["gridTiles"] = Value::Array(tiles);
             entry["clipboard"]["entityInstances"] = Value::Array(entities);
         }
-        update_group_stats(&mut group);
-        Ok(group)
+        Ok(())
     }
     pub fn cut_selection_group(
         &mut self,
@@ -534,6 +563,15 @@ impl Project {
             Ok(group)
         })
     }
+    /// Keep incoming links only for the matching local paste. During a cut
+    /// the document remains valid and can be saved without dangling references.
+    pub fn cut_group_for_paste(&mut self, key: LevelKey, group: &Value) -> Result<CutLinks> {
+        let mut links = CutLinks::capture(self, &selected_ids(group))?;
+        self.delete_selection_group(key, group)?;
+        links.record_deletion(self);
+        Ok(links)
+    }
+
     pub fn delete_selection_group(&mut self, key: LevelKey, group: &Value) -> Result<usize> {
         self.edit_document(|p| {
             let group = p.refresh_selection_group(key, group)?;
@@ -587,9 +625,16 @@ impl Project {
         })
     }
 }
+// Only clipped array slots change the indices of later points. Keys use
+// destination IIDs, including originals retained by copy limits.
+type ClippedPoints = HashMap<String, HashMap<i64, Vec<usize>>>;
+
 #[allow(clippy::too_many_arguments)]
 fn move_entity_points(
     entity: &mut Value,
+    owner: &str,
+    transfer: Transfer,
+    clipped: &mut ClippedPoints,
     source_offset: [i64; 2],
     dest_offset: [i64; 2],
     g: i64,
@@ -608,12 +653,19 @@ fn move_entity_points(
         if kind != "Point" && kind != "Array<Point>" {
             continue;
         }
-        let values = if kind == "Array<Point>" {
-            field["__value"].as_array().cloned().unwrap_or_default()
+        let array = kind == "Array<Point>";
+        let len = if array {
+            field["__value"].as_array().map_or(0, Vec::len)
         } else {
-            vec![field["__value"].clone()]
+            1
         };
-        for (index, value) in values.into_iter().enumerate().rev() {
+        let mut removed = Vec::new();
+        for index in 0..len {
+            let value = if array {
+                &field["__value"][index]
+            } else {
+                &field["__value"]
+            };
             let (Some(x), Some(y)) = (value["cx"].as_i64(), value["cy"].as_i64()) else {
                 continue;
             };
@@ -626,12 +678,33 @@ fn move_entity_points(
                 flips,
             );
             let p = [(px[0] - dest_offset[0]) / g, (px[1] - dest_offset[1]) / g];
-            put_point(
-                field,
-                index,
-                (p[0] >= 0 && p[1] >= 0 && p[0] < bounds[0] && p[1] < bounds[1]).then_some(p),
-                false,
-            )?;
+            let inside = transfer.point_in_bounds(p, bounds)?;
+            if array && !inside {
+                removed.push(index);
+            } else {
+                put_point(field, index, inside.then_some(p), false)?;
+            }
+        }
+        if !removed.is_empty() {
+            // Geometry-aware paste resolves selection slots before the deferred
+            // field refresh. Keep the two arrays aligned, including null slots.
+            for name in ["realEditorValues", "__value"] {
+                if let Some(values) = field[name].as_array_mut() {
+                    let mut indices = removed.iter().copied().peekable();
+                    let mut index = 0;
+                    values.retain(|_| {
+                        let keep = indices.next_if_eq(&index).is_none();
+                        index += 1;
+                        keep
+                    });
+                }
+            }
+            if let Some(uid) = field["defUid"].as_i64() {
+                clipped
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .insert(uid, removed);
+            }
         }
     }
     Ok(())
@@ -644,7 +717,7 @@ fn apply_deferred(
     target: [i64; 2],
     flips: [bool; 2],
     stack: bool,
-    duplicate: bool,
+    transfer: Transfer,
     provided_remaps: Option<&BTreeMap<String, Value>>,
     move_originals: &BTreeSet<String>,
     deferred_removals: Option<&mut BTreeSet<String>>,
@@ -652,7 +725,7 @@ fn apply_deferred(
     if group["type"] != "SelectionGroup" {
         return Err(invalid("not a selection group"));
     }
-    if element_count(group) == 0 {
+    if selection_is_empty(group) {
         let mut out = group.clone();
         out["origin"] = json!(target);
         out["levelIid"] = p.level(key).ok_or_else(|| invalid("level not loaded"))?["iid"].clone();
@@ -662,6 +735,7 @@ fn apply_deferred(
     let origin = pair(&group["origin"])?;
     let size = pair(&group["size"])?;
     let mut material = group.clone();
+    let duplicate = transfer != Transfer::Move;
     let old_ids = selected_ids(group);
     let mut remaps = provided_remaps.cloned().unwrap_or_default();
     if duplicate {
@@ -708,6 +782,7 @@ fn apply_deferred(
             }
         }
     }
+    let mut clipped = ClippedPoints::new();
     let mut removed = BTreeSet::new();
     let mut count = 0;
     let mut out_of_bounds = vec![];
@@ -933,6 +1008,9 @@ fn apply_deferred(
                     if duplicate && in_bounds {
                         move_entity_points(
                             &mut e,
+                            id,
+                            transfer,
+                            &mut clipped,
                             source_offset,
                             offset,
                             g,
@@ -987,7 +1065,12 @@ fn apply_deferred(
             _ => return Err(invalid("unsupported selection layer type")),
         }
         // Entity moves may have removed slots, so index owners after applying those moves.
-        let (points, owners) = point_edits(entry, p.layer(key, index).expect("selected layer"));
+        let (mut points, owners) = point_edits(entry, p.layer(key, index).expect("selected layer"));
+        // A cut already removed its slots. Restore low indices first so each
+        // subsequent insertion lands at its original position in the path.
+        if transfer == Transfer::Cut {
+            points.reverse();
+        }
         for point in points {
             let owner = point["entityIid"]
                 .as_str()
@@ -1019,7 +1102,7 @@ fn apply_deferred(
                 .ok_or_else(|| invalid("selected point field missing"))?;
             let idx = point["arrayIndex"].as_u64().unwrap_or(0) as usize;
             let insert = duplicate && field["__type"] == "Array<Point>";
-            let in_bounds = pt[0] >= 0 && pt[1] >= 0 && pt[0] < width && pt[1] < height;
+            let in_bounds = transfer.point_in_bounds(pt, [width, height])?;
             if !in_bounds {
                 out_of_bounds.extend(field["__identifier"].as_str().map(str::to_owned));
             }
@@ -1027,12 +1110,21 @@ fn apply_deferred(
             count += 1;
         }
     }
+    let refresh_now = deferred_removals.is_none();
     if let Some(batch) = deferred_removals {
         batch.extend(removed);
     } else {
         refresh_selection_level(p, key, group, Some(BTreeSet::new()), removed)?;
     }
-    let result = selection_result(p, key, group, &material, target, flips, duplicate, &remaps)?;
+    let mut result = selection_result(
+        p, key, group, material, target, flips, transfer, &remaps, &clipped,
+    )?;
+    // Geometry edits refresh all layers together. Until then __value still
+    // has the old point indices and would discard newly inserted path points.
+    if refresh_now {
+        p.refresh_selection_entries(key, &mut result)?;
+        update_group_stats(&mut result);
+    }
     Ok((count, result, out_of_bounds))
 }
 
@@ -1055,7 +1147,7 @@ fn refresh_selection_level(
                     changed.insert(uid);
                 }
             }
-            Some("Entities") => entities |= layer_element_count(entry) > 0,
+            Some("Entities") => entities |= !selection_layer_is_empty(entry),
             _ => {}
         }
     }
@@ -1071,23 +1163,35 @@ fn refresh_selection_level(
     Ok(())
 }
 
-fn element_count(group: &Value) -> usize {
+fn selection_layer_is_empty(entry: &Value) -> bool {
+    entry["cellMask"].as_array().is_none_or(Vec::is_empty)
+        && entry["points"].as_array().is_none_or(Vec::is_empty)
+        && ["gridTiles", "entityInstances"].iter().all(|name| {
+            entry["clipboard"][*name]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        })
+}
+
+fn selection_is_empty(group: &Value) -> bool {
     group["layers"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(layer_element_count)
-        .sum()
+        .all(selection_layer_is_empty)
 }
 fn layer_element_count(entry: &Value) -> usize {
     let cells = entry["cellMask"].as_array().map_or(0, Vec::len);
+    // A stack counts once regardless of the number or order of its tiles.
     let tiles = entry["clipboard"]["gridTiles"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .map(|t| t["px"].to_string())
-        .collect::<BTreeSet<_>>()
-        .len();
+        .map_or(0, |tiles| {
+            if tiles.len() <= 1 {
+                tiles.len()
+            } else {
+                tiles.iter().map(|t| &t["px"]).collect::<HashSet<_>>().len()
+            }
+        });
     cells
         + tiles
         + entry["clipboard"]["entityInstances"]
@@ -1100,16 +1204,17 @@ fn selection_result(
     p: &Project,
     key: LevelKey,
     original: &Value,
-    material: &Value,
+    mut out: Value,
     target: [i64; 2],
     flips: [bool; 2],
-    duplicate: bool,
+    transfer: Transfer,
     remaps: &BTreeMap<String, Value>,
+    clipped: &ClippedPoints,
 ) -> Result<Value> {
     let origin = pair(&original["origin"])?;
     let size = pair(&original["size"])?;
+    let duplicate = transfer != Transfer::Move;
     let selected = selected_ids(original);
-    let mut out = material.clone();
     out["levelIid"] = p.level(key).ok_or_else(|| invalid("level not loaded"))?["iid"].clone();
     out["origin"] = json!(target);
     let source_entries = original["layers"]
@@ -1224,27 +1329,14 @@ fn selection_result(
             let old_index = point["arrayIndex"].as_u64().unwrap_or(0) as usize;
             let mut next_index = old_index;
             if duplicate && selected.contains(owner) {
-                if let Some(field) = source["clipboard"]["entityInstances"]
-                    .as_array()
-                    .and_then(|es| es.iter().find(|e| e["iid"] == owner))
-                    .and_then(|e| e["fieldInstances"].as_array())
-                    .and_then(|fs| fs.iter().find(|f| f["defUid"] == *field_uid))
-                    && field["__type"] == "Array<Point>"
+                let destination = remaps.get(owner).and_then(Value::as_str).unwrap_or(owner);
+                if let Some(uid) = field_uid.as_i64()
+                    && let Some(indices) =
+                        clipped.get(destination).and_then(|fields| fields.get(&uid))
                 {
-                    next_index = 0;
-                    for value in field["__value"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .take(old_index)
-                    {
-                        let synthetic = json!({"value":value});
-                        if point_target(&synthetic).is_some() {
-                            next_index += 1;
-                        }
-                    }
+                    next_index -= indices.partition_point(|&i| i < old_index);
                 }
-            } else {
+            } else if transfer != Transfer::Cut {
                 let array = point["isArray"].as_bool().unwrap_or_else(|| {
                     layer["entityInstances"]
                         .as_array()
@@ -1274,10 +1366,8 @@ fn selection_result(
             point["value"] = json!({"cx":pt[0],"cy":pt[1]});
             points.push(point);
         }
-        entry["points"] = json!(points);
+        entry["points"] = Value::Array(points);
     }
-    let mut out = p.refresh_selection_group(key, &out)?;
-    out["elementCount"] = json!(element_count(&out));
     Ok(out)
 }
 impl Project {
@@ -1359,7 +1449,11 @@ fn apply(
         target,
         flips,
         stack,
-        duplicate,
+        if duplicate {
+            Transfer::Copy
+        } else {
+            Transfer::Move
+        },
         None,
         &BTreeSet::new(),
         None,
@@ -1420,15 +1514,60 @@ fn geometry_stats(group: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn selection_bounds(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
-    let x = a[0].min(b[0]);
-    let y = a[1].min(b[1]);
-    [
-        x,
-        y,
-        (a[0] + a[2]).max(b[0] + b[2]) - x,
-        (a[1] + a[3]).max(b[1] + b[3]) - y,
-    ]
+fn selection_bounds(a: [i64; 4], b: [i64; 4]) -> Result<[i64; 4]> {
+    let mut bounds = [0; 4];
+    for axis in 0..2 {
+        let end = |r: [i64; 4]| {
+            r[axis]
+                .checked_add(r[axis + 2])
+                .filter(|_| r[axis + 2] > 0)
+                .ok_or_else(|| invalid("invalid selection dimensions"))
+        };
+        bounds[axis] = a[axis].min(b[axis]);
+        bounds[axis + 2] = end(a)?
+            .max(end(b)?)
+            .checked_sub(bounds[axis])
+            .ok_or_else(|| invalid("selection rectangle exceeds integer range"))?;
+    }
+    Ok(bounds)
+}
+
+// Layer rectangles are integer cells, but a scaled drag can leave the
+// enclosing world rectangle between pixels. Use half-open world bounds.
+fn world_span(group: &Value, axis: usize) -> Result<(f64, f64)> {
+    let start = group["origin"][axis]
+        .as_f64()
+        .ok_or_else(|| invalid("selection coordinate missing"))?;
+    let size = group["size"][axis]
+        .as_f64()
+        .ok_or_else(|| invalid("selection size missing"))?;
+    let end = start + size;
+    if !end.is_finite() || end <= start {
+        return Err(invalid("invalid selection bounds"));
+    }
+    Ok((start, end))
+}
+
+fn extend_world_bounds(group: &mut Value, added: &Value) -> Result<()> {
+    let coordinate = |n: f64| {
+        if n.fract() == 0. && n == (n as i64) as f64 {
+            Value::from(n as i64)
+        } else {
+            Value::from(n)
+        }
+    };
+    for axis in 0..2 {
+        let (a, a_end) = world_span(group, axis)?;
+        let (b, b_end) = world_span(added, axis)?;
+        let start = a.min(b);
+        let size = a_end.max(b_end) - start;
+        if !size.is_finite() || size <= 0. {
+            return Err(invalid("invalid selection bounds"));
+        }
+        group["origin"][axis] = coordinate(start);
+        group["size"][axis] = coordinate(size);
+    }
+    Ok(())
 }
 
 fn merge_selection_entries(first: &mut Value, second: Value) -> Result<()> {
@@ -1441,15 +1580,20 @@ fn merge_selection_entries(first: &mut Value, second: Value) -> Result<()> {
             n(&entry["clipboard"], "height"),
         ])
     };
-    let [x, y, width, height] = selection_bounds(rect(first)?, rect(&second)?);
+    let [x, y, width, height] = selection_bounds(rect(first)?, rect(&second)?)?;
     let [old_x, old_y] = pair(&first["rect"])?;
     let [ox, oy] = pair(&first["origin"])?;
     let grid = n(&first["clipboard"], "gridSize");
-    let mut clipboard = first["clipboard"].clone();
-    clipboard["origin"] = json!([x, y]);
-    clipboard["width"] = json!(width);
-    clipboard["height"] = json!(height);
-    let mut cells = BTreeMap::new();
+    let mut csv = if first["clipboard"]["type"] == "IntGrid" {
+        let area = width
+            .checked_mul(height)
+            .filter(|area| *area <= MAX_LAYER_CELLS)
+            .ok_or_else(|| invalid("clipboard allocation too large"))?;
+        vec![json!(0); area as usize]
+    } else {
+        Vec::new()
+    };
+    let mut cells = Vec::new();
     let mut tiles = Vec::new();
     let mut entities = Vec::new();
     let mut points = Vec::new();
@@ -1457,15 +1601,26 @@ fn merge_selection_entries(first: &mut Value, second: Value) -> Result<()> {
     let mut entity_ids = BTreeSet::new();
     let mut point_ids = BTreeSet::new();
     for entry in [&*first, &second] {
-        let [left, top, old_width, _] = rect(entry)?;
+        let [left, top, old_width, old_height] = rect(entry)?;
         let [dx, dy] = [left - x, top - y];
         let clip = &entry["clipboard"];
-        for cell in entry["cellMask"].as_array().into_iter().flatten() {
-            let i = cell
-                .as_i64()
-                .ok_or_else(|| invalid("selection cell index invalid"))?;
-            let index = (i / old_width + dy) * width + i % old_width + dx;
-            cells.insert(index as usize, clip["intGridCsv"][i as usize].clone());
+        if let Some(mask) = entry["cellMask"].as_array().filter(|mask| !mask.is_empty()) {
+            let source = clip["intGridCsv"]
+                .as_array()
+                .filter(|source| {
+                    !csv.is_empty() && source.len() == (old_width * old_height) as usize
+                })
+                .ok_or_else(|| invalid("selection IntGrid size mismatch"))?;
+            cells.reserve(mask.len());
+            for cell in mask {
+                let i = cell
+                    .as_i64()
+                    .filter(|&i| (0..source.len() as i64).contains(&i))
+                    .ok_or_else(|| invalid("selection cell index invalid"))?;
+                let index = ((i / old_width + dy) * width + i % old_width + dx) as usize;
+                csv[index] = source[i as usize].clone();
+                cells.push(index);
+            }
         }
         let mut entry_tiles = BTreeSet::new();
         for tile in clip["gridTiles"].as_array().into_iter().flatten() {
@@ -1497,24 +1652,21 @@ fn merge_selection_entries(first: &mut Value, second: Value) -> Result<()> {
             }
         }
     }
-    if clipboard["type"] == "IntGrid" {
-        let area = width
-            .checked_mul(height)
-            .filter(|area| *area <= 16_777_216)
-            .ok_or_else(|| invalid("clipboard allocation too large"))?;
-        let mut csv = vec![json!(0); area as usize];
-        for (&index, value) in &cells {
-            csv[index] = value.clone();
-        }
-        clipboard["intGridCsv"] = json!(csv);
+    let clipboard = &mut first["clipboard"];
+    clipboard["origin"] = json!([x, y]);
+    clipboard["width"] = json!(width);
+    clipboard["height"] = json!(height);
+    if !csv.is_empty() {
+        clipboard["intGridCsv"] = Value::Array(csv);
+        cells.sort_unstable();
+        cells.dedup();
     }
-    clipboard["gridTiles"] = json!(tiles);
-    clipboard["entityInstances"] = json!(entities);
-    first["clipboard"] = clipboard;
+    clipboard["gridTiles"] = Value::Array(tiles);
+    clipboard["entityInstances"] = Value::Array(entities);
     first["origin"] = json!([ox + (x - old_x) * grid, oy + (y - old_y) * grid]);
     first["rect"] = json!([x, y, width, height]);
-    first["cellMask"] = json!(cells.keys().collect::<Vec<_>>());
-    first["points"] = json!(points);
+    first["cellMask"] = cells.into();
+    first["points"] = Value::Array(points);
     Ok(())
 }
 
@@ -1533,14 +1685,7 @@ impl Project {
             .as_array_mut()
             .ok_or_else(|| invalid("selection layers missing"))?;
         for entry in std::mem::take(added_entries) {
-            if entry["cellMask"].as_array().is_none_or(Vec::is_empty)
-                && entry["points"].as_array().is_none_or(Vec::is_empty)
-                && ["gridTiles", "entityInstances"].iter().all(|name| {
-                    entry["clipboard"][*name]
-                        .as_array()
-                        .is_none_or(Vec::is_empty)
-                })
-            {
+            if selection_layer_is_empty(&entry) {
                 continue;
             }
             if let Some(first) = entries
@@ -1552,26 +1697,15 @@ impl Project {
                 entries.push(entry);
             }
         }
-        let rect = |group: &Value| {
-            let [x, y] = pair(&group["origin"])?;
-            let [w, h] = pair(&group["size"])?;
-            Ok::<_, Error>([x, y, w, h])
-        };
-        let [x, y, w, h] = selection_bounds(rect(&group)?, rect(&added)?);
-        group["origin"] = json!([x, y]);
-        group["size"] = json!([w, h]);
+        extend_world_bounds(&mut group, &added)?;
         let mut rects = group["originalRects"]
-            .as_array()
-            .cloned()
+            .as_array_mut()
+            .map(std::mem::take)
             .unwrap_or_default();
-        rects.extend(
-            added["originalRects"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .cloned(),
-        );
-        group["originalRects"] = json!(rects);
+        if let Some(more) = added["originalRects"].as_array_mut() {
+            rects.append(more);
+        }
+        group["originalRects"] = Value::Array(rects);
         group["emptySpace"] = json!(group["emptySpace"] == true || added["emptySpace"] == true);
         geometry_stats(&mut group)?;
         Ok(group)
@@ -1648,7 +1782,8 @@ impl Project {
         group: &Value,
         geometries: &Value,
     ) -> Result<Value> {
-        let mut group = self.refresh_selection_group(key, group)?;
+        let mut group = group.clone();
+        self.refresh_selection_entries(key, &mut group)?;
         for entry in group["layers"].as_array_mut().expect("group layers") {
             let geo = geometries
                 .as_array()
@@ -1735,7 +1870,7 @@ impl Project {
             geometries,
             [flip_x, flip_y],
             stack,
-            Transfer::Copy,
+            None,
         )
     }
 
@@ -1756,7 +1891,7 @@ impl Project {
             geometries,
             [false; 2],
             stack,
-            Transfer::Cut,
+            Some(&CutLinks::default()),
         )
     }
 
@@ -1769,7 +1904,7 @@ impl Project {
         geometries: &Value,
         flips: [bool; 2],
         stack: bool,
-        transfer: Transfer,
+        links: Option<&CutLinks>,
     ) -> Result<Value> {
         self.edit_document(|p| {
             let mut group = paste_geometry(group, geometries)?;
@@ -1780,10 +1915,20 @@ impl Project {
                 origin_world[0] - group["origin"][0].as_f64().unwrap_or(0.),
                 origin_world[1] - group["origin"][1].as_f64().unwrap_or(0.),
             ];
-            apply_geometry(
+            let transfer = if links.is_some() {
+                Transfer::Cut
+            } else {
+                Transfer::Copy
+            };
+            let (mut out, _) = apply_geometry(
                 p, key, &group, delta, geometries, flips, stack, transfer, false, None, true,
-            )
-            .map(|(group, _)| group)
+            )?;
+            if let Some(links) = links
+                && links.restore(p, key, &selected_ids(&out))?
+            {
+                p.refresh_selection_entries(key, &mut out)?;
+            }
+            Ok(out)
         })
     }
 
@@ -1955,27 +2100,83 @@ fn paste_geometry(group: &Value, geometries: &Value) -> Result<Value> {
     geometry_stats(&mut group)?;
     Ok(group)
 }
+
+fn clear_arrival_tiles(
+    tiles: &mut Vec<Value>,
+    grid: i64,
+    mut bounds: impl Iterator<Item = [i64; 4]>,
+) -> bool {
+    if tiles.is_empty() {
+        return false;
+    }
+    let Some(first) = bounds.next() else {
+        return false;
+    };
+    let multiple;
+    let bounds = if let Some(second) = bounds.next() {
+        multiple = [first, second]
+            .into_iter()
+            .chain(bounds)
+            .collect::<Vec<_>>();
+        multiple.as_slice()
+    } else {
+        std::slice::from_ref(&first)
+    };
+    // A scattered selection can have many tiny rectangles. Index their cells
+    // only when visiting them costs at most one pass over the destination.
+    // Large or off-layer rectangles must never dictate the allocation size.
+    let area = bounds
+        .iter()
+        .fold(0_i64, |total, &[left, top, right, bottom]| {
+            total.saturating_add(
+                right
+                    .saturating_sub(left)
+                    .saturating_mul(bottom.saturating_sub(top)),
+            )
+        });
+    let indexed = (bounds.len() > 1 && area <= tiles.len() as i64).then(|| {
+        let mut cells = HashSet::with_capacity(area as usize);
+        for &[left, top, right, bottom] in bounds {
+            for y in top..bottom {
+                for x in left..right {
+                    cells.insert((x, y));
+                }
+            }
+        }
+        cells
+    });
+    let before = tiles.len();
+    tiles.retain(|tile| {
+        let px = &tile["px"];
+        let x = px[0].as_i64().unwrap_or(0) / grid;
+        let y = px[1].as_i64().unwrap_or(0) / grid;
+        match &indexed {
+            Some(cells) => !cells.contains(&(x, y)),
+            None => !bounds.iter().any(|&[left, top, right, bottom]| {
+                x >= left && x < right && y >= top && y < bottom
+            }),
+        }
+    });
+    before != tiles.len()
+}
+
 /// Source originalRects are level-space pixels, deliberately converted with
 /// raw layer offsets/grid (not the layer's parallax render geometry).
 fn clear_arrival_rectangles(
     p: &mut Project,
     key: LevelKey,
-    group: &Value,
+    group: &mut Value,
     delta: [f64; 2],
     geometries: &Value,
     mut sources: Option<&mut BTreeSet<i64>>,
-) -> Result<Value> {
-    let mut rects = match group.get("originalRects") {
-        Some(value) => value
-            .as_array()
-            .cloned()
-            .ok_or_else(|| invalid("selection rectangles missing"))?,
+) -> Result<()> {
+    let mut rects = match group.get_mut("originalRects").map(std::mem::take) {
+        Some(Value::Array(rects)) => rects,
+        Some(_) => return Err(invalid("selection rectangles missing")),
         None => {
-            let origin = pair(&group["origin"])?;
-            let size = pair(&group["size"])?;
-            vec![
-                json!({"leftPx":origin[0],"rightPx":origin[0] as f64+size[0] as f64-1.,"topPx":origin[1],"bottomPx":origin[1] as f64+size[1] as f64-1.}),
-            ]
+            let (left, right) = world_span(group, 0)?;
+            let (top, bottom) = world_span(group, 1)?;
+            vec![json!({"leftPx":left,"rightPx":right-1.,"topPx":top,"bottomPx":bottom-1.})]
         }
     };
     for rect in &mut rects {
@@ -2001,27 +2202,33 @@ fn clear_arrival_rectangles(
         {
             continue;
         }
-        let grid = grid(layer)? as f64;
+        let raw_grid = grid(layer)?;
+        let grid = raw_grid as f64;
         let offset = [
             n(layer, "__pxTotalOffsetX") as f64,
             n(layer, "__pxTotalOffsetY") as f64,
         ];
         let width = n(layer, "__cWid");
         let height = n(layer, "__cHei");
-        let is_int_grid = layer["__type"] == "IntGrid";
-        let mut cleared = false;
-        for rect in &rects {
+        if rects.is_empty() {
+            continue;
+        }
+        let bounds = rects.iter().filter_map(|rect| {
             let left = ((rect["leftPx"].as_f64().unwrap() - offset[0]) / grid).trunc() as i64;
             let right =
                 ((rect["rightPx"].as_f64().unwrap() + 1. - offset[0]) / grid).trunc() as i64;
             let top = ((rect["topPx"].as_f64().unwrap() - offset[1]) / grid).trunc() as i64;
             let bottom =
                 ((rect["bottomPx"].as_f64().unwrap() + 1. - offset[1]) / grid).trunc() as i64;
-            if is_int_grid {
-                p.edit_layer_presence(key, index, |layer, presence| {
-                    let csv = layer["intGridCsv"]
-                        .as_array_mut()
-                        .ok_or_else(|| invalid("IntGrid missing"))?;
+            (left < right && top < bottom).then_some([left, top, right, bottom])
+        });
+        let cleared = if layer["__type"] == "IntGrid" {
+            p.edit_layer_presence(key, index, |layer, presence| {
+                let csv = layer["intGridCsv"]
+                    .as_array_mut()
+                    .ok_or_else(|| invalid("IntGrid missing"))?;
+                let mut cleared = false;
+                for [left, top, right, bottom] in bounds {
                     for y in top.max(0)..bottom.min(height) {
                         for x in left.max(0)..right.min(width) {
                             if let Some(value) = csv.get_mut((y * width + x) as usize) {
@@ -2030,20 +2237,14 @@ fn clear_arrival_rectangles(
                             }
                         }
                     }
-                    Ok(())
-                })?;
-            } else if let Some(tiles) =
-                p.layer_mut(key, index).expect("validated layer")["gridTiles"].as_array_mut()
-            {
-                let before = tiles.len();
-                tiles.retain(|tile| {
-                    let x = tile["px"][0].as_i64().unwrap_or(0) / grid as i64;
-                    let y = tile["px"][1].as_i64().unwrap_or(0) / grid as i64;
-                    x < left || x >= right || y < top || y >= bottom
-                });
-                cleared |= before != tiles.len();
-            }
-        }
+                }
+                Ok(cleared)
+            })?
+        } else {
+            p.layer_mut(key, index).expect("validated layer")["gridTiles"]
+                .as_array_mut()
+                .is_some_and(|tiles| clear_arrival_tiles(tiles, raw_grid, bounds))
+        };
         if cleared
             && let Some(sources) = sources.as_deref_mut()
             && let Some(uid) = geo["layerDefUid"].as_i64()
@@ -2051,7 +2252,8 @@ fn clear_arrival_rectangles(
             sources.insert(uid);
         }
     }
-    Ok(json!(rects))
+    group["originalRects"] = Value::Array(rects);
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2059,6 +2261,18 @@ enum Transfer {
     Move,
     Copy,
     Cut,
+}
+
+impl Transfer {
+    // A cut removes even the selected entity's points outside the marquee.
+    // Reject a partial paste so the whole selection can be retried.
+    fn point_in_bounds(self, [x, y]: [i64; 2], [width, height]: [i64; 2]) -> Result<bool> {
+        let inside = x >= 0 && y >= 0 && x < width && y < height;
+        if !inside && self == Self::Cut {
+            return Err(invalid("cut points do not fit at this position"));
+        }
+        Ok(inside)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2081,7 +2295,7 @@ fn apply_geometry(
     {
         return Err(invalid("invalid selection movement"));
     }
-    if element_count(group) == 0 {
+    if selection_is_empty(group) {
         return Ok((group.clone(), vec![]));
     }
     let duplicate = transfer != Transfer::Move;
@@ -2128,8 +2342,7 @@ fn apply_geometry(
     let mut sources = immediate.then(BTreeSet::new);
     let mut removed = BTreeSet::new();
     if group["emptySpace"] == true && !free_entities {
-        out["originalRects"] =
-            clear_arrival_rectangles(p, key, group, delta, geometries, sources.as_mut())?;
+        clear_arrival_rectangles(p, key, &mut out, delta, geometries, sources.as_mut())?;
     }
     let mut entries = vec![];
     let mut out_of_bounds = vec![];
@@ -2154,7 +2367,7 @@ fn apply_geometry(
             delta.map(|d| (d / smart).trunc() as i64 * (smart / scaled).trunc() as i64 * raw)
         };
         let mut material = original.clone();
-        material["points"] = json!(if duplicate {
+        material["points"] = Value::Array(if duplicate {
             original["points"]
                 .as_array()
                 .into_iter()
@@ -2166,70 +2379,68 @@ fn apply_geometry(
             vec![]
         });
         material["pointTranslation"] = json!(point_delta);
-        let one = json!({"type":"SelectionGroup","levelIid":group["levelIid"],"origin":origin,"size":size,"emptySpace":false,"layers":[material]});
-        let (_, result, removed_entities) = apply_deferred(
+        let mut one = json!({"type":"SelectionGroup","levelIid":group["levelIid"],"origin":origin,"size":size,"emptySpace":false});
+        one["layers"] = Value::Array(vec![material]);
+        let (_, mut result, removed_entities) = apply_deferred(
             p,
             key,
             &one,
             [origin[0] + raw_delta[0], origin[1] + raw_delta[1]],
             flips,
             stack,
-            duplicate,
+            transfer,
             Some(&remaps),
             &move_originals,
             Some(&mut removed),
         )?;
-        let mut entry = result["layers"][0].clone();
+        out_of_bounds.extend(removed_entities);
+        let mut entry = result["layers"][0].take();
+        entry
+            .as_object_mut()
+            .expect("group entry")
+            .remove("pointTranslation");
+        if original["points"].as_array().is_none_or(Vec::is_empty) {
+            entries.push(entry);
+            continue;
+        }
         let mut point_entry = original.clone();
         point_entry["clipboard"]["entityInstances"] = json!([]);
         point_entry["clipboard"]["gridTiles"] = json!([]);
         point_entry["clipboard"]["intGridCsv"] = json!([]);
         point_entry["cellMask"] = json!([]);
-        if duplicate {
-            point_entry["points"]
-                .as_array_mut()
-                .expect("selection points")
-                .retain(|pt| !pt["entityIid"].as_str().is_some_and(|id| ids.contains(id)));
-        } else if !removed_entities.is_empty() {
-            let retained = selected_ids(&result);
+        // Copied owners already carried their points. Moved owners that fell
+        // outside the level no longer have fields to edit.
+        let skip_owners = if duplicate { &ids } else { &removed };
+        if !skip_owners.is_empty() {
             point_entry["points"]
                 .as_array_mut()
                 .expect("selection points")
                 .retain(|pt| {
                     !pt["entityIid"]
                         .as_str()
-                        .is_some_and(|id| ids.contains(id) && !retained.contains(id))
+                        .is_some_and(|id| skip_owners.contains(id))
                 });
         }
-        let points = json!({"type":"SelectionGroup","levelIid":group["levelIid"],"origin":origin,"size":size,"layers":[point_entry]});
-        let (_, result, removed_points) = apply_deferred(
+        one["layers"][0] = point_entry;
+        let (_, mut result, removed_points) = apply_deferred(
             p,
             key,
-            &points,
+            &one,
             [origin[0] + point_delta[0], origin[1] + point_delta[1]],
             flips,
             stack,
-            duplicate,
+            transfer,
             Some(&remaps),
             &move_originals,
             Some(&mut removed),
         )?;
-        out_of_bounds.extend(removed_entities);
         out_of_bounds.extend(removed_points);
-        entry["points"]
-            .as_array_mut()
-            .expect("selection points")
-            .extend(
-                result["layers"][0]["points"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
-        entry
-            .as_object_mut()
-            .expect("group entry")
-            .remove("pointTranslation");
+        if let Some(points) = result["layers"][0]["points"].as_array_mut() {
+            entry["points"]
+                .as_array_mut()
+                .expect("selection points")
+                .append(points);
+        }
         entries.push(entry);
     }
     // Cut/paste preserves IIDs and may change their level or layer.
@@ -2239,12 +2450,12 @@ fn apply_geometry(
         removed
     };
     refresh_selection_level(p, key, group, sources, targets)?;
-    out["layers"] = json!(entries);
+    out["layers"] = Value::Array(entries);
     out["origin"] = json!([
         group["origin"][0].as_f64().unwrap_or(0.) + delta[0],
         group["origin"][1].as_f64().unwrap_or(0.) + delta[1]
     ]);
-    out = p.refresh_selection_group(key, &out)?;
+    p.refresh_selection_entries(key, &mut out)?;
     if transfer == Transfer::Cut && selected_ids(&out) != ids {
         // edit_document will roll back any partial paste and destination clears.
         return Err(invalid("cut entities do not fit at this position"));

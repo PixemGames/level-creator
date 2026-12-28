@@ -590,6 +590,85 @@ fn missing_cache_area_update_builds_entire_layer() {
     assert_eq!(tiles(&p, k), tiles(&full, k));
 }
 #[test]
+fn source_buckets_match_groups_and_values_across_corners_and_partial_edges() {
+    let (mut p, key) = fixture();
+    let layer = &mut p.json["defs"]["layers"][0];
+    layer["intGridValues"] = json!([
+        {"value":1,"groupUid":0},{"value":2,"groupUid":0},{"value":3,"groupUid":1},
+        {"value":4,"groupUid":i32::MAX}
+    ]);
+    let rule = &mut layer["autoRuleGroups"][0]["rules"][0];
+    rule["size"] = json!(3);
+    rule["pattern"] = json!([0, 0, 0, 0, 1000, 2, 0, 2, 2000]);
+    let source = &mut p.level_mut(key).unwrap()["layerInstances"][0];
+    source["__cWid"] = json!(21);
+    source["__cHei"] = json!(21);
+    let mut grid = vec![0; 21 * 21];
+    // Unrelated imported groups outside the pattern's numeric range are harmless.
+    grid[0] = 4;
+    for i in [9, 19] {
+        grid[i * 21 + i] = 1;
+        grid[i * 21 + i + 1] = 2;
+        grid[(i + 1) * 21 + i] = 2;
+        grid[(i + 1) * 21 + i + 1] = 3;
+    }
+    source["intGridCsv"] = json!(grid);
+    p.rebuild_auto_layers(key).unwrap();
+    assert_eq!(tiles(&p, key).as_array().unwrap().len(), 2);
+    assert_eq!(tiles(&p, key)[0]["d"][1], 9 * 21 + 9);
+    assert_eq!(tiles(&p, key)[1]["d"][1], 19 * 21 + 19);
+
+    for value in [0, 3] {
+        p.layer_mut(key, 0).unwrap()["intGridCsv"][10 * 21 + 10] = json!(value);
+        p.rebuild_auto_layers_area(key, 1, [10, 10, 1, 1]).unwrap();
+        let incremental = tiles(&p, key).clone();
+        p.rebuild_auto_layers(key).unwrap();
+        assert_eq!(tiles(&p, key), &incremental);
+        assert_eq!(
+            incremental.as_array().unwrap().len(),
+            if value == 0 { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual auto-layer source indexing performance comparison"]
+fn benchmark_autotile_source_buckets() {
+    for (label, pattern, variants) in [
+        ("dense", 1, 1),
+        ("mixed group", 1000, 8),
+        ("any", 1000001, 8),
+    ] {
+        let (mut project, key) = fixture();
+        let def = &mut project.json["defs"]["layers"][0];
+        def["intGridValues"] = Value::Array(
+            (1..=variants)
+                .map(|value| json!({"value":value,"groupUid":0}))
+                .collect(),
+        );
+        let rule = &mut def["autoRuleGroups"][0]["rules"][0];
+        rule["pattern"] = json!([pattern]);
+        // Limit tile generation to keep the source lookup cost visible.
+        rule["xModulo"] = json!(16);
+        rule["yModulo"] = json!(16);
+        let source = &mut project.level_mut(key).unwrap()["layerInstances"][0];
+        source["__cWid"] = json!(512);
+        source["__cHei"] = json!(256);
+        source["intGridCsv"] =
+            Value::Array((0..512 * 256).map(|i| json!(i % variants + 1)).collect());
+        let mut times = [std::time::Duration::ZERO; 9];
+        for elapsed in &mut times {
+            let start = std::time::Instant::now();
+            project.rebuild_auto_layers(key).unwrap();
+            *elapsed = start.elapsed();
+            assert_eq!(tiles(&project, key).as_array().unwrap().len(), 512);
+        }
+        times.sort_unstable();
+        eprintln!("{label} rebuild median {:?}, samples {times:?}", times[4]);
+    }
+}
+
+#[test]
 fn group_value_and_negative_anything_patterns_match() {
     let (mut p, k) = fixture();
     p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"][0]["pattern"] = json!([1000]);
@@ -1375,6 +1454,92 @@ fn blocker_coverage_counts_cells_once_and_preserves_signed_pixel_coordinates() {
         .rebuild_auto_layers_area(key, 9, [0, 1, 1, 1])
         .unwrap();
     assert!(tiles(&project, key).as_array().unwrap().is_empty());
+}
+
+#[test]
+fn blocker_locks_cross_word_and_row_boundaries_without_leaking_between_rebuilds() {
+    let (mut project, key) = fixture();
+    project.json["defs"]["layers"][0]["layerUidsPreventingAutoTilingHere"] = json!([9, 10]);
+    let layers = project.level_mut(key).unwrap()["layerInstances"]
+        .as_array_mut()
+        .unwrap();
+    layers[0]["__cWid"] = json!(67);
+    layers[0]["intGridCsv"] = json!(vec![1; 134]);
+    let mut mask = vec![0; 65 * 2];
+    mask[63] = 1;
+    mask[65] = 1;
+    mask[65 + 61] = 1;
+    layers.extend([
+        json!({"layerDefUid":9, "__type":"IntGrid", "__cWid":65, "intGridCsv":mask}),
+        json!({"layerDefUid":10, "__type":"Tiles", "__gridSize":16, "gridTiles":[
+            {"px":[63*16,0]}, {"px":[64*16,0]}, {"px":[60*16,16]}, {"px":[67*16,16]}
+        ]}),
+    ]);
+    let cells = |p: &Project| {
+        tiles(p, key)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["d"][1].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let expected = |blocked: &[i64]| {
+        (0..134)
+            .filter(|i| !blocked.contains(i))
+            .collect::<Vec<_>>()
+    };
+    project.rebuild_auto_layers(key).unwrap();
+    assert_eq!(cells(&project), expected(&[63, 64, 67, 127, 128]));
+
+    project.layer_mut(key, 2).unwrap()["gridTiles"][1]["px"] = json!([65 * 16, 0]);
+    project
+        .rebuild_auto_layers_area(key, 10, [64, 0, 2, 1])
+        .unwrap();
+    assert_eq!(cells(&project), expected(&[63, 65, 67, 127, 128]));
+    let incremental = tiles(&project, key).clone();
+    project.rebuild_auto_layers(key).unwrap();
+    assert_eq!(tiles(&project, key), &incremental);
+}
+
+#[test]
+#[ignore = "manual auto-layer blocker performance comparison"]
+fn benchmark_dense_autotile_blockers() {
+    let (mut project, key) = fixture();
+    let def = &mut project.json["defs"]["layers"][0];
+    def["layerUidsPreventingAutoTilingHere"] = json!([9]);
+    let rules = &mut def["autoRuleGroups"][0]["rules"];
+    let template = rules[0].clone();
+    *rules = Value::Array(
+        (0..12)
+            .map(|i| {
+                let mut rule = template.clone();
+                rule["uid"] = json!(100 + i);
+                rule
+            })
+            .collect(),
+    );
+    let layers = project.level_mut(key).unwrap()["layerInstances"]
+        .as_array_mut()
+        .unwrap();
+    layers[0]["__cWid"] = json!(256);
+    layers[0]["__cHei"] = json!(128);
+    // Keep output small so the main cost is checking blockers, not generating JSON.
+    let mask: Vec<_> = (0..256 * 128).map(|i| i % 2).collect();
+    layers[0]["intGridCsv"] = json!(mask);
+    layers[0]["intGridCsv"][0] = json!(1);
+    layers.push(json!({"layerDefUid":9,"__type":"IntGrid","__cWid":256,"intGridCsv":mask}));
+    let mut times = [std::time::Duration::ZERO; 9];
+    for elapsed in &mut times {
+        let start = std::time::Instant::now();
+        project.rebuild_auto_layers(key).unwrap();
+        *elapsed = start.elapsed();
+        assert_eq!(tiles(&project, key).as_array().unwrap().len(), 1);
+    }
+    times.sort_unstable();
+    eprintln!(
+        "Dense blocker rebuild median {:?}, samples {times:?}",
+        times[4]
+    );
 }
 
 #[test]

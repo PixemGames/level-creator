@@ -36,7 +36,7 @@ impl EditorApp {
         self.exporting_progress = None;
         self.external_changes = None;
         // Discard potentially incomplete history without reverting current JSON.
-        self.history = History::default();
+        self.reset_history();
         self.ui_commit = ui_commit::UiCommit::default();
         self.world_context = world_context::WorldContext::default();
         let language = self.settings.language();
@@ -284,7 +284,13 @@ mod tests {
         let (cancel, cancelled) = mpsc::channel();
         app.command_cancel = Some(cancel);
         app.command_open = true;
+        app.cut = Some(LocalCut {
+            action: 1,
+            pending: true,
+            ..Default::default()
+        });
         app.capture_crash("drawing failed".into(), dir.path().join("fallback"));
+        assert!(app.cut.is_none());
         let (message, path) = app.crash.as_ref().unwrap();
         assert!(message.contains("drawing failed"));
         let path = path.clone().unwrap();

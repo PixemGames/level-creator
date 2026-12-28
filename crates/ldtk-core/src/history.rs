@@ -209,11 +209,11 @@ impl Snapshot {
         }
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Segment {
     Key(String),
     Index(usize),
-    Item(String, Value),
+    Item(&'static str, Value, usize),
     Order(String),
 }
 struct Change {
@@ -227,6 +227,7 @@ struct GridPresenceChange {
     after: Option<GridPresence>,
 }
 struct Action {
+    id: u64,
     partition: Option<String>,
     removed: BTreeMap<String, crate::project::RemovedLevel>,
     buffer_edits: Vec<buffers::Edit>,
@@ -239,11 +240,11 @@ struct Action {
     layer_uids: Option<BTreeSet<i64>>,
     bounds: Option<[f32; 4]>,
 }
-fn index_items<'a>(items: &'a [Value], key: &str) -> Option<HashMap<&'a Value, &'a Value>> {
+fn index_items<'a>(items: &'a [Value], key: &str) -> Option<HashMap<&'a Value, usize>> {
     let mut index = HashMap::new();
-    for item in items {
+    for (position, item) in items.iter().enumerate() {
         let id = item.get(key)?;
-        if id.is_null() || index.insert(id, item).is_some() {
+        if id.is_null() || index.insert(id, position).is_some() {
             return None;
         }
     }
@@ -274,17 +275,18 @@ fn diff(
             if let Some((key, mut before, after)) = keyed {
                 // Keep the edit order deterministic, sorting only items that actually changed.
                 let mut edits = BTreeMap::new();
-                for (id, new) in after {
-                    let old = before.remove(id);
+                for (id, position) in after {
+                    let old = before.remove(id).map(|i| &a[i]);
+                    let new = &b[position];
                     if old != Some(new) {
-                        edits.insert(id.to_string(), (id, old, Some(new)));
+                        edits.insert(id.to_string(), (id, position, old, Some(new)));
                     }
                 }
-                for (id, old) in before {
-                    edits.insert(id.to_string(), (id, Some(old), None));
+                for (id, position) in before {
+                    edits.insert(id.to_string(), (id, position, Some(&a[position]), None));
                 }
-                for (id, old, new) in edits.into_values() {
-                    path.push(Segment::Item(key.into(), id.clone()));
+                for (id, position, old, new) in edits.into_values() {
+                    path.push(Segment::Item(key, id.clone(), position));
                     diff(old, new, path, out);
                     path.pop();
                 }
@@ -318,6 +320,16 @@ fn diff(
         }),
     }
 }
+// A bulk edit usually leaves items in place. Other actions may move them, so
+// only use the recorded position if the stable ID still matches.
+fn item_index(items: &[Value], key: &str, id: &Value, position: usize) -> Option<usize> {
+    if items.get(position).is_some_and(|item| item[key] == *id) {
+        Some(position)
+    } else {
+        items.iter().position(|item| item[key] == *id)
+    }
+}
+
 fn matches_at(root: Option<&Value>, path: &[Segment], expected: &Option<Value>) -> bool {
     let Some((segment, rest)) = path.split_first() else {
         return root == expected.as_ref();
@@ -325,9 +337,9 @@ fn matches_at(root: Option<&Value>, path: &[Segment], expected: &Option<Value>) 
     let child = match segment {
         Segment::Key(key) => root.and_then(|v| v.get(key)),
         Segment::Index(index) => root.and_then(|v| v.get(*index)),
-        Segment::Item(key, id) => root
+        Segment::Item(key, id, position) => root
             .and_then(Value::as_array)
-            .and_then(|a| a.iter().find(|v| v[key] == *id)),
+            .and_then(|a| item_index(a, key, id, *position).map(|i| &a[i])),
         Segment::Order(key) => {
             return root.and_then(Value::as_array).is_some_and(|a| {
                 expected
@@ -340,8 +352,10 @@ fn matches_at(root: Option<&Value>, path: &[Segment], expected: &Option<Value>) 
     matches_at(child, rest, expected)
 }
 fn other_level(path: &[Segment], iid: &str) -> bool {
-    path.windows(2).any(|pair| matches!(pair,
-        [Segment::Key(key), Segment::Item(id_key, id)] if key == "levels" && id_key == "iid" && id != iid))
+    path.windows(2).any(|pair| {
+        matches!(pair,
+        [Segment::Key(key), Segment::Item("iid", id, _)] if key == "levels" && id != iid)
+    })
 }
 fn current_level_path<'a>(
     path: &'a [Segment],
@@ -351,21 +365,16 @@ fn current_level_path<'a>(
     match path {
         [
             Segment::Key(worlds),
-            Segment::Item(key, iid),
+            Segment::Item("iid", iid, _),
             Segment::Key(levels),
             ..,
-        ] if !nested
-            && worlds == "worlds"
-            && key == "iid"
-            && iid == world_iid
-            && levels == "levels" =>
-        {
+        ] if !nested && worlds == "worlds" && iid == world_iid && levels == "levels" => {
             Cow::Borrowed(&path[2..])
         }
         [Segment::Key(levels), ..] if nested && levels == "levels" => {
             let mut nested_path = vec![
                 Segment::Key("worlds".into()),
-                Segment::Item("iid".into(), json!(world_iid)),
+                Segment::Item("iid", json!(world_iid), 0),
             ];
             nested_path.extend_from_slice(path);
             Cow::Owned(nested_path)
@@ -373,6 +382,90 @@ fn current_level_path<'a>(
         _ => Cow::Borrowed(path),
     }
 }
+// A keyed diff ends with an Order change. For whole entity insertions or
+// removals, avoid searching and shifting the array once per changed IID.
+fn put_entity_batch<'a>(
+    mut root: &mut Value,
+    mut changes: impl DoubleEndedIterator<Item = (&'a [Segment], &'a Change)>,
+    undo: bool,
+) -> Option<()> {
+    let (path, order) = changes.next_back()?;
+    let (Segment::Order(key), parent) = path.split_last()? else {
+        return None;
+    };
+    if key != "iid" || !matches!(parent.last(), Some(Segment::Key(k)) if k == "entityInstances") {
+        return None;
+    }
+    let (source, target) = if undo {
+        (&order.after, &order.before)
+    } else {
+        (&order.before, &order.after)
+    };
+    let source = source.as_ref()?.as_array()?;
+    let target_len = target.as_ref()?.as_array()?.len();
+    if source.len().abs_diff(target_len) < 2 {
+        return None;
+    }
+    let mut additions = Vec::new();
+    let mut removals = HashSet::new();
+    for (path, change) in changes {
+        let (Segment::Item("iid", id, _), owner) = path.split_last()? else {
+            return None;
+        };
+        if owner != parent || change.before.is_some() == change.after.is_some() {
+            return None;
+        }
+        if let Some(entity) = if undo { &change.before } else { &change.after } {
+            additions.push(entity);
+        } else {
+            removals.insert(id);
+        }
+    }
+    if additions.len() != target_len.saturating_sub(source.len())
+        || removals.len() != source.len().saturating_sub(target_len)
+    {
+        return None;
+    }
+    for segment in parent {
+        root = match segment {
+            Segment::Key(key) => root.get_mut(key)?,
+            Segment::Item(key, id, position) => {
+                let index = item_index(root.as_array()?, key, id, *position)?;
+                root.get_mut(index)?
+            }
+            _ => return None,
+        };
+    }
+    let entities = root.as_array_mut()?;
+    // A different timeline may have changed this array. Check the entire
+    // source order before mutating anything, then fall back on any mismatch.
+    if !entities.iter().map(|e| &e["iid"]).eq(source) {
+        return None;
+    }
+    if !removals.is_empty() {
+        entities.retain(|e| !removals.contains(&e["iid"]));
+    }
+    entities.extend(additions.into_iter().cloned());
+    put(root, &path[parent.len()..], target);
+    Some(())
+}
+
+fn put_changes<'a>(
+    root: &mut Value,
+    changes: impl DoubleEndedIterator<Item = (&'a [Segment], &'a Change)> + Clone,
+    undo: bool,
+) {
+    if put_entity_batch(root, changes.clone(), undo).is_none() {
+        for (path, change) in changes {
+            put(
+                root,
+                path,
+                if undo { &change.before } else { &change.after },
+            );
+        }
+    }
+}
+
 fn put(root: &mut Value, path: &[Segment], value: &Option<Value>) {
     if path.is_empty() {
         *root = value.clone().unwrap_or(Value::Null);
@@ -398,9 +491,9 @@ fn put(root: &mut Value, path: &[Segment], value: &Option<Value>) {
                 put(child, rest, value);
             }
         }
-        Segment::Item(key, id) => {
+        Segment::Item(key, id, position) => {
             if let Some(a) = root.as_array_mut() {
-                let index = a.iter().position(|v| v[key.as_str()] == *id);
+                let index = item_index(a, key, id, *position);
                 if rest.is_empty() {
                     match (index, value) {
                         (Some(i), Some(v)) => a[i] = v.clone(),
@@ -512,6 +605,7 @@ impl Action {
         let mut storage = snapshot.storage;
         storage.extend(current.storage);
         Self {
+            id: 0,
             partition: None,
             removed,
             buffer_edits,
@@ -591,11 +685,11 @@ impl Action {
         };
         self.changes.iter().any(|c| {
             let path = match c.path.as_slice() {
-                [Segment::Key(worlds), Segment::Item(_, _), rest @ ..] if worlds == "worlds" => rest,
+                [Segment::Key(worlds), Segment::Item(..), rest @ ..] if worlds == "worlds" => rest,
                 path => path,
             };
-            matches!(path, [Segment::Key(levels), Segment::Item(key, level), Segment::Key(field)]
-                if levels == "levels" && key == "iid" && level == iid && matches!(field.as_str(), "pxWid" | "pxHei"))
+            matches!(path, [Segment::Key(levels), Segment::Item("iid", level, _), Segment::Key(field)]
+                if levels == "levels" && level == iid && matches!(field.as_str(), "pxWid" | "pxHei"))
         })
     }
 
@@ -625,9 +719,7 @@ impl Action {
                     root_edits.push(change);
                     continue;
                 }
-                [Segment::Key(worlds), Segment::Item(_, _), rest @ ..] if worlds == "worlds" => {
-                    rest
-                }
+                [Segment::Key(worlds), Segment::Item(..), rest @ ..] if worlds == "worlds" => rest,
                 path => path,
             };
             // Insert and reorder after updating metadata by the old keys.
@@ -637,8 +729,8 @@ impl Action {
                     root_edits.push(change);
                     continue;
                 }
-                [Segment::Key(levels), Segment::Item(id_key, id)]
-                    if levels == "levels" && id_key == "iid" && change.after.is_none() =>
+                [Segment::Key(levels), Segment::Item("iid", id, _)]
+                    if levels == "levels" && change.after.is_none() =>
                 {
                     let Some(iid) = id.as_str() else {
                         return false;
@@ -661,9 +753,8 @@ impl Action {
                     deleted.push((change, removed));
                     continue;
                 }
-                [Segment::Key(levels), Segment::Item(id_key, id)]
+                [Segment::Key(levels), Segment::Item("iid", id, _)]
                     if levels == "levels"
-                        && id_key == "iid"
                         && change.before.is_none()
                         && change
                             .after
@@ -682,14 +773,14 @@ impl Action {
             }
             let [
                 Segment::Key(levels),
-                Segment::Item(id_key, id),
+                Segment::Item("iid", id, _),
                 Segment::Key(field),
                 rest @ ..,
             ] = path
             else {
                 return false;
             };
-            if levels != "levels" || id_key != "iid" {
+            if levels != "levels" {
                 return false;
             }
             let Some(key) = id.as_str().and_then(|id| by_iid.get(id)).copied() else {
@@ -702,7 +793,7 @@ impl Action {
                 | "identifier" | "fieldInstances" | "levelEditor" => true,
                 "layerInstances" => matches!(
                     rest,
-                    [Segment::Item(_, _), Segment::Key(entities), Segment::Item(_, _), Segment::Key(name), ..]
+                    [Segment::Item(..), Segment::Key(entities), Segment::Item(..), Segment::Key(name), ..]
                         if entities == "entityInstances"
                             && matches!(name.as_str(), "__worldX" | "__worldY" | "fieldInstances")
                 ),
@@ -762,9 +853,81 @@ impl Action {
         true
     }
 
+    // Undoing an insertion or removal can also change references in other
+    // levels. Only refresh those levels, preserving unrelated broken links.
+    fn entity_membership_changes(
+        &self,
+        p: &Project,
+    ) -> Option<(HashSet<LevelKey>, BTreeSet<String>)> {
+        use Segment::{Item, Key, Order};
+
+        if !self.grid_presence.is_empty() {
+            return None;
+        }
+        let mut edited = HashSet::new();
+        let mut targets = BTreeSet::new();
+        for change in &self.changes {
+            let path = match change.path.as_slice() {
+                [Key(name), ..] if name == "toc" => continue,
+                [Key(name), Item("iid", ..), rest @ ..] if name == "worlds" => rest,
+                path => path,
+            };
+            let [Key(levels), Item("iid", id, _), rest @ ..] = path else {
+                return None;
+            };
+            if levels != "levels" {
+                return None;
+            }
+            edited.insert(id.as_str()?);
+            // A cut/transfer also reorders entity lists and edits incoming
+            // fields on levels or other entities. Anything else may affect layout.
+            let fields = match rest {
+                [Key(layers), Item("iid", ..), Key(entities), tail @ ..]
+                    if layers == "layerInstances" && entities == "entityInstances" =>
+                {
+                    match tail {
+                        [Item("iid", iid, _)]
+                            if change.before.is_some() != change.after.is_some() =>
+                        {
+                            targets.insert(iid.as_str()?.to_owned());
+                            continue;
+                        }
+                        [Order(key)] if key == "iid" => continue,
+                        [Item("iid", ..), fields @ ..] => fields,
+                        _ => return None,
+                    }
+                }
+                fields => fields,
+            };
+            if !matches!(fields, [Key(name), Item("defUid", ..), Key(value), ..]
+                if name == "fieldInstances" && matches!(value.as_str(), "__value" | "realEditorValues" | "__tile"))
+            {
+                return None;
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let keys: HashSet<_> = p
+            .iter_level_keys()
+            .filter(|&key| {
+                p.level_summary(key)
+                    .and_then(|l| l["iid"].as_str())
+                    .is_some_and(|id| edited.contains(id))
+            })
+            .collect();
+        (keys.len() == edited.len()).then_some((keys, targets))
+    }
+
     // A translation cannot change incoming references. Recalculate world
     // coordinates in the current layout, even if the level has since moved.
-    fn restore_level(&self, p: &mut Project, key: LevelKey, undo: bool) -> crate::Result<()> {
+    fn restore_level(
+        &self,
+        p: &mut Project,
+        key: LevelKey,
+        undo: bool,
+        modified: &mut BTreeSet<String>,
+    ) -> crate::Result<()> {
         if self.layer_uids.is_some() {
             self.restore(p, undo, true);
             return Ok(());
@@ -773,12 +936,12 @@ impl Action {
             .changes
             .iter()
             .filter_map(|change| {
-                let [.., Segment::Key(list), Segment::Item(key, id)] = change.path.as_slice()
+                let [.., Segment::Key(list), Segment::Item("iid", id, _)] = change.path.as_slice()
                 else {
                     return None;
                 };
                 let removed = if undo { &change.after } else { &change.before };
-                if list != "entityInstances" || key != "iid" || removed.is_some() {
+                if list != "entityInstances" || removed.is_some() {
                     return None;
                 }
                 Some((id.as_str()?, 0))
@@ -786,18 +949,16 @@ impl Action {
             .collect();
         let translation = self.changes.iter().all(|change| {
             let path = match change.path.as_slice() {
-                [Segment::Key(worlds), Segment::Item(_, _), rest @ ..] if worlds == "worlds" => {
-                    rest
-                }
+                [Segment::Key(worlds), Segment::Item(..), rest @ ..] if worlds == "worlds" => rest,
                 path => path,
             };
             let [
                 Segment::Key(levels),
-                Segment::Item(id, level),
+                Segment::Item("iid", level, _),
                 Segment::Key(layers),
-                Segment::Item(_, _),
+                Segment::Item(..),
                 Segment::Key(entities),
-                Segment::Item(_, _),
+                Segment::Item(..),
                 Segment::Key(field),
                 tail @ ..,
             ] = path
@@ -805,7 +966,6 @@ impl Action {
                 return false;
             };
             levels == "levels"
-                && id == "iid"
                 && level.as_str() == self.level_iid.as_deref()
                 && layers == "layerInstances"
                 && entities == "entityInstances"
@@ -815,7 +975,21 @@ impl Action {
                     _ => false,
                 }
         });
-        p.edit_document(|p| {
+        let membership = if translation {
+            None
+        } else {
+            self.entity_membership_changes(p)
+        };
+        // Links added after the action are absent from its recorded changes.
+        let mut incoming = Vec::new();
+        if let Some((edited, targets)) = &membership {
+            for key in p.iter_level_keys() {
+                if !edited.contains(&key) && p.level_referencing(key, targets)?.is_some() {
+                    incoming.push(key);
+                }
+            }
+        }
+        let (next, ()) = p.edited_document(|p| {
             self.restore(p, undo, true);
             // A transfer removes and restores the same IID in one action. Check
             // the candidate after selective edits, so a separate paste or a
@@ -841,6 +1015,8 @@ impl Action {
             }
             if translation {
                 p.refresh_level_entities(key)
+            } else if let Some((edited, targets)) = membership {
+                p.refresh_entity_edits(edited, targets)
             } else if self.resizes_level()
                 && !self.changes.iter().any(|c| {
                     c.path
@@ -852,7 +1028,26 @@ impl Action {
             } else {
                 p.refresh_derived_data()
             }
-        })
+        })?;
+        // Unchanged external levels reuse their revision. Inline levels have no
+        // revision, so compare only the linked fields, without copying them.
+        fn links(p: &Project, key: LevelKey) -> impl Iterator<Item = &Value> {
+            p.level_summary(key)
+                .into_iter()
+                .flat_map(crate::workflow::reference_fields)
+                .map(|(_, field)| field)
+        }
+        for key in incoming {
+            let changed = match p.level_revision(key) {
+                Some(revision) => next.level_revision(key) != Some(revision),
+                None => links(p, key).ne(links(&next, key)),
+            };
+            if changed && let Some(iid) = next.level_summary(key).and_then(|l| l["iid"].as_str()) {
+                modified.insert(iid.to_owned());
+            }
+        }
+        *p = next;
+        Ok(())
     }
 
     fn restore(&self, p: &mut Project, undo: bool, selective: bool) {
@@ -878,13 +1073,8 @@ impl Action {
                 crate::project::rebase_paths(&mut current.json, old, new)
                     .expect("saved project directories are absolute");
             }
-            for change in &self.changes {
-                put(
-                    &mut current.json,
-                    &change.path,
-                    if undo { &change.before } else { &change.after },
-                );
-            }
+            let changes = self.changes.iter().map(|c| (c.path.as_slice(), c));
+            put_changes(&mut current.json, changes, undo);
             if let (Some(old), Some(new)) = (&self.base, &current.base)
                 && old != new
             {
@@ -929,9 +1119,7 @@ impl Action {
         {
             let local_path = |change: &Change, field_name: &str| {
                 let path = match change.path.as_slice() {
-                    [Segment::Key(worlds), Segment::Item(_, _), tail @ ..]
-                        if worlds == "worlds" =>
-                    {
+                    [Segment::Key(worlds), Segment::Item(..), tail @ ..] if worlds == "worlds" => {
                         tail
                     }
                     path => path,
@@ -939,14 +1127,10 @@ impl Action {
                 match path {
                     [
                         Segment::Key(levels),
-                        Segment::Item(field, id),
+                        Segment::Item("iid", id, _),
                         Segment::Key(layers),
                         ..,
-                    ] if levels == "levels"
-                        && field == "iid"
-                        && id == iid
-                        && layers == field_name =>
-                    {
+                    ] if levels == "levels" && id == iid && layers == field_name => {
                         Some(change.path.len() - path.len() + 2)
                     }
                     _ => None,
@@ -968,14 +1152,11 @@ impl Action {
                     p.level_mut(key)
                 }
                 .expect("resolved level");
-                for change in &self.changes {
+                let changes = self.changes.iter().map(|change| {
                     let path = &change.path[local_path(change, field).unwrap()..];
-                    put(
-                        level,
-                        path,
-                        if undo { &change.before } else { &change.after },
-                    );
-                }
+                    (path, change)
+                });
+                put_changes(level, changes, undo);
                 self.restore_grid_presence(p, undo, selective);
                 return;
             }
@@ -1045,12 +1226,12 @@ impl Action {
                 (path, restore)
             })
             .collect::<Vec<_>>();
-        for (c, (path, restore)) in self.changes.iter().zip(restore) {
-            if restore {
-                let value = if undo { &c.before } else { &c.after };
-                put(&mut p.json, &path, value);
-            }
-        }
+        let changes = self
+            .changes
+            .iter()
+            .zip(&restore)
+            .filter_map(|(change, (path, restore))| restore.then_some((path.as_ref(), change)));
+        put_changes(&mut p.json, changes, undo);
         if let (Some(old), Some(new)) = (&self.base, &current.base)
             && old != new
         {
@@ -1099,6 +1280,7 @@ impl Action {
 }
 #[derive(Default)]
 pub struct History {
+    last_id: u64,
     pending: Option<Snapshot>,
     undo: Vec<Action>,
     redo: Vec<Action>,
@@ -1126,16 +1308,15 @@ impl History {
         }
         for change in &action.changes {
             for pair in change.path.windows(2) {
-                if let [Segment::Key(array), Segment::Item(key, id)] = pair
+                if let [Segment::Key(array), Segment::Item("iid", id, _)] = pair
                     && array == "levels"
-                    && key == "iid"
                     && let Some(iid) = id.as_str()
                 {
                     ids.insert(iid.into());
                     break;
                 }
             }
-            if let [Segment::Key(array), Segment::Item(_, _)] = &change.path[..]
+            if let [Segment::Key(array), Segment::Item(..)] = &change.path[..]
                 && array == "worlds"
             {
                 for world in change.before.iter().chain(&change.after) {
@@ -1293,6 +1474,13 @@ impl History {
         stack.last()?.partition.as_deref()
     }
 
+    /// Identity of the last action pushed onto this stack, local to this
+    /// history. It survives undo/redo even when levels are edited out of order.
+    pub fn latest_action_id(&self, redo: bool) -> Option<u64> {
+        let stack = if redo { &self.redo } else { &self.undo };
+        stack.last().map(|action| action.id)
+    }
+
     fn commit_scoped(&mut self, p: &Project, partition: Option<String>) -> bool {
         let Some(snapshot) = self.pending.take() else {
             return false;
@@ -1328,6 +1516,8 @@ impl History {
                 return true;
             }
         }
+        self.last_id += 1;
+        action.id = self.last_id;
         self.undo.push(action);
         let count = self.undo.iter().filter(|a| a.level_iid == scope).count();
         if scope.is_some() {
@@ -1417,7 +1607,7 @@ impl History {
             return Ok(false);
         };
         self.pending = None;
-        timeline[index].restore_level(p, key, !redo)?;
+        timeline[index].restore_level(p, key, !redo, &mut self.modified_levels)?;
         let action = timeline.remove(index);
         action.reload_level_grid_presence(p);
         self.mark_action_levels_modified(&action);
@@ -1466,8 +1656,8 @@ impl History {
                         change.path.windows(3).any(|part| {
                             matches!(
                                 part,
-                                [Segment::Key(levels), Segment::Item(key, id), Segment::Key(field)]
-                                if levels == "levels" && key == "iid" && id == iid
+                                [Segment::Key(levels), Segment::Item("iid", id, _), Segment::Key(field)]
+                                if levels == "levels" && id == iid
                                     && field == "levelEditor"
                             )
                         })

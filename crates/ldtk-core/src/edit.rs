@@ -1,6 +1,38 @@
 use crate::{DeferredAutoLayers, Error, LevelKey, Project, Result};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+// Brush strokes and rectangular pastes validate against one palette per edit.
+pub(crate) struct IntGridPalette<'a> {
+    entries: &'a [Value],
+    batch: bool,
+    index: Option<HashSet<i64>>,
+}
+
+impl<'a> IntGridPalette<'a> {
+    pub(crate) fn new(entries: &'a [Value], cells: usize) -> Self {
+        Self {
+            entries,
+            batch: cells > 1 && entries.len() > 1,
+            index: None,
+        }
+    }
+
+    pub(crate) fn contains(&mut self, value: i64) -> bool {
+        let mut ids = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry["value"].as_i64());
+        // Leave the index unallocated for individual clicks and erase-only batches.
+        if self.batch {
+            self.index
+                .get_or_insert_with(|| ids.collect())
+                .contains(&value)
+        } else {
+            ids.any(|id| id == value)
+        }
+    }
+}
 
 pub(crate) fn accepts_entity_tags(entity: &Value, layer: &Value) -> bool {
     let tags = entity["tags"].as_array();
@@ -237,18 +269,9 @@ impl Project {
         let definition = uid.and_then(|uid| self.layer_def(uid));
         let palette = definition
             .and_then(|d| d["intGridValues"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v["value"].as_i64());
-        let batch_palette =
-            std::cell::LazyCell::new(|| palette.clone().collect::<std::collections::HashSet<_>>());
-        let is_defined = |value| {
-            if cells.len() == 1 {
-                palette.clone().any(|id| id == value)
-            } else {
-                batch_palette.contains(&value)
-            }
-        };
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut palette = IntGridPalette::new(palette, cells.len());
         let mut touched = Vec::new();
         for &([x, y], value) in cells {
             if value < 0 {
@@ -257,7 +280,7 @@ impl Project {
             if !inside(x, y, width, height) {
                 continue;
             }
-            if value > 0 && !is_defined(i64::from(value)) {
+            if value > 0 && !palette.contains(i64::from(value)) {
                 return Err(invalid(
                     "IntGrid replacement value is not defined in this layer's palette",
                 ));

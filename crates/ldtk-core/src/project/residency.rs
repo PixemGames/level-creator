@@ -51,6 +51,8 @@ pub struct WorldLayer {
     pub cells: Vec<i32>,
     pub manual: Vec<WorldTile>,
     pub generated: Vec<WorldTile>,
+    // Only unordered caches depend on the grid where disjointness was checked.
+    pub(crate) disjoint_grid: Option<i64>,
     raw: [Arc<RawValue>; 3],
 }
 
@@ -323,6 +325,7 @@ pub(super) fn index(
             return None;
         }
         let tiles: Vec<Tile<[i64; 2]>> = serde_json::from_str(data.auto_layer_tiles.get()).ok()?;
+        let mut disjoint_grid = None;
         if !tiles.is_empty() {
             let uid = layer["layerDefUid"].as_i64()?;
             let definition = project.layer_def(uid)?;
@@ -332,24 +335,30 @@ pub(super) fn index(
             }
             let order = project.cached_rule_order(&summary, layer, definition)?;
             let mut previous = (0, i64::MIN);
+            let mut ordered = true;
             for tile in &tiles {
                 let [rule, cell] = tile.d;
                 let key = (*order.get(&rule)?, cell);
-                if key < previous
-                    || output
-                        .auto_rule_alpha
-                        .get(&(uid, rule))
-                        .is_some_and(|a| a.as_f64() != Some(tile.a))
+                ordered &= key >= previous;
+                if output
+                    .auto_rule_alpha
+                    .get(&(uid, rule))
+                    .is_some_and(|a| a.as_f64() != Some(tile.a))
                 {
                     return None;
                 }
                 previous = key;
+            }
+            if !ordered {
+                let positions = tiles.iter().map(|tile| Some(tile.px.map(i64::from)));
+                disjoint_grid = Some(project.disjoint_tile_grid(layer, positions)?);
             }
         }
         buffers.push(WorldLayer {
             cells,
             manual: manual.into_iter().map(WorldTile::from).collect(),
             generated: tiles.into_iter().map(WorldTile::from).collect(),
+            disjoint_grid,
             raw: [
                 data.int_grid_csv.to_owned().into(),
                 data.grid_tiles.to_owned().into(),
@@ -855,6 +864,41 @@ mod tests {
     }
 
     #[test]
+    fn unordered_buffers_still_validate_all_tiles_and_rule_metadata() {
+        let mut p = Project::new();
+        p.add_layer("Walls", "IntGrid", 16).unwrap();
+        let atlas = p.add_tileset(Path::new("tiles.png"), 16, 64, 64).unwrap();
+        let def = &mut p.json["defs"]["layers"][0];
+        def["tilesetDefUid"] = json!(atlas);
+        def["autoRuleGroups"] = json!([{"uid":10,"active":true,"rules":[{"uid":11,"alpha":1}]}]);
+        let mut level = p.level(FIRST).unwrap().clone();
+        level["layerInstances"][0]["__tilesetDefUid"] = json!(atlas);
+        level["layerInstances"][0]["autoLayerTiles"] = json!([
+            {"d":[11,2],"px":[32,0],"src":[0,0],"t":0,"f":0,"a":1},
+            {"d":[11,1],"px":[16,0],"src":[0,0],"t":0,"f":0,"a":1},
+            {"d":[11,0],"px":[0,0],"src":[0,0],"t":0,"f":0,"a":1}
+        ]);
+        let output = super::OutputCompatibility::new(&p.json);
+        let accepted = |data: &serde_json::Value| {
+            super::index(&p, &serde_json::to_vec(data).unwrap(), &output).is_some()
+        };
+        assert!(accepted(&level));
+        // The first two tiles already break rule order. A later bad tile must
+        // still take the ordinary repair path.
+        for (field, value) in [
+            ("px", json!([16, 0])),
+            ("px", json!([1, 0])),
+            ("d", json!([99, 0])),
+            ("d", json!([11])),
+            ("a", json!(0.25)),
+        ] {
+            let mut invalid = level.clone();
+            invalid["layerInstances"][0]["autoLayerTiles"][2][field] = value;
+            assert!(!accepted(&invalid), "{field}");
+        }
+    }
+
+    #[test]
     fn save_as_projects_changed_rule_alpha_on_deferred_tiles() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("world.ldtk");
@@ -883,6 +927,12 @@ mod tests {
         };
         assert_eq!(alpha(&path), 1);
         assert_eq!(alpha(&copy), 0.5);
+
+        // The previous save projected 0.5 without changing the packed input.
+        // Reverting the rule must discard that output even with the same revision.
+        p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"][0]["alpha"] = json!(1);
+        p.save(&copy).unwrap();
+        assert_eq!(alpha(&copy), 1);
 
         // A real rule change must still remove stale tiles from a packed level.
         p.json["defs"]["layers"][0]["autoRuleGroups"] = json!([]);

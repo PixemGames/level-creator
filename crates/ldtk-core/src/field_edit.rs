@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod cut_links;
+pub use cut_links::CutLinks;
+
 /// One source editor array action, preserving every untouched ValueWrapper.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldArrayEdit {
@@ -983,14 +986,23 @@ impl Project {
     }
 
     fn field_reference_lookup<'a>(&'a self) -> impl FnMut(&str) -> Option<&'a Value> + 'a {
+        let mut lookup = self.entity_location_lookup();
+        move |iid| lookup(iid).map(|(_, entity)| entity)
+    }
+
+    fn entity_location_lookup<'a>(
+        &'a self,
+    ) -> impl FnMut(&str) -> Option<(LevelKey, &'a Value)> + 'a {
         let mut targets = self
             .iter_entities()
-            .filter_map(|found| Some((found.entity["iid"].as_str()?, found.entity)));
+            .filter_map(|found| Some((found.entity["iid"].as_str()?, (found.level, found.entity))));
         let mut seen = HashMap::new();
         let mut first_reference = true;
         move |iid| {
             if std::mem::take(&mut first_reference) {
-                return self.entity_by_iid(iid).map(|found| found.entity);
+                return self
+                    .entity_by_iid(iid)
+                    .map(|found| (found.level, found.entity));
             }
             if let Some(&entity) = seen.get(iid) {
                 return Some(entity);
@@ -1736,9 +1748,23 @@ fn validate_refs(
     d: &Value,
     values: &[Value],
 ) -> Result<()> {
+    validate_refs_with(p, key, source, d, values, |iid| {
+        p.entity_by_iid(iid)
+            .map(|found| (found.level, found.entity))
+    })
+}
+
+fn validate_refs_with<'a>(
+    p: &Project,
+    key: LevelKey,
+    source: Option<&str>,
+    d: &Value,
+    values: &[Value],
+    mut lookup: impl FnMut(&str) -> Option<(LevelKey, &'a Value)>,
+) -> Result<()> {
     let source_def = source
-        .and_then(|s| p.entity_by_iid(s))
-        .map(|found| &found.entity["defUid"]);
+        .and_then(&mut lookup)
+        .map(|(_, entity)| &entity["defUid"]);
     for v in values {
         if v.is_null() {
             continue;
@@ -1747,11 +1773,9 @@ fn validate_refs(
             .as_str()
             .or_else(|| v["entityIid"].as_str())
             .ok_or_else(|| invalid("EntityRef requires an IID"))?;
-        let found = p
-            .entity_by_iid(id)
-            .ok_or_else(|| invalid("referenced entity does not exist"))?;
-        let target = found.entity;
-        if d["allowOutOfLevelRef"] == false && found.level != key {
+        let (target_level, target) =
+            lookup(id).ok_or_else(|| invalid("referenced entity does not exist"))?;
+        if d["allowOutOfLevelRef"] == false && target_level != key {
             return Err(invalid("field disallows references outside this level"));
         }
         let target_def = p

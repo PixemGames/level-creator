@@ -216,7 +216,8 @@ struct ExternalLevelFingerprint {
     smart_color: [u8; 3],
     // Only share a parsed revision on reload. An editable value can differ from its saved JSON.
     parsed: bool,
-    // A write via Arc::make_mut detaches this reference. The cache never owns a level.
+    // The input revision can identify a repeated export even when its field types
+    // differ from the output. A write via Arc::make_mut detaches this reference.
     level: Weak<Revision>,
 }
 
@@ -559,13 +560,6 @@ impl Project {
         self.external_level_cache
             .as_ref()
             .is_some_and(|cache| cache.layer_defs.as_ref() == Some(&self.json["defs"]["layers"]))
-    }
-
-    pub(crate) fn deferred_level(&self, key: LevelKey) -> bool {
-        self.level_stub(key)
-            .and_then(|stub| stub["externalRelPath"].as_str())
-            .and_then(|rel| self.external_levels.0.get(rel))
-            .is_some_and(|doc| doc.revision.deferred())
     }
 
     /// Project-relative path used when publishing a level under its generated filename.
@@ -961,6 +955,12 @@ impl Project {
                 let rel = self.level_stub(key)?["externalRelPath"].as_str()?;
                 let source = base.join(rel);
                 let fingerprint = cache.fingerprints.get(&source)?;
+                // Unparsed output may have been transformed by the previous rules.
+                // Legacy grids also depend on presence data outside the revision.
+                let projection = compatibility.as_ref()?;
+                if projection.legacy_int_grid || (!same_projection && !fingerprint.parsed) {
+                    return None;
+                }
                 let same_path = source == target;
                 // Even a metadata-only edit detaches this weak reference.
                 let unchanged = fingerprint.level.as_ptr() == Arc::as_ptr(&document.revision);
@@ -984,7 +984,7 @@ impl Project {
                     } else {
                         expanded()
                     };
-                    if compatibility.as_ref()?.needs_level_projection(level) {
+                    if projection.needs_level_projection(level) {
                         return None;
                     }
                 }
@@ -993,7 +993,7 @@ impl Project {
                 let compare = (!unchanged).then(expanded);
                 fingerprint.verified_file(&source, compare, same_path, checked)
             });
-            let mut revision = Some(&document.revision);
+            let mut projected = false;
             let (bytes, cached) = match cached {
                 Some((bytes, fingerprint)) => (bytes, Some(fingerprint)),
                 None => {
@@ -1002,8 +1002,10 @@ impl Project {
                         && compatibility.needs_level_projection(&output)
                     {
                         compatibility.apply_level(output.to_mut(), &candidate.grid_presence);
-                        revision = None;
+                        projected = true;
                     }
+                    #[cfg(test)]
+                    save_transaction_tests::LEVEL_ENCODINGS.update(|n| n + 1);
                     (Some(encode_with_style(&output, minify, style)?), None)
                 }
             };
@@ -1026,7 +1028,7 @@ impl Project {
                             bytes: fingerprint,
                             smart_color: candidate.level_smart_color(document.summary(), true),
                             parsed,
-                            level: revision.map_or_else(Weak::new, Arc::downgrade),
+                            level: Arc::downgrade(&document.revision),
                         },
                     );
                     if parsed && let Some(saved) = published.as_deref_mut() {
@@ -1050,7 +1052,7 @@ impl Project {
                 // Only repack the candidate: a failed publish keeps all edits.
                 if verified_snapshot.is_some()
                     && cached.is_none()
-                    && revision.is_some()
+                    && !projected
                     && !document.revision.deferred()
                     && let Some(output) = &compatibility
                     && let Some(doc) = residency::index(&candidate, &bytes, output)
@@ -2220,6 +2222,22 @@ impl StagedSave {
     }
 
     pub(crate) fn publish(mut self) -> Result<()> {
+        // Open each directory once, before replacing any files. A directory
+        // can allow rename but deny opening the handle needed for sync.
+        #[cfg(unix)]
+        let directories = {
+            let mut directories = BTreeMap::new();
+            for parent in self.files.iter().filter_map(|file| file.target.parent()) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = directories.entry(parent)
+                {
+                    entry.insert(fs::File::open(parent).map_err(|source| Error::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    })?);
+                }
+            }
+            directories
+        };
         for (index, file) in self.files.iter().enumerate() {
             if let Err(failure) = file.publish() {
                 let mut rollback_errors = Vec::new();
@@ -2238,19 +2256,11 @@ impl StagedSave {
             }
         }
         #[cfg(unix)]
-        for parent in self
-            .files
-            .iter()
-            .filter_map(|file| file.target.parent())
-            .collect::<BTreeSet<_>>()
-        {
-            // Windows cannot open directory handles this way; file sync and rename still apply.
-            fs::File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|source| Error::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
+        for (parent, directory) in directories {
+            directory.sync_all().map_err(|source| Error::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
         }
         Ok(())
     }
@@ -2316,6 +2326,76 @@ fn equal_file_contents(original: &mut fs::File, staged: &mut fs::File) -> std::i
 mod save_transaction_tests {
     use super::*;
     use serde_json::json;
+
+    thread_local! {
+        pub(super) static LEVEL_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn repeated_saves_encode_only_changed_multiline_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let mut project = Project::new();
+        let first = project.level_keys()[0];
+        project.add_level(None, "Second", 256, 256).unwrap();
+        let notes = project
+            .add_field_definition(None, "Notes", "Multilines", false)
+            .unwrap();
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let (mut project, mut snapshot) = Project::load_with_snapshot(&path).unwrap();
+        project.migrate_to_current().unwrap();
+        let save = |project: &mut Project, snapshot: &mut FilesystemSnapshot| {
+            LEVEL_ENCODINGS.set(0);
+            *snapshot = project
+                .save_with_snapshot_and_progress(&path, Some(snapshot), |_, _, _, _| {})
+                .unwrap()
+                .document_snapshot
+                .unwrap();
+            LEVEL_ENCODINGS.get()
+        };
+        save(&mut project, &mut snapshot);
+        assert_eq!(save(&mut project, &mut snapshot), 0);
+        project
+            .set_field_value(first, None, notes, json!("Two\nlines"))
+            .unwrap();
+        assert_eq!(save(&mut project, &mut snapshot), 1);
+        assert_eq!(save(&mut project, &mut snapshot), 0);
+        for (flags, expected) in [
+            (json!(["UseMultilinesType"]), "Multilines"),
+            (json!([]), "String"),
+        ] {
+            project.json["flags"] = flags;
+            assert_eq!(save(&mut project, &mut snapshot), 2);
+            assert_eq!(save(&mut project, &mut snapshot), 0);
+            let reopened = Project::load(&path).unwrap();
+            let field = &reopened.level(first).unwrap()["fieldInstances"][0];
+            assert_eq!(field["__type"], expected);
+            assert_eq!(field["__value"], r"Two\nlines");
+            assert_eq!(
+                project.level(first).unwrap()["fieldInstances"][0]["__type"],
+                "Multilines"
+            );
+        }
+        let mut reopened = project.clone();
+        reopened.reload_with_snapshot().unwrap();
+        assert_eq!(
+            reopened.level(first).unwrap()["fieldInstances"][0]["__type"],
+            "String"
+        );
+
+        let target = dir.path().join(
+            project.level_stub(first).unwrap()["externalRelPath"]
+                .as_str()
+                .unwrap(),
+        );
+        let changed = fs::read_to_string(&target).unwrap().replace("Two", "One");
+        fs::write(&target, &changed).unwrap();
+        let result =
+            project.save_with_snapshot_and_progress(&path, Some(&snapshot), |_, _, _, _| {});
+        assert!(matches!(result, Err(Error::FilesChanged(paths)) if paths == [target.clone()]));
+        assert_eq!(fs::read_to_string(&target).unwrap(), changed);
+    }
 
     #[test]
     fn guarded_save_detects_resource_edits_during_staging() {
@@ -2638,6 +2718,48 @@ mod save_transaction_tests {
         assert!(target.is_dir());
         assert_eq!(fs::read(&copy).unwrap(), b"last saved level");
         assert!(error.to_string().contains(&copy.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_sync_directory_leaves_the_snapshot_valid_for_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let mut project = Project::new();
+        project.json["backupOnSave"] = json!(false);
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let (mut project, snapshot) = Project::load_with_snapshot(&path).unwrap();
+        let key = project.level_keys()[0];
+        project.json["defaultLevelBgColor"] = json!("#112233");
+        project.set_playtest_position(key, Some([5, 7])).unwrap();
+
+        // Staging and renaming need write + search, but opening the directory
+        // for sync also requires read permission.
+        let levels = path.with_extension("");
+        let original = fs::metadata(&levels).unwrap().permissions();
+        fs::set_permissions(&levels, fs::Permissions::from_mode(0o300)).unwrap();
+        let can_read = fs::File::open(&levels).is_ok();
+        let result =
+            project.save_with_snapshot_and_progress(&path, Some(&snapshot), |_, _, _, _| {});
+        fs::set_permissions(&levels, original).unwrap();
+        if can_read {
+            // Privileged test runners can bypass the directory permissions.
+            result.unwrap();
+            return;
+        }
+        assert!(matches!(result, Err(Error::Io { path, .. }) if path == levels));
+        assert!(snapshot.changed_files().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&levels).unwrap().count(), 1);
+        project.save_if_unchanged(&path, &snapshot).unwrap();
+        let saved = Project::load(&path).unwrap();
+        assert_eq!(saved.json["defaultLevelBgColor"], "#112233");
+        assert_eq!(
+            Project::playtest_position(saved.level(key).unwrap()),
+            Some([5, 7])
+        );
     }
 
     #[test]
