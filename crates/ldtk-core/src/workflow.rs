@@ -141,6 +141,13 @@ fn reflow_int_grid(
     Ok(())
 }
 
+pub fn display_name(def: &Value) -> Option<&str> {
+    def["levelEditor"]["displayName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 pub fn set_display_name(def: &mut Value, name: &str) -> Result<()> {
     if !def.is_object() || def.get("levelEditor").is_some_and(|meta| !meta.is_object()) {
         return Err(Error::Invalid("Invalid level editor metadata".into()));

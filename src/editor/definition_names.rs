@@ -5,12 +5,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Rect};
 use ldtk_core::{Error, Project, Result};
 use serde_json::Value;
 
-pub(crate) fn display_name(def: &Value) -> Option<&str> {
-    def["levelEditor"]["displayName"]
-        .as_str()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-}
+pub(crate) use ldtk_core::display_name;
 
 pub(crate) fn value_label<'a>(value: &'a Value, fallback: &'a str) -> &'a str {
     display_name(value)

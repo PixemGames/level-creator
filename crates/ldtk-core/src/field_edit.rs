@@ -36,7 +36,7 @@ fn array(d: &Value) -> bool {
             .is_some_and(|s| s.starts_with("Array<"))
     })
 }
-fn field_definitions(p: &Project) -> impl Iterator<Item = &Value> {
+pub(crate) fn field_definitions(p: &Project) -> impl Iterator<Item = &Value> {
     p.json["defs"]["levelFields"]
         .as_array()
         .into_iter()

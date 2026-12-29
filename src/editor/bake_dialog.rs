@@ -53,14 +53,17 @@ impl EditorApp {
         let Some(def) = project.layer_def(uid) else {
             return;
         };
-        let label = format!("Baked layer {}", text(def, "identifier", "Layer"));
+        let label = locale::format_ctx(
+            ctx,
+            "Baked layer {name}",
+            &[("name", &definition_names::choice(def, "Layer"))],
+        );
         let levels = project
-            .level_keys()
-            .into_iter()
+            .iter_level_keys()
             .map(|key| {
                 project
-                    .level(key)
-                    .map_or("", |level| crate::app::definition_names::label(level, ""))
+                    .level_summary(key)
+                    .map_or("", |level| definition_names::label(level, ""))
                     .to_owned()
             })
             .collect();

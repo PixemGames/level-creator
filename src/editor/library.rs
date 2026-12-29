@@ -3,6 +3,20 @@ use crate::app::chrome::ActionTooltip as _;
 use serde_json::json;
 mod home_layout;
 
+fn tag_enum<'a>(project: &'a Project, tileset: &Value) -> Option<&'a Value> {
+    let uid = tileset["tagsSourceEnumUid"].as_i64()?;
+    ["enums", "externalEnums"]
+        .into_iter()
+        .flat_map(|kind| canvas::values(&project.json["defs"][kind]))
+        .find(|definition| definition["uid"] == uid)
+}
+
+fn tag_value<'a>(definition: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    canvas::values(&definition?["values"])
+        .iter()
+        .find(|v| v["id"] == id)
+}
+
 fn palette_search(ui: &mut egui::Ui, search_id: egui::Id, columns: &mut usize) -> String {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 14.;
@@ -1160,16 +1174,11 @@ impl EditorApp {
         };
         let read_only_preview = definition_preview && !def["embedAtlas"].is_null();
         let tagger = definition_preview && !read_only_preview;
-        let marking_enum = def["tagsSourceEnumUid"]
-            .as_i64()
-            .filter(|_| tagger)
-            .and_then(|uid| {
-                ["enums", "externalEnums"]
-                    .into_iter()
-                    .flat_map(|kind| project.json["defs"][kind].as_array().into_iter().flatten())
-                    .find(|definition| definition["uid"] == uid)
-            })
-            .cloned();
+        let marking_enum = if tagger {
+            tag_enum(project, &def).cloned()
+        } else {
+            None
+        };
         let canvas = palette_popout::canvas_view(ctx);
         let fitted = canvas.is_some_and(|view| view.fit);
         if canvas.is_none() && !modal_picker && !definition_preview {
@@ -1701,8 +1710,11 @@ impl EditorApp {
                 ui.data_mut(|d| d.remove::<AtlasDrag>(drag_id));
             }
             if self.tile_tags && marking_enum.is_none() {
-                for tag in def["enumTags"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                    let label = text(tag, "enumValueId", "");
+                let source_enum = self.project.as_deref().and_then(|p| tag_enum(p, &def));
+                for tag in canvas::values(&def["enumTags"]) {
+                    let id = text(tag, "enumValueId", "");
+                    let label = tag_value(source_enum, id)
+                        .map_or(id, |v| definition_names::value_label(v, id));
                     for id in tag["tileIds"]
                         .as_array()
                         .map(Vec::as_slice)
@@ -1731,8 +1743,9 @@ impl EditorApp {
                                 StrokeKind::Inside,
                             );
                             if target.width() >= 32. {
-                                ui.painter().text(
-                                    target.center(),
+                                panels::source_controls::single_line_text(
+                                    ui,
+                                    target.shrink(1.),
                                     Align2::CENTER_CENTER,
                                     label,
                                     FontId::proportional(9.),
@@ -1836,14 +1849,15 @@ impl EditorApp {
             {
                 let id = cell[0] + cell[1] * grid.columns;
                 if canvas.is_some() {
+                    let saved = saved_selection_for(&def, id);
                     if !panning && drag.is_none() && !ui.input(|input| input.key_down(Key::Space)) {
-                        let (ids, random) = saved_selection_for(&def, id).map_or_else(
+                        let (ids, random) = saved.map_or_else(
                             || (vec![id], true),
                             |saved| (saved_selection_ids(saved), saved["mode"] == "Random"),
                         );
                         paint_palette_tile_cursor(ui, rect, grid, zoom, &ids, random, true);
                     }
-                    let label = saved_selection_for(&def, id)
+                    let label = saved
                         .and_then(definition_names::display_name)
                         .map_or_else(|| format!("#{id}"), |name| format!("{name} · #{id}"));
                     let font = FontId::proportional(11.);
@@ -1871,6 +1885,12 @@ impl EditorApp {
                                     .any(|value| *value == id)
                                     .then(|| tag["enumValueId"].as_str())
                                     .flatten()
+                            })
+                            .map(|id| {
+                                tag_value(marking_enum.as_ref(), id)
+                                    .map_or(std::borrow::Cow::Borrowed(id), |v| {
+                                        definition_names::choice(v, id)
+                                    })
                             })
                             .collect::<Vec<_>>()
                             .join(" + ");
@@ -2194,6 +2214,23 @@ pub(super) fn paint_entity_definition_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_tags_resolve_by_source_uid_and_value_id_without_changing_stored_tags() {
+        let mut project = Project::new();
+        project.json["defs"]["enums"] = json!([{"uid":1, "values":[{"id":"Rock"}]}]);
+        project.json["defs"]["externalEnums"] =
+            json!([{"uid":2, "values":[{"id":"Rock","levelEditor":{"displayName":"岩石"}}]}]);
+        let tileset =
+            json!({"tagsSourceEnumUid":2,"enumTags":[{"enumValueId":"Rock","tileIds":[0]}]});
+        let source = tag_enum(&project, &tileset);
+        let id = tileset["enumTags"][0]["enumValueId"].as_str().unwrap();
+        let value = tag_value(source, id).unwrap();
+        assert_eq!(definition_names::value_label(value, id), "岩石");
+        assert_eq!(definition_names::choice(value, id), "岩石 (Rock)");
+        assert!(tag_value(source, "Missing").is_none());
+        assert_eq!(id, "Rock");
+    }
 
     #[test]
     fn palette_search_explains_empty_results_and_recovers_without_changing_the_brush() {

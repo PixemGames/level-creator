@@ -730,7 +730,7 @@ impl EditorApp {
                 let placeholder = locale::tr(ui, "-- Pick a tileset --");
                 let mut candidates = Vec::new();
                 if atlas.is_none() {
-                    candidates.push((None, placeholder));
+                    candidates.push((None, std::borrow::Cow::Borrowed(placeholder)));
                 }
                 candidates.extend(
                     self.project.as_ref().unwrap().json["defs"]["tilesets"]
@@ -740,11 +740,14 @@ impl EditorApp {
                         .filter_map(|tileset| {
                             Some((
                                 Some(tileset["uid"].as_i64()?),
-                                definition_names::label(tileset, "Tileset"),
+                                definition_names::choice(tileset, "Tileset"),
                             ))
                         }),
                 );
-                let options: Vec<_> = candidates.iter().map(|(_, label)| (*label, None)).collect();
+                let options: Vec<_> = candidates
+                    .iter()
+                    .map(|(_, label)| (label.as_ref(), None))
+                    .collect();
                 let current = candidates.iter().position(|(id, _)| *id == atlas);
                 let title = current.map_or("", |index| options[index].0);
                 let appearance = if atlas.is_none() {

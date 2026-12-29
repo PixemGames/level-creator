@@ -270,7 +270,11 @@ impl EditorApp {
                 let choices = source_controls::grouped_tileset_choices(ui, tilesets);
                 let mut options = SHAPES.map(|shape| (locale::tr(ui, shape), None)).to_vec();
                 options[0].1 = Some(locale::tr(ui, "Shapes"));
-                options.extend(choices.iter().map(|(_, option)| *option));
+                options.extend(
+                    choices
+                        .iter()
+                        .map(|(_, (label, heading))| (label.as_ref(), *heading)),
+                );
 
                 let current = if is_tile {
                     choices

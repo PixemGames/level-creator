@@ -34,7 +34,7 @@ pub use tile_animation::{
     AnimationDiagnostic, AnimationFrame, Direction, StartMode, TileAnimation, TileAnimations,
 };
 pub use workflow::{
-    SplitConflict, check_identifier, constrained_entity_size, set_display_name,
+    SplitConflict, check_identifier, constrained_entity_size, display_name, set_display_name,
     snapped_entity_position, valid_identifier,
 };
 

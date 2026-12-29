@@ -367,7 +367,11 @@ impl EditorApp {
             "enums" => "Enum {name} deleted",
             _ => "Tileset {name} deleted",
         };
-        let title = locale::format_ctx(ctx, label, &[("name", text(definition, "identifier", ""))]);
+        let title = locale::format_ctx(
+            ctx,
+            label,
+            &[("name", &definition_names::choice(definition, ""))],
+        );
         if self
             .edit_recoverable(&title, |p| {
                 p.remove_definition_with_animation_loss(kind, uid, confirmed)
@@ -886,11 +890,19 @@ mod tests {
         project.add_enum_definition("First", &["A"]).unwrap();
         let keep = project.add_enum_definition("Keep", &["B"]).unwrap();
         let remove = project.add_enum_definition("Remove", &["C"]).unwrap();
+        definition_names::set_display_name(&mut project, "enums", remove, "待删除").unwrap();
         let mut app = EditorApp::empty();
         app.set_project(project);
         app.show_panel(Some(Panel::Enums));
         app.definition_uid = Some(keep);
         app.request_definition_removal(&ctx, "enums", remove);
+        assert!(
+            app.last_chance
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("待删除 (Remove)")
+        );
         assert_eq!(
             app.project.as_ref().unwrap().json["defs"]["enums"]
                 .as_array()

@@ -163,7 +163,7 @@ impl EditorApp {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|a| Some((a["uid"].as_i64()?, definition_names::label(a, ""))))
+            .filter_map(|a| Some((a["uid"].as_i64()?, definition_names::choice(a, ""))))
             .collect();
         let records = project.tile_animations();
         if atlases.is_empty() {
@@ -218,7 +218,10 @@ impl EditorApp {
             "tileAnimationAtlas",
             egui::vec2(label_width, 30.),
             |ui| {
-                let options: Vec<_> = atlases.iter().map(|(_, name)| (*name, None)).collect();
+                let options: Vec<_> = atlases
+                    .iter()
+                    .map(|(_, name)| (name.as_ref(), None))
+                    .collect();
                 picker(ui, "animation-atlas", current, &options, 238.)
             },
         )

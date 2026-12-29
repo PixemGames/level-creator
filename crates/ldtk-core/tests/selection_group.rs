@@ -659,6 +659,42 @@ fn moving_a_selection_outside_drops_an_entity_and_its_selected_points_together()
 }
 
 #[test]
+fn drag_notices_prefer_instance_then_definition_names_and_resolve_point_fields() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Actors", "Entities", 16).unwrap();
+    let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+    let point = p
+        .add_field_definition(Some(actor), "Target", "Point", false)
+        .unwrap();
+    let def = &mut p.json["defs"]["entities"][0];
+    ldtk_core::set_display_name(def, "角色").unwrap();
+    ldtk_core::set_display_name(&mut def["fieldDefs"][0], "目标点").unwrap();
+    p.add_entity(K, 0, actor, 128, 128).unwrap();
+    let iid = p.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    p.set_field_value(K, Some(&iid), point, json!({"cx":1,"cy":1}))
+        .unwrap();
+    let geometries = json!([{"layerDefUid":layer,"origin":[0.,0.],"scale":1.}]);
+    let drag = |p: &mut Project, x| {
+        let group = p.copy_selection_group(K, &[0], [x, x, 16, 16]).unwrap();
+        p.drag_selection_group_with_report(K, &group, [-192., 0.], &geometries, false, false, None)
+            .unwrap()
+            .1
+            .out_of_bounds
+    };
+    assert_eq!(drag(&mut p, 16), ["目标点"]);
+    assert_eq!(drag(&mut p.clone(), 128), ["角色"]);
+    ldtk_core::set_display_name(
+        &mut p.layer_mut(K, 0).unwrap()["entityInstances"][0],
+        "矿工",
+    )
+    .unwrap();
+    assert_eq!(drag(&mut p, 128), ["矿工"]);
+}
+
+#[test]
 fn limited_copy_drag_moves_the_original_and_its_point_for_every_policy() {
     for policy in ["PreventAdding", "DiscardOldOnes", "MoveLastOne"] {
         let mut p = Project::new();

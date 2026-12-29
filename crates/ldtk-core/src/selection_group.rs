@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Default)]
 pub struct SelectionDragReport {
+    /// Captions for removed entities and point fields, used only in the drag notice.
     pub out_of_bounds: Vec<String>,
     pub copy_limits: Vec<(i64, String)>,
 }
@@ -1000,7 +1001,10 @@ fn apply_deferred(
                             &e,
                         );
                     if !in_bounds {
-                        out_of_bounds.extend(def["identifier"].as_str().map(str::to_owned));
+                        let name = crate::display_name(&e)
+                            .or_else(|| crate::display_name(def))
+                            .or_else(|| def["identifier"].as_str());
+                        out_of_bounds.extend(name.map(str::to_owned));
                     }
                     let id = entity["iid"]
                         .as_str()
@@ -1103,10 +1107,14 @@ fn apply_deferred(
             let idx = point["arrayIndex"].as_u64().unwrap_or(0) as usize;
             let insert = duplicate && field["__type"] == "Array<Point>";
             let in_bounds = transfer.point_in_bounds(pt, [width, height])?;
-            if !in_bounds {
-                out_of_bounds.extend(field["__identifier"].as_str().map(str::to_owned));
-            }
             put_point(field, idx, in_bounds.then_some(pt), insert)?;
+            if !in_bounds {
+                let fallback = field["__identifier"].as_str().map(str::to_owned);
+                let name = crate::field_edit::field_definitions(p)
+                    .find(|d| d["uid"] == *uid)
+                    .and_then(crate::display_name);
+                out_of_bounds.extend(name.map(str::to_owned).or(fallback));
+            }
             count += 1;
         }
     }

@@ -470,6 +470,7 @@
   "Backup on save": "保存时备份",
   "Backup preview": "备份预览",
   "Backups": "备份",
+  "Baked layer {name}": "已烘焙图层 {name}",
   "Bake, then delete original layer": "烘焙并删除原图层",
   "Bake, then empty original layer": "烘焙并清空原图层",
   "Baking layer instances": "正在烘焙图层实例",

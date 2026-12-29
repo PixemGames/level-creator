@@ -2047,7 +2047,7 @@ pub(super) const EMBEDDED_TILESETS_LABEL: &str = if MAC_APP_STORE {
 pub(super) fn grouped_tileset_choices<'a>(
     ui: &egui::Ui,
     tilesets: &'a [Value],
-) -> Vec<(TilesetChoice, (&'a str, Option<&'a str>))> {
+) -> Vec<(TilesetChoice, (Cow<'a, str>, Option<&'a str>))> {
     let internal_icons = locale::tr(ui, EMBEDDED_ICONS_LABEL);
     let groups = group_by_tags(tilesets.iter().filter(|tileset| tileset["uid"].is_i64()));
     let single_group = groups.len() == 1;
@@ -2062,12 +2062,12 @@ pub(super) fn grouped_tileset_choices<'a>(
             let uid = tileset["uid"]
                 .as_i64()
                 .expect("filtered to tilesets with a UID");
-            let label = if let Some(name) = definition_names::display_name(tileset) {
-                name
-            } else if tileset["embedAtlas"] == "LdtkIcons" {
-                internal_icons
+            let label = if tileset["embedAtlas"] == "LdtkIcons"
+                && definition_names::display_name(tileset).is_none()
+            {
+                Cow::Borrowed(internal_icons)
             } else {
-                text(tileset, "identifier", locale::tr(ui, "Tileset"))
+                definition_names::choice(tileset, locale::tr(ui, "Tileset"))
             };
             candidates.push((
                 TilesetChoice::Existing(uid),
@@ -2082,7 +2082,7 @@ pub(super) fn grouped_tileset_choices<'a>(
         candidates.push((
             TilesetChoice::EmbeddedIcons,
             (
-                internal_icons,
+                Cow::Borrowed(internal_icons),
                 Some(locale::tr(ui, EMBEDDED_TILESETS_LABEL)),
             ),
         ));
@@ -2100,13 +2100,19 @@ pub(super) fn tileset_picker(
 ) -> Option<TilesetChoice> {
     let salt = ("form-tileset", placeholder);
     let placeholder = locale::tr(ui, placeholder);
-    let mut candidates = vec![(TilesetChoice::Unassigned, (placeholder, None))];
+    let mut candidates = vec![(
+        TilesetChoice::Unassigned,
+        (Cow::Borrowed(placeholder), None),
+    )];
     candidates.extend(grouped_tileset_choices(ui, tilesets));
     let selection = current.map_or(TilesetChoice::Unassigned, TilesetChoice::Existing);
     let index = candidates
         .iter()
         .position(|(choice, _)| *choice == selection);
-    let options: Vec<_> = candidates.iter().map(|(_, label)| *label).collect();
+    let options: Vec<_> = candidates
+        .iter()
+        .map(|(_, (label, heading))| (label.as_ref(), *heading))
+        .collect();
     let title = index.map_or(placeholder, |i| options[i].0);
     let appearance = if required {
         FormSelectAppearance::Required
@@ -2824,6 +2830,31 @@ pub(in crate::app) fn paint_checkmark(painter: &egui::Painter, rect: Rect, ink: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tileset_choices_keep_distinct_ids_for_duplicate_names_and_fall_back_when_blank() {
+        let ctx = egui::Context::default();
+        let tilesets = serde_json::json!([
+            {"uid":1, "identifier":"East", "levelEditor":{"displayName":"矿井"}},
+            {"uid":2, "identifier":"West", "levelEditor":{"displayName":"矿井"}},
+            {"uid":3, "identifier":"Sky", "levelEditor":{"displayName":"  "}}
+        ]);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let choices = grouped_tileset_choices(ui, tilesets.as_array().unwrap());
+                for (id, expected) in [(1, "矿井 (East)"), (2, "矿井 (West)"), (3, "Sky")] {
+                    assert!(choices.iter().any(|(choice, (label, _))| *choice
+                        == TilesetChoice::Existing(id)
+                        && label == expected));
+                }
+                assert!(
+                    choices
+                        .iter()
+                        .any(|(choice, _)| *choice == TilesetChoice::EmbeddedIcons)
+                );
+            });
+        });
+    }
 
     #[test]
     fn compact_icons_stay_centered_at_the_same_size_in_small_text_rows() {

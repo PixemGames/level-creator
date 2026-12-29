@@ -42,12 +42,14 @@ impl PendingSync {
         })
     }
 
-    fn removal_picker(&mut self, ui: &mut egui::Ui, key: &str) {
+    fn removal_picker(&mut self, ui: &mut egui::Ui, key: &str, caption: &str) {
         let options = rename_options(&self.report, key).collect::<Vec<_>>();
         if options.is_empty() {
             return;
         }
-        let name = key.split_once('.').map_or(key, |(_, value)| value);
+        let qualified = key
+            .split_once('.')
+            .map(|(parent, _)| format!("{parent}.{caption}"));
         let remove = locale::format(
             ui,
             if key.contains('.') {
@@ -55,7 +57,7 @@ impl PendingSync {
             } else {
                 "REMOVE {key} ENUM FROM PROJECT"
             },
-            &[("key", key)],
+            &[("key", qualified.as_deref().unwrap_or(caption))],
         );
         let prompt = locale::tr(ui, "-- Choose an action --");
         let mut choices = vec![(None, prompt.to_owned())];
@@ -63,7 +65,7 @@ impl PendingSync {
             let label = locale::format(
                 ui,
                 "Rename {name} ➜ {target}",
-                &[("name", name), ("target", target)],
+                &[("name", caption), ("target", target)],
             );
             choices.push((Some(SyncAction::Rename(target.to_owned())), label));
         }
@@ -150,12 +152,14 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
         let name = *name;
         let remove_enum = removed.iter().any(|key| key == name);
         let add_enum = added.iter().any(|key| key == name);
+        let definition = definitions
+            .iter()
+            .copied()
+            .find(|def| def["identifier"] == name);
         ui.horizontal(|ui| {
-            let caption = definitions
-                .iter()
-                .find(|def| def["identifier"] == name)
-                .map(|def| definition_names::choice(def, name));
-            let title = RichText::new(caption.as_deref().unwrap_or(name))
+            let caption = definition.map(|def| definition_names::choice(def, name));
+            let caption = caption.as_deref().unwrap_or(name);
+            let title = RichText::new(caption)
                 .color(if remove_enum {
                     REMOVED
                 } else if add_enum {
@@ -170,7 +174,7 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
                 title
             });
             if remove_enum {
-                pending.removal_picker(ui, name);
+                pending.removal_picker(ui, name, caption);
             } else if add_enum {
                 change_badge(ui, true);
             }
@@ -182,24 +186,19 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
             {
                 let (_, value) = key.split_once('.').unwrap();
                 ui.horizontal(|ui| {
+                    let caption = definition
+                        .and_then(|d| d["values"].as_array())
+                        .and_then(|v| v.iter().find(|item| item["id"] == value))
+                        .map(|d| definition_names::choice(d, value));
+                    let caption = caption.as_deref().unwrap_or(value);
                     ui.label(
-                        RichText::new(
-                            definitions
-                                .iter()
-                                .find(|d| d["identifier"] == name)
-                                .and_then(|d| d["values"].as_array())
-                                .and_then(|v| v.iter().find(|item| item["id"] == value))
-                                .map_or_else(
-                                    || value.to_owned(),
-                                    |d| definition_names::choice(d, value).into_owned(),
-                                ),
-                        )
-                        .color(REMOVED)
-                        .font(theme::TextRole::FormValue.font())
-                        .strikethrough(),
+                        RichText::new(caption)
+                            .color(REMOVED)
+                            .font(theme::TextRole::FormValue.font())
+                            .strikethrough(),
                     );
                     change_badge(ui, false);
-                    pending.removal_picker(ui, key);
+                    pending.removal_picker(ui, key, caption);
                 });
             }
             for key in added
@@ -216,7 +215,7 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
                     change_badge(ui, true);
                 });
             }
-            if let Some(def) = definitions.iter().find(|def| def["identifier"] == name) {
+            if let Some(def) = definition {
                 let unchanged = def["values"]
                     .as_array()
                     .into_iter()

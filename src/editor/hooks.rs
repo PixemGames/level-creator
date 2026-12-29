@@ -245,17 +245,7 @@ impl EditorApp {
         self.set_operation_status("Saving project…");
         let repaint = self.repaint.clone();
         std::thread::spawn(move || {
-            let names = project
-                .level_keys()
-                .into_iter()
-                .filter_map(|key| {
-                    project
-                        .level_summary(key)?
-                        .get("identifier")?
-                        .as_str()
-                        .map(str::to_owned)
-                })
-                .collect::<Vec<_>>();
+            let names = save_progress::LevelNames::new(&project);
             let result = project
                 .save_with_snapshot_and_progress(
                     &path,

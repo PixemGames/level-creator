@@ -24,6 +24,33 @@ struct SaveTask {
     label: Option<String>,
 }
 
+// Exports report positions, but external saves can prepare only a subset of levels.
+#[derive(Default)]
+pub(super) struct LevelNames {
+    ordered: Vec<String>,
+    named: std::collections::HashMap<String, usize>,
+}
+
+impl LevelNames {
+    pub(super) fn new(project: &Project) -> Self {
+        let mut names = Self::default();
+        for key in project.iter_level_keys() {
+            let Some(level) = project.level_summary(key) else {
+                continue;
+            };
+            if definition_names::display_name(level).is_some()
+                && let Some(id) = level["identifier"].as_str()
+            {
+                names.named.insert(id.to_owned(), names.ordered.len());
+            }
+            names
+                .ordered
+                .push(definition_names::label(level, "Level").to_owned());
+        }
+        names
+    }
+}
+
 impl SaveProgress {
     pub(super) fn record(
         &mut self,
@@ -31,7 +58,7 @@ impl SaveProgress {
         done: usize,
         total: usize,
         label: Option<&str>,
-        names: &[String],
+        names: &LevelNames,
     ) {
         if matches!(
             stage,
@@ -52,6 +79,15 @@ impl SaveProgress {
             _ => SAVE_STAGES,
         };
         self.task = (total > 0 && (stage != SaveStage::WriteProject || done == 0)).then(|| {
+            let label = match (stage, label) {
+                (SaveStage::PrepareLevels, Some(id)) => names
+                    .named
+                    .get(id)
+                    .map(|index| names.ordered[*index].as_str())
+                    .or(Some(id)),
+                _ => label,
+            };
+            let names = &names.ordered;
             let label = label.map(str::to_owned).or_else(|| match stage {
                 SaveStage::PrepareLevels | SaveStage::ExportPng if total == names.len() => {
                     names.get(done).cloned()
@@ -341,8 +377,8 @@ mod tests {
     fn preview_154_save_title_keeps_the_completed_meter_above_a_new_export() {
         let now = Instant::now();
         let mut progress = SaveProgress::default();
-        progress.record(SaveStage::WriteProject, 1, 1, None, &[]);
-        progress.record(SaveStage::ExportPng, 0, 3, None, &[]);
+        progress.record(SaveStage::WriteProject, 1, 1, None, &LevelNames::default());
+        progress.record(SaveStage::ExportPng, 0, 3, None, &LevelNames::default());
         assert!(progress.animate_meter(now));
         assert_eq!(progress.title_progress(now), Some((9, 9)));
         let handoff = now + COMPLETION_HOLD;
@@ -354,7 +390,7 @@ mod tests {
     fn preview_154_save_meter_eases_towards_each_stage_and_finishes_faster() {
         let now = Instant::now();
         let mut progress = SaveProgress::default();
-        progress.record(SaveStage::Backup, 0, 4, None, &[]);
+        progress.record(SaveStage::Backup, 0, 4, None, &LevelNames::default());
         assert!(progress.animate_meter(now));
         let first = progress.displayed_ratio;
         assert!((first - 0.3 * (4. / 9.)).abs() < 0.00001);
@@ -362,7 +398,7 @@ mod tests {
         let next = progress.displayed_ratio;
         assert!((next - (first + 0.3 * (4. / 9. - first))).abs() < 0.00001);
 
-        progress.record(SaveStage::WriteProject, 1, 1, None, &[]);
+        progress.record(SaveStage::WriteProject, 1, 1, None, &LevelNames::default());
         let completed = now + 2 * FRAME_INTERVAL;
         assert!(progress.animate_meter(completed));
         assert!((progress.displayed_ratio - (next + 0.6 * (1. - next))).abs() < 0.00001);
@@ -408,10 +444,35 @@ mod tests {
     }
 
     #[test]
+    fn save_labels_resolve_identifiers_only_for_level_tasks() {
+        let mut project = Project::new();
+        let level = &mut project.json["levels"][0];
+        level["identifier"] = "Town".into();
+        definition_names::set_name(level, "城镇").unwrap();
+        let names = LevelNames::new(&project);
+        let mut progress = SaveProgress::default();
+        for (stage, id, expected) in [
+            (SaveStage::PrepareLevels, Some("Town"), "城镇"),
+            (SaveStage::PrepareLevels, Some("Unknown"), "Unknown"),
+            (SaveStage::Backup, Some("Town"), "Town"),
+            (SaveStage::ExportPng, None, "城镇"),
+        ] {
+            progress.record(stage, 0, 1, id, &names);
+            assert_eq!(
+                progress.task.as_ref().unwrap().label.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn preview_154_save_title_tracks_publication_then_the_active_export() {
         let now = Instant::now();
         let mut progress = SaveProgress::default();
-        let levels = ["Start".to_owned(), "Town".to_owned()];
+        let levels = LevelNames {
+            ordered: vec!["Start".to_owned(), "Town".to_owned()],
+            ..Default::default()
+        };
 
         assert_eq!(progress.title_progress(now), Some((0, 9)));
         progress.record(SaveStage::Backup, 0, 4, Some("Map.ldtk"), &levels);

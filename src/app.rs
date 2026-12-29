@@ -1817,7 +1817,7 @@ impl EditorApp {
             let level = self
                 .selected
                 .and_then(|key| project.level_summary(key))
-                .and_then(|level| level["identifier"].as_str());
+                .map(|level| definition_names::label(level, "Level"));
             Some((path, level))
         });
         let title = window_title(project, self.dirty, progress);
@@ -2026,6 +2026,13 @@ mod tests {
         assert_eq!(titles(&mut app), ["▰▰▱▱▱  Level Creator"]);
         app.exporting_progress = None;
         assert_eq!(titles(&mut app), ["Level Creator"]);
+
+        let mut project = Project::new();
+        project.path = Some("world.ldtk".into());
+        definition_names::set_name(&mut project.json["levels"][0], "山谷").unwrap();
+        app.set_project(project);
+        assert_eq!(titles(&mut app), ["world  @ 山谷    --    Level Creator"]);
+        assert!(titles(&mut app).is_empty());
     }
 
     #[test]

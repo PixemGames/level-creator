@@ -25,7 +25,7 @@ pub(super) fn layer_notification(
 pub(super) enum CanvasNotice {
     ResizeRemovals(usize),
     OutOfBounds(String),
-    EntityLimit { maximum: i64, identifier: String },
+    EntityLimit { maximum: i64, name: String },
     LevelSplit,
     LevelsMerged,
     SavedProject(String),
@@ -65,13 +65,10 @@ impl CanvasNotice {
                 "Out-of-bounds entity removed: {names}",
                 &[("names", names)],
             ),
-            Self::EntityLimit {
-                maximum,
-                identifier,
-            } => locale::format_ctx(
+            Self::EntityLimit { maximum, name } => locale::format_ctx(
                 ctx,
                 "You cannot have more than {count} {entity}.",
-                &[("count", &maximum.to_string()), ("entity", identifier)],
+                &[("count", &maximum.to_string()), ("entity", name)],
             ),
             Self::LevelSplit => locale::tr_ctx(ctx, "Level split").into(),
             Self::LevelsMerged => locale::tr_ctx(ctx, "Levels merged").into(),
@@ -132,10 +129,18 @@ impl EditorApp {
     }
 
     pub(super) fn report_entity_limit(&mut self, maximum: i64, identifier: String) {
-        self.report_canvas_notice(CanvasNotice::EntityLimit {
-            maximum,
-            identifier,
-        });
+        let name = self
+            .project
+            .as_ref()
+            .and_then(|project| {
+                canvas::values(&project.json["defs"]["entities"])
+                    .iter()
+                    .find(|def| def["identifier"] == identifier)
+            })
+            .map_or(identifier, |def| {
+                definition_names::choice(def, "").into_owned()
+            });
+        self.report_canvas_notice(CanvasNotice::EntityLimit { maximum, name });
     }
 
     pub(super) fn report_out_of_bounds(&mut self, names: &[String]) {
@@ -859,6 +864,27 @@ mod tests {
             },
             |ctx| app.paint_canvas_notices(ctx, now),
         )
+    }
+
+    #[test]
+    fn entity_limit_notice_resolves_named_and_unknown_entities() {
+        let mut app = EditorApp::empty();
+        let mut project = Project::new();
+        let uid = project.add_entity_def("Actor", 16, 16).unwrap();
+        definition_names::set_display_name(&mut project, "entities", uid, "角色").unwrap();
+        app.set_project(project);
+        let ctx = egui::Context::default();
+        for (id, expected) in [("Actor", "角色 (Actor)"), ("Missing", "Missing")] {
+            app.report_entity_limit(1, id.into());
+            assert!(
+                app.canvas_notices
+                    .last()
+                    .unwrap()
+                    .notice
+                    .message(&ctx)
+                    .contains(expected)
+            );
+        }
     }
 
     #[test]
