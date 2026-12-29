@@ -690,11 +690,10 @@ impl EditorApp {
                 definition_names::display_name(&draft.data).unwrap_or_default(),
                 "Optional note",
                 ui.available_width(),
-            ) {
-                if let Err(e) = definition_names::set_name(&mut draft.data, &note) {
-                    self.status = e.to_string();
-                    self.status_error = true;
-                }
+            ) && let Err(e) = definition_names::set_name(&mut draft.data, &note)
+            {
+                self.status = e.to_string();
+                self.status_error = true;
             }
         });
         let guided = draft.help;

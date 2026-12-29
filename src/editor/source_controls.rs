@@ -2044,10 +2044,12 @@ pub(super) const EMBEDDED_TILESETS_LABEL: &str = if MAC_APP_STORE {
     "Integrated LDtk tilesets"
 };
 
+type GroupedTilesetChoice<'a> = (TilesetChoice, (Cow<'a, str>, Option<&'a str>));
+
 pub(super) fn grouped_tileset_choices<'a>(
     ui: &egui::Ui,
     tilesets: &'a [Value],
-) -> Vec<(TilesetChoice, (Cow<'a, str>, Option<&'a str>))> {
+) -> Vec<GroupedTilesetChoice<'a>> {
     let internal_icons = locale::tr(ui, EMBEDDED_ICONS_LABEL);
     let groups = group_by_tags(tilesets.iter().filter(|tileset| tileset["uid"].is_i64()));
     let single_group = groups.len() == 1;
