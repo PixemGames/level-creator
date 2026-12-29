@@ -4,6 +4,7 @@ pub(super) struct LoadedProject {
     pub project: Project,
     snapshot: Option<ldtk_core::FilesystemSnapshot>,
     needs_save: bool,
+    modified_levels: Vec<LevelKey>,
     feedback: LoadFeedback,
     pub backup_original: Option<PathBuf>,
     keep_canvas_preview: bool,
@@ -144,16 +145,21 @@ fn prepare_project(
         // Migration expects an array or null. The cache is derived from the source grid.
         project.layer_mut(key, index).expect("enumerated layer")["autoLayerTiles"] = Value::Null;
     }
-    let migrated = project.migrate_to_current().map_err(LoadFailure::Other)?;
+    let (migrated, mut modified_levels) = project
+        .migrate_to_current_with_levels()
+        .map_err(LoadFailure::Other)?;
     if modern {
         for &(key, _, uid) in &repairs {
             project
                 .rebuild_auto_layer(key, uid)
                 .map_err(LoadFailure::Other)?;
         }
+        // The corrupt cache was cleared before migration and may compare equal.
+        modified_levels.extend(repairs.iter().map(|&(key, _, _)| key));
         project.reconcile_cached_auto_tiles();
     } else {
-        for key in project.level_keys() {
+        modified_levels = project.level_keys();
+        for &key in &modified_levels {
             project
                 .rebuild_auto_layers(key)
                 .map_err(LoadFailure::Other)?;
@@ -180,6 +186,7 @@ fn prepare_project(
         snapshot: Some(snapshot),
         project,
         needs_save,
+        modified_levels,
         feedback: LoadFeedback::Warnings(Vec::new()),
         backup_original: None,
         keep_canvas_preview: false,
@@ -244,6 +251,7 @@ impl EditorApp {
                     snapshot: project.filesystem_snapshot().ok(),
                     project,
                     needs_save: false,
+                    modified_levels: Vec::new(),
                     feedback: LoadFeedback::Warnings(Vec::new()),
                     backup_original: None,
                     keep_canvas_preview: false,
@@ -298,7 +306,7 @@ impl EditorApp {
                     if self.dirty
                         && let Some(project) = &self.project
                     {
-                        for key in project.level_keys() {
+                        for key in loaded.modified_levels {
                             if let Some(level) = project.level_summary(key) {
                                 self.history.mark_level_modified(level);
                             }
@@ -671,6 +679,7 @@ impl EditorApp {
                         snapshot: report.project.filesystem_snapshot().ok(),
                         project: report.project,
                         needs_save: false,
+                        modified_levels: Vec::new(),
                         feedback: LoadFeedback::Warnings(report.warnings),
                         backup_original: None,
                         keep_canvas_preview: false,
@@ -733,7 +742,7 @@ impl EditorApp {
                     Project::load_backup(&backup, &original)
                         .map(|project| (project, LoadFeedback::Warnings(Vec::new())))
                 }?;
-                let migrated = project.migrate_to_current()?;
+                let (migrated, modified_levels) = project.migrate_to_current_with_levels()?;
                 for key in project.level_keys() {
                     project.rebuild_auto_layers(key)?;
                 }
@@ -741,6 +750,7 @@ impl EditorApp {
                     snapshot: project.filesystem_snapshot().ok(),
                     project,
                     needs_save: migrated,
+                    modified_levels,
                     feedback,
                     backup_original: Some(original),
                     keep_canvas_preview,
@@ -943,6 +953,37 @@ mod creation_tests {
             app.poll_services(ctx);
         }
         assert!(app.loading.is_none());
+    }
+
+    #[test]
+    fn project_only_migration_does_not_mark_levels_and_saving_clears_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("World.ldtk");
+        let mut project = Project::new();
+        let first = project.level_keys()[0];
+        project.add_level(None, "Other", 256, 256).unwrap();
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let mut root: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        root.as_object_mut().unwrap().remove("jsonStyle");
+        std::fs::write(&path, serde_json::to_vec(&root).unwrap()).unwrap();
+        let loaded = load_project(path.clone(), |_, _| {}).unwrap();
+        assert!(loaded.needs_save);
+        assert!(loaded.modified_levels.is_empty());
+
+        let level_path = dir
+            .path()
+            .join(root["levels"][0]["externalRelPath"].as_str().unwrap());
+        let mut level: Value =
+            serde_json::from_slice(&std::fs::read(&level_path).unwrap()).unwrap();
+        level.as_object_mut().unwrap().remove("bgPivotX");
+        std::fs::write(level_path, serde_json::to_vec(&level).unwrap()).unwrap();
+        let mut repaired = load_project(path.clone(), |_, _| {}).unwrap();
+        assert_eq!(repaired.modified_levels, vec![first]);
+        repaired.project.save(&path).unwrap();
+        let reopened = load_project(path, |_, _| {}).unwrap();
+        assert!(!reopened.needs_save);
+        assert!(reopened.modified_levels.is_empty());
     }
 
     #[test]
@@ -1166,6 +1207,8 @@ mod creation_tests {
             std::fs::write(ext_file(level), serde_json::to_vec(&corrupt).unwrap()).unwrap();
             let mut loaded = load_project(path.clone(), |_, _| {}).unwrap();
             assert!(loaded.needs_save);
+            assert!(loaded.modified_levels.contains(&level));
+            assert!(!loaded.modified_levels.contains(&second));
             assert_eq!(
                 loaded.project.layer(level, affected_index).unwrap()["autoLayerTiles"],
                 expected

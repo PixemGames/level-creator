@@ -1221,3 +1221,34 @@ fn checked_names_cover_nested_paste_palette_and_field_writes() {
     p.set_field_value(K, None, sky, json!("Light_Rain"))
         .unwrap();
 }
+
+#[test]
+fn identifier_mode_checks_the_final_default_without_rewriting_user_values() {
+    let mut p = Project::new();
+    let uid = p
+        .add_field_definition(None, "Key", "String", false)
+        .unwrap();
+    p.set_field_default(uid, json!("中文")).unwrap();
+    let checked = json!({"identifierOnly":true,"displayName":"引用"});
+    let before = p.json.clone();
+    assert!(
+        p.update_field_definition(uid, &json!({"levelEditor":checked}))
+            .is_err()
+    );
+    assert_eq!(p.json, before);
+    let patch = |mode: &Value, text: &str| json!({"levelEditor":mode, "defaultOverride":{"id":"V_String","params":[text]}});
+    assert!(
+        p.update_field_definition(uid, &patch(&checked, "bad key"))
+            .is_err()
+    );
+    assert_eq!(p.json, before);
+    p.update_field_definition(uid, &patch(&checked, "Valid_1"))
+        .unwrap();
+    assert_eq!(
+        p.json["levels"][0]["fieldInstances"][0]["__value"],
+        "Valid_1"
+    );
+    p.update_field_definition(uid, &patch(&json!({"displayName":"文字"}), "中文"))
+        .unwrap();
+    assert_eq!(p.json["levels"][0]["fieldInstances"][0]["__value"], "中文");
+}

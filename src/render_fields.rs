@@ -736,7 +736,10 @@ impl Scene<'_> {
         text_painter.multiply_opacity(alpha);
         let mut name_height = 0.;
         if def["showName"] == true && rect.expand(60.).intersects(self.canvas) {
-            let name = crate::app::definition_names::entity(self.project, entity)
+            let name = crate::app::definition_names::display_name(entity)
+                .unwrap_or_else(|| {
+                    crate::app::definition_names::label(def, text(entity, "__identifier", "Entity"))
+                })
                 .chars()
                 .take(16)
                 .collect::<String>();

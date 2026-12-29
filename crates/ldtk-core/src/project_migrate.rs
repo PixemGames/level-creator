@@ -220,6 +220,13 @@ impl Project {
     /// Apply the source loader's historical aliases, missing defaults, UUIDs and pre-CSV/tile migrations.
     /// Unknown properties remain intact; callers choose whether to persist this upgraded document.
     pub fn migrate_to_current(&mut self) -> Result<bool> {
+        self.migrate_to_current_with_levels()
+            .map(|(changed, _)| changed)
+    }
+
+    /// Return the project save flag and the levels actually changed by conversion.
+    /// Project-only updates (for example, missing settings) leave the list empty.
+    pub fn migrate_to_current_with_levels(&mut self) -> Result<(bool, Vec<crate::LevelKey>)> {
         let version = s(&self.json, "jsonVersion");
         let parts = version
             .split('.')
@@ -685,7 +692,15 @@ impl Project {
         changed |= std::mem::take(&mut p.repaired_external_paths);
         p.external_levels
             .reuse_equal_documents(&self.external_levels);
+        let levels = if changed {
+            p.level_keys()
+                .into_iter()
+                .filter(|&key| p.level_summary(key) != self.level_summary(key))
+                .collect()
+        } else {
+            Vec::new()
+        };
         *self = p;
-        Ok(changed)
+        Ok((changed, levels))
     }
 }

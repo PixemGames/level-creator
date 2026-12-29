@@ -790,12 +790,13 @@ impl Project {
                 )));
             }
         }
-        if base(d) == "String"
-            && d["levelEditor"]["identifierOnly"] == true
-            && let Some(text) = value.as_str()
-            && !text.is_empty()
-        {
-            crate::check_identifier(text)?;
+        if base(d) == "String" && d["levelEditor"]["identifierOnly"] == true {
+            let text = value
+                .as_str()
+                .ok_or_else(|| invalid("String field requires text"))?;
+            if !text.is_empty() {
+                crate::check_identifier(text)?;
+            }
         }
         Ok(())
     }
@@ -1290,8 +1291,24 @@ impl Project {
                     return Err(invalid("field identifier already exists"));
                 }
             }
-            if let Some(default) = patch.get("defaultOverride").filter(|v| !v.is_null()) {
-                p.check_field_input(&field_def(p, uid)?, &wrapper_value(default, 1))?;
+            // Validate the effective default against the new mode, including when
+            // changing both in one edit. Leave existing instance values for diagnostics.
+            if patch.contains_key("defaultOverride") || patch.contains_key("levelEditor") {
+                let mut next = field_def(p, uid)?;
+                let checked_before = next["levelEditor"]["identifierOnly"] == true;
+                if let Some(meta) = patch.get("levelEditor") {
+                    next["levelEditor"] = meta.clone();
+                }
+                let enabling = !checked_before
+                    && base(&next) == "String"
+                    && next["levelEditor"]["identifierOnly"] == true;
+                if let Some(default) = patch
+                    .get("defaultOverride")
+                    .or_else(|| enabling.then_some(&next["defaultOverride"]))
+                    .filter(|v| !v.is_null())
+                {
+                    p.check_field_input(&next, &wrapper_value(default, 1))?;
+                }
             }
             if let Some(pattern) = patch.get("regex").and_then(Value::as_str) {
                 compile_regex(pattern)?;

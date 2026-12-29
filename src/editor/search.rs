@@ -717,7 +717,9 @@ fn result_labels(
         Destination::Definition(..) | Destination::Field(..) if entry.context.is_empty() => {
             locale::tr(ui, "Definition")
         }
-        Destination::Level(LevelKey { world: None, .. }) => locale::tr(ui, "World"),
+        Destination::Level(LevelKey { world: None, .. }) if entry.context == "World" => {
+            locale::tr(ui, "World")
+        }
         _ => entry.context.as_str(),
     };
     // The icon/category, gap and end padding use 114 points. Keep the main match
@@ -731,7 +733,7 @@ fn result_labels(
             egui::TextStyle::Small,
         );
     let title = match entry.destination {
-        Destination::World(None) => locale::tr(ui, "World").to_owned(),
+        Destination::World(None) if entry.title == "World" => locale::tr(ui, "World").to_owned(),
         Destination::Level(_) => locale::format(ui, "Level {name}", &[("name", &entry.title)]),
         Destination::Layer(..) => locale::format(ui, "Layer {name}", &[("name", &entry.title)]),
         _ => entry.title.clone(),
@@ -1807,6 +1809,30 @@ mod tests {
             [row] if matches!(row.destination, Destination::LevelField(found) if found == key)
         ));
         assert!(app.search_results("north 南门").is_empty());
+    }
+
+    #[test]
+    fn single_world_caption_is_visible_on_world_and_level_results() {
+        let mut project = Project::new();
+        definition_names::set_name(&mut project.json, "远山").unwrap();
+        let entries = search_index(&project);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut count = 0;
+                for (_, entry) in matching(&entries, "远山", false) {
+                    let (title, context) = result_labels(ui, entry, 512.);
+                    match entry.destination {
+                        Destination::World(None) => assert_eq!(title.text(), "远山"),
+                        Destination::Level(_) => assert_eq!(context.text(), "远山"),
+                        _ => continue,
+                    }
+                    count += 1;
+                }
+                assert_eq!(count, 2);
+            });
+        });
     }
 
     #[test]
