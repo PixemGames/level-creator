@@ -1,6 +1,6 @@
 [package]
 name = "level-creator"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 description = "Level Creator, a native Rust port of the LDtk level editor"
