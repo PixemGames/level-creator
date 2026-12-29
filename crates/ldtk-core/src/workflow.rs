@@ -88,6 +88,16 @@ pub(crate) fn layer_cell_extent(pixels: i64, offset: i64, grid: i64) -> i64 {
     let span = pixels.saturating_sub(offset).max(0);
     span / grid + i64::from(span % grid != 0)
 }
+/// Fill the final JSON array directly. Passing a large Vec through json!
+/// would serialize a second copy of every cell.
+pub(crate) fn empty_int_grid(cells: usize) -> Result<Value> {
+    let mut csv = Vec::new();
+    csv.try_reserve_exact(cells)
+        .map_err(|_| invalid("not enough memory for IntGrid layer"))?;
+    csv.resize(cells, json!(0));
+    Ok(Value::Array(csv))
+}
+
 /// Both callers check the destination allocation before moving any cells.
 /// Grid-size changes discard the sparse zero mask, ordinary resizes translate it.
 fn reflow_int_grid(
@@ -195,6 +205,35 @@ pub(crate) fn invalid_enum_identifier() -> Error {
     )
 }
 
+pub(crate) fn first_available_uid(project: &Project) -> Result<i64> {
+    fn max_uid(value: &Value) -> i64 {
+        match value {
+            Value::Object(map) => map
+                .values()
+                .map(max_uid)
+                .max()
+                .unwrap_or(-1)
+                .max(map.get("uid").and_then(Value::as_i64).unwrap_or(-1)),
+            Value::Array(values) => values.iter().map(max_uid).max().unwrap_or(-1),
+            _ => -1,
+        }
+    }
+    Ok(project
+        .json
+        .get("nextUid")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(
+            project
+                .native_root_values()
+                .map(max_uid)
+                .max()
+                .unwrap_or(-1)
+                .checked_add(1)
+                .ok_or_else(|| invalid("UID overflow"))?,
+        ))
+}
+
 pub(crate) fn alloc_uid(p: &mut Project) -> Result<i64> {
     Ok(alloc_uids(p, 1)?.start)
 }
@@ -203,26 +242,7 @@ pub(crate) fn alloc_uids(p: &mut Project, count: usize) -> Result<Range<i64>> {
     if count == 0 {
         return Ok(0..0);
     }
-    fn max(v: &Value) -> i64 {
-        match v {
-            Value::Object(m) => m
-                .values()
-                .map(max)
-                .max()
-                .unwrap_or(-1)
-                .max(m.get("uid").and_then(Value::as_i64).unwrap_or(-1)),
-            Value::Array(a) => a.iter().map(max).max().unwrap_or(-1),
-            _ => -1,
-        }
-    }
-    let first = p.json["nextUid"].as_i64().unwrap_or(0).max(
-        p.native_root_values()
-            .map(max)
-            .max()
-            .unwrap_or(-1)
-            .checked_add(1)
-            .ok_or_else(|| invalid("UID overflow"))?,
-    );
+    let first = first_available_uid(p)?;
     let end = i64::try_from(count)
         .ok()
         .and_then(|count| first.checked_add(count))
@@ -297,24 +317,25 @@ fn unique_level(p: &Project, name: &str) -> Result<()> {
     Ok(())
 }
 pub(crate) fn visit_fields_mut(level: &mut Value, mut f: impl FnMut(&mut Value)) {
-    if let Some(fields) = level["fieldInstances"].as_array_mut() {
-        for field in fields {
-            f(field);
-        }
-    }
-    visit_entity_fields_mut(level, f);
+    visit_field_groups_mut(level, |fields| fields.iter_mut().for_each(&mut f));
 }
-fn visit_entity_fields_mut(level: &mut Value, mut f: impl FnMut(&mut Value)) {
-    if let Some(layers) = level["layerInstances"].as_array_mut() {
-        for layer in layers {
-            if let Some(entities) = layer["entityInstances"].as_array_mut() {
-                for entity in entities {
-                    if let Some(fields) = entity["fieldInstances"].as_array_mut() {
-                        for field in fields {
-                            f(field);
-                        }
-                    }
-                }
+
+pub(crate) fn visit_field_groups_mut(level: &mut Value, mut f: impl FnMut(&mut Vec<Value>)) {
+    if let Some(fields) = level["fieldInstances"].as_array_mut() {
+        f(fields);
+    }
+    visit_entity_field_groups_mut(level, f);
+}
+
+fn visit_entity_field_groups_mut(level: &mut Value, mut f: impl FnMut(&mut Vec<Value>)) {
+    for layer in level["layerInstances"].as_array_mut().into_iter().flatten() {
+        for entity in layer["entityInstances"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(fields) = entity["fieldInstances"].as_array_mut() {
+                f(fields);
             }
         }
     }
@@ -445,29 +466,73 @@ impl Project {
             .reuse_equal_documents(&self.external_levels);
         Ok((candidate, result))
     }
+    fn multiworlds_enabled(&self) -> Result<bool> {
+        let flags = self.json["flags"]
+            .as_array()
+            .ok_or_else(|| invalid("flags must be an array"))?;
+        Ok(flags.iter().any(|flag| flag == "MultiWorlds"))
+    }
+
     /// Enable original MultiWorlds serialization. Legacy keys move to world index zero.
     pub fn enable_multiworlds(&mut self) -> Result<bool> {
-        self.edit_document(|p|{
-        if p.json["flags"].as_array().is_some_and(|f|f.contains(&json!("MultiWorlds"))){return Ok(false);}
-        let mut world=json!({"iid":p.json["dummyWorldIid"],"identifier":"World_0","levels":p.json["levels"]});
-        move_world_caption(&mut p.json,&mut world);
-        if world["iid"].is_null(){world["iid"]=iid();p.json["dummyWorldIid"]=world["iid"].clone();}
-        for (field,default)in[("worldLayout",json!("Free")),("worldGridWidth",json!(256)),("worldGridHeight",json!(256)),("defaultLevelWidth",json!(256)),("defaultLevelHeight",json!(256))]{world[field]=p.json.get(field).filter(|v|!v.is_null()).cloned().unwrap_or(default);p.json[field]=Value::Null;}
-        p.json["levels"]=json!([]);
-        let worlds=p.json["worlds"].as_array_mut().ok_or_else(||invalid("worlds must be an array"))?;
-        let mut name="World_0".to_owned();let mut suffix=1;while worlds.iter().any(|w|w["identifier"]==name){name=format!("World_{suffix}");suffix+=1;}world["identifier"]=json!(name);worlds.insert(0,world);
-        let flags=p.json["flags"].as_array_mut().ok_or_else(||invalid("flags must be an array"))?;flags.push(json!("MultiWorlds"));p.refresh_derived_data()?;Ok(true)
-    })
+        if self.multiworlds_enabled()? {
+            return Ok(false);
+        }
+        self.edit_document(|p| {
+            p.move_root_to_world()?;
+            Ok(true)
+        })
     }
+
+    // The caller owns the transaction. Move the levels from that private copy
+    // instead of serializing all of their layer data into another JSON tree.
+    fn move_root_to_world(&mut self) -> Result<()> {
+        let mut world =
+            json!({"iid":self.json["dummyWorldIid"],"identifier":"World_0","levels":[]});
+        world["levels"] = std::mem::replace(&mut self.json["levels"], json!([]));
+        move_world_caption(&mut self.json, &mut world);
+        if world["iid"].is_null() {
+            world["iid"] = iid();
+            self.json["dummyWorldIid"] = world["iid"].clone();
+        }
+        for (field, default) in [
+            ("worldLayout", json!("Free")),
+            ("worldGridWidth", json!(256)),
+            ("worldGridHeight", json!(256)),
+            ("defaultLevelWidth", json!(256)),
+            ("defaultLevelHeight", json!(256)),
+        ] {
+            let value = self.json[field].take();
+            world[field] = if value.is_null() { default } else { value };
+        }
+        let worlds = self.json["worlds"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("worlds must be an array"))?;
+        let mut suffix = 0;
+        while worlds
+            .iter()
+            .any(|w| w["identifier"] == world["identifier"])
+        {
+            suffix += 1;
+            world["identifier"] = json!(format!("World_{suffix}"));
+        }
+        worlds.insert(0, world);
+        self.json["flags"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("flags must be an array"))?
+            .push(json!("MultiWorlds"));
+        self.refresh_derived_data()
+    }
+
     /// Move the only world back to the root, keeping its IID for references.
     pub fn disable_multiworlds(&mut self) -> Result<bool> {
+        if !self.multiworlds_enabled()? {
+            return Ok(false);
+        }
         self.edit_document(|p| {
             let flags = p.json["flags"]
                 .as_array_mut()
                 .ok_or_else(|| invalid("flags must be an array"))?;
-            if !flags.iter().any(|flag| flag == "MultiWorlds") {
-                return Ok(false);
-            }
             flags.retain(|flag| flag != "MultiWorlds");
             if p.json["levels"]
                 .as_array()
@@ -502,13 +567,27 @@ impl Project {
         })
     }
     pub fn add_world(&mut self, name: &str) -> Result<usize> {
-        self.edit_document(|p|{
-        if !valid_identifier(name){return Err(invalid("invalid world identifier"));}
-        p.enable_multiworlds()?;
-        let worlds=p.json["worlds"].as_array_mut().ok_or_else(||invalid("worlds must be an array"))?;
-        if worlds.iter().any(|w|w["identifier"]==name){return Err(invalid("world identifier already exists"));}
-        let index=worlds.len();worlds.push(json!({"iid":iid(),"identifier":name,"levels":[],"defaultLevelWidth":256,"defaultLevelHeight":256,"worldGridWidth":256,"worldGridHeight":256,"worldLayout":"Free"}));Ok(index)
-    })
+        if !valid_identifier(name) {
+            return Err(invalid("invalid world identifier"));
+        }
+        self.edit_document(|p| {
+            if !p.multiworlds_enabled()? {
+                p.move_root_to_world()?;
+            }
+            let worlds = p.json["worlds"]
+                .as_array_mut()
+                .ok_or_else(|| invalid("worlds must be an array"))?;
+            if worlds.iter().any(|w| w["identifier"] == name) {
+                return Err(invalid("world identifier already exists"));
+            }
+            let index = worlds.len();
+            worlds.push(json!({
+                "iid":iid(), "identifier":name, "levels":[],
+                "defaultLevelWidth":256, "defaultLevelHeight":256,
+                "worldGridWidth":256, "worldGridHeight":256, "worldLayout":"Free"
+            }));
+            Ok(index)
+        })
     }
     pub fn remove_world(&mut self, index: usize) -> Result<()> {
         self.edit_document(|p| {
@@ -516,8 +595,10 @@ impl Project {
                 .as_array()
                 .ok_or_else(|| invalid("levels missing"))?
                 .len();
+            // All these levels leave together. Rebuild links and neighbours
+            // once, after the remaining worlds have their final indices.
             for level in (0..count).rev() {
-                p.remove_level(LevelKey {
+                p.detach_level(LevelKey {
                     world: Some(index),
                     level,
                 })?;
@@ -529,6 +610,35 @@ impl Project {
             p.refresh_derived_data()
         })
     }
+    fn new_level_layer(&self, def: &Value, uid: i64, [width, height]: [i32; 2]) -> Result<Value> {
+        let grid = def["gridSize"]
+            .as_i64()
+            .filter(|&g| g > 0)
+            .ok_or_else(|| invalid("invalid layer grid"))?;
+        let columns = layer_cell_extent(i64::from(width), 0, grid);
+        let rows = layer_cell_extent(i64::from(height), 0, grid);
+        let count = columns
+            .checked_mul(rows)
+            .filter(|&n| n <= MAX_LAYER_CELLS)
+            .ok_or_else(|| invalid("level IntGrid allocation too large"))?;
+        let tileset = self.tileset(def["tilesetDefUid"].as_i64().unwrap_or(-1));
+        let mut layer = json!({
+            "__identifier":def["identifier"], "__type":def["type"], "__gridSize":grid,
+            "__cWid":columns, "__cHei":rows, "__opacity":def["displayOpacity"],
+            "__pxTotalOffsetX":def["pxOffsetX"].as_i64().unwrap_or(0),
+            "__pxTotalOffsetY":def["pxOffsetY"].as_i64().unwrap_or(0),
+            "__tilesetDefUid":def["tilesetDefUid"], "__tilesetRelPath":tileset.map(|t| &t["relPath"]),
+            "iid":iid(), "levelId":uid, "layerDefUid":def["uid"],
+            "pxOffsetX":0, "pxOffsetY":0, "visible":true, "optionalRules":[],
+            "intGridCsv":[], "autoLayerTiles":[], "seed":0, "overrideTilesetUid":null,
+            "gridTiles":[], "entityInstances":[]
+        });
+        if def["type"] == "IntGrid" {
+            layer["intGridCsv"] = empty_int_grid(count as usize)?;
+        }
+        Ok(layer)
+    }
+
     pub fn add_level(
         &mut self,
         world: Option<usize>,
@@ -536,18 +646,51 @@ impl Project {
         width: i32,
         height: i32,
     ) -> Result<LevelKey> {
-        self.edit_document(|p|{
- unique_level(p,name)?;if width<=0||height<=0{return Err(invalid("level dimensions must be positive"));}container(p,world)?;let uid=alloc_uid(p)?;
- let mut level:Value=serde_json::from_str::<Value>(include_str!("empty.ldtk")).expect("template")["levels"][0].clone();level["identifier"]=json!(name);level["useAutoIdentifier"]=json!(false);level["iid"]=iid();level["uid"]=json!(uid);level["pxWid"]=json!(width);level["pxHei"]=json!(height);level["__bgColor"]=p.json["defaultLevelBgColor"].clone();
- let defs=p.json["defs"]["layers"].as_array().cloned().unwrap_or_default();let mut layers=vec![];for d in defs{let g=d["gridSize"].as_i64().filter(|v|*v>0).ok_or_else(||invalid("invalid layer grid"))?;let cw=(i64::from(width)+g-1)/g;let ch=(i64::from(height)+g-1)/g;let count=cw.checked_mul(ch).filter(|n|*n<=MAX_LAYER_CELLS).ok_or_else(||invalid("level IntGrid allocation too large"))?;let ts=p.tileset(d["tilesetDefUid"].as_i64().unwrap_or(-1));layers.push(json!({"__identifier":d["identifier"],"__type":d["type"],"__gridSize":g,"__cWid":cw,"__cHei":ch,"__opacity":d["displayOpacity"],"__pxTotalOffsetX":d["pxOffsetX"].as_i64().unwrap_or(0),"__pxTotalOffsetY":d["pxOffsetY"].as_i64().unwrap_or(0),"__tilesetDefUid":d["tilesetDefUid"],"__tilesetRelPath":ts.map(|v|v["relPath"].clone()),"iid":iid(),"levelId":uid,"layerDefUid":d["uid"],"pxOffsetX":0,"pxOffsetY":0,"visible":true,"optionalRules":[],"intGridCsv":if d["type"]=="IntGrid"{vec![json!(0);count as usize]}else{vec![]},"autoLayerTiles":[],"seed":0,"overrideTilesetUid":null,"gridTiles":[],"entityInstances":[]}));}
- for layer in &layers { if layer["__type"] == "IntGrid" { let iid = layer["iid"].as_str().expect("new layer IID"); p.grid_presence.insert(iid.into(), GridPresence::empty()); } }
- level["layerInstances"]=json!(layers);let fields=p.json["defs"]["levelFields"].as_array().cloned().unwrap_or_default();level["fieldInstances"]=json!(fields.iter().map(|d|p.make_field_instance(d)).collect::<Result<Vec<_>>>()?);
- let levels=levels_mut(p,world)?;let key=LevelKey{world,level:levels.len()};levels.push(level);
- tidy_gridvania_defaults(world_mut(p, world)?);
- p.refresh_placed_level(key)?;
- p.rebuild_auto_layers(key)?;
- Ok(key)
- })
+        self.edit_document(|p| {
+            unique_level(p, name)?;
+            if width <= 0 || height <= 0 {
+                return Err(invalid("level dimensions must be positive"));
+            }
+            container(p, world)?;
+            let uid = alloc_uid(p)?;
+            let mut level = crate::project::project_template()["levels"][0].clone();
+            level["identifier"] = json!(name);
+            level["useAutoIdentifier"] = json!(false);
+            level["iid"] = iid();
+            level["uid"] = json!(uid);
+            level["pxWid"] = json!(width);
+            level["pxHei"] = json!(height);
+            level["__bgColor"] = p.json["defaultLevelBgColor"].clone();
+
+            let defs = &p.json["defs"];
+            let mut layers = Vec::new();
+            for def in defs["layers"].as_array().into_iter().flatten() {
+                let layer = p.new_level_layer(def, uid, [width, height])?;
+                if layer["__type"] == "IntGrid" {
+                    let id = layer["iid"].as_str().expect("new layer IID");
+                    p.grid_presence.insert(id.into(), GridPresence::empty());
+                }
+                layers.push(layer);
+            }
+            level["layerInstances"] = Value::Array(layers);
+            level["fieldInstances"] = defs["levelFields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|d| p.make_field_instance(d))
+                .collect::<Result<Value>>()?;
+
+            let levels = levels_mut(p, world)?;
+            let key = LevelKey {
+                world,
+                level: levels.len(),
+            };
+            levels.push(level);
+            tidy_gridvania_defaults(world_mut(p, world)?);
+            p.refresh_placed_level(key)?;
+            p.rebuild_auto_layers(key)?;
+            Ok(key)
+        })
     }
     // All incoming references still target the same IIDs. Only the placed
     // document needs field resolution. Names, neighbours and TOC are global.
@@ -608,7 +751,11 @@ impl Project {
             let mut remaps = BTreeMap::new();
             p.assign_copy_ids(&mut copy, uid, &mut remaps)?;
             // A level duplicate retargets entity fields. Its level fields keep their links.
-            visit_entity_fields_mut(&mut copy, |field| remap_field_refs(field, &remaps, true));
+            visit_entity_field_groups_mut(&mut copy, |fields| {
+                for field in fields {
+                    remap_field_refs(field, &remaps, true);
+                }
+            });
             let new = LevelKey {
                 world: key.world,
                 level: key.level + 1,
@@ -621,24 +768,29 @@ impl Project {
     }
     pub fn remove_level(&mut self, key: LevelKey) -> Result<()> {
         self.edit_document(|p| {
-            let level = p
-                .level_summary(key)
-                .ok_or_else(|| invalid("level not loaded"))?;
-            let layer_iids: Vec<_> = level["layerInstances"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|layer| layer["iid"].as_str().map(str::to_owned))
-                .collect();
-            for iid in layer_iids {
-                p.grid_presence.remove(&iid);
-            }
-            let level = levels_mut(p, key.world)?.remove(key.level);
-            if let Some(path) = level["externalRelPath"].as_str() {
-                p.external_levels.discard(path);
-            }
+            p.detach_level(key)?;
             p.refresh_after_removal(None)
         })
+    }
+
+    fn detach_level(&mut self, key: LevelKey) -> Result<()> {
+        let level = self
+            .level_summary(key)
+            .ok_or_else(|| invalid("level not loaded"))?;
+        let layer_iids: Vec<_> = level["layerInstances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|layer| layer["iid"].as_str().map(str::to_owned))
+            .collect();
+        for iid in layer_iids {
+            self.grid_presence.remove(&iid);
+        }
+        let level = levels_mut(self, key.world)?.remove(key.level);
+        if let Some(path) = level["externalRelPath"].as_str() {
+            self.external_levels.discard(path);
+        }
+        Ok(())
     }
     pub fn move_level(&mut self, key: LevelKey, x: i32, y: i32, depth: i32) -> Result<()> {
         self.edit_document(|p| {
@@ -1402,13 +1554,19 @@ impl Project {
             }),
         }
         crate::field_edit::refresh_field_values(self, &refs, &keys)?;
-        let defs = &self.json["defs"];
+        let identifier_style = self.json["identifierStyle"]
+            .as_str()
+            .unwrap_or("Capitalize")
+            .to_owned();
+        let default_bg = self.json["defaultLevelBgColor"]
+            .as_str()
+            .or_else(|| self.json["bgColor"].as_str())
+            .map(str::to_owned);
+        let (defs, mut levels) = self.definitions_and_summaries_mut();
         let index_definitions = |kind| {
             let mut index = HashMap::new();
             for definition in defs[kind].as_array().into_iter().flatten() {
-                index
-                    .entry(definition["uid"].clone())
-                    .or_insert_with(|| definition.clone());
+                index.entry(&definition["uid"]).or_insert(definition);
             }
             index
         };
@@ -1418,27 +1576,15 @@ impl Project {
         for tileset in defs["tilesets"].as_array().into_iter().flatten() {
             tileset_paths
                 .entry(tileset["uid"].as_i64())
-                .or_insert_with(|| tileset["relPath"].clone());
+                .or_insert(&tileset["relPath"]);
         }
-        let enum_defs = self
-            .definition_name_scope("enums")
-            .cloned()
-            .collect::<Vec<_>>();
-        let identifier_style = self.json["identifierStyle"]
-            .as_str()
-            .unwrap_or("Capitalize")
-            .to_owned();
-        let default_bg = self.json["defaultLevelBgColor"]
-            .as_str()
-            .or_else(|| self.json["bgColor"].as_str())
-            .map(str::to_owned);
+        let enums = crate::FieldEnumLookup::from_defs(defs, &identifier_style);
         for key in &keys {
-            let world = container(self, key.world)?;
-            let free = world["worldLayout"]
-                .as_str()
+            let free = levels
+                .layout(key.world)
                 .is_none_or(|l| l == "Free" || l == "GridVania");
-            let level = self
-                .level_summary_mut(*key)
+            let level = levels
+                .get_mut(*key)
                 .ok_or_else(|| invalid("level not found"))?;
             if let Some(bg) = level["bgColor"].as_str().or(default_bg.as_deref()) {
                 level["__bgColor"] = json!(bg);
@@ -1464,8 +1610,11 @@ impl Project {
                             .as_i64()
                             .or_else(|| d["tilesetDefUid"].as_i64());
                         layer["__tilesetDefUid"] = json!(ts_uid);
-                        layer["__tilesetRelPath"] =
-                            tileset_paths.get(&ts_uid).cloned().unwrap_or(Value::Null);
+                        layer["__tilesetRelPath"] = tileset_paths
+                            .get(&ts_uid)
+                            .copied()
+                            .cloned()
+                            .unwrap_or(Value::Null);
                     }
                     layer["levelId"] = uid.clone();
                     let g = layer["__gridSize"].as_i64().unwrap_or(1).max(1);
@@ -1478,8 +1627,7 @@ impl Project {
                                 e["__smartColor"] = smart_color(
                                     d["fieldDefs"].as_array(),
                                     e["fieldInstances"].as_array(),
-                                    &enum_defs,
-                                    &identifier_style,
+                                    &enums,
                                 )
                                 .unwrap_or_else(|| d["color"].clone());
                                 e["__tile"] = e["fieldInstances"]
@@ -1511,11 +1659,6 @@ impl Project {
                     }
                 }
             }
-        }
-        for key in &keys {
-            let level = self
-                .level_summary_mut(*key)
-                .ok_or_else(|| invalid("level not found"))?;
             visit_fields_mut(level, |f| refresh_refs(f, &refs));
         }
         self.refresh_table_of_contents()?;
@@ -2218,8 +2361,7 @@ impl Project {
 fn smart_color(
     defs: Option<&Vec<Value>>,
     fields: Option<&Vec<Value>>,
-    enums: &[Value],
-    identifier_style: &str,
+    enums: &crate::FieldEnumLookup<'_>,
 ) -> Option<Value> {
     for d in defs? {
         if d["useForSmartColor"] != true {
@@ -2240,26 +2382,12 @@ fn smart_color(
                 return Some(v.clone());
             }
             if let Some((_, name)) = kind.trim_end_matches('>').split_once('.')
-                && let Some(color) = enums
-                    .iter()
-                    .find(|e| e["identifier"] == name)
-                    .and_then(|e| {
-                        let value = if e["externalRelPath"].is_string() {
-                            v.clone()
-                        } else {
-                            v.as_str()
-                                .map(|s| json!(crate::naming::cleanup(s, identifier_style)))
-                                .unwrap_or(v.clone())
-                        };
-                        e["values"].as_array()?.iter().find(|ev| ev["id"] == value)
-                    })
-                    .map(|ev| ev["color"].clone())
-                    .filter(|v| !v.is_null())
+                && let Some(color) = enums.entity_color(name, v)
             {
                 if let Some(c) = color.as_i64() {
                     return Some(json!(format!("#{:06X}", c & 0xFFFFFF)));
                 }
-                return Some(color);
+                return Some(color.clone());
             }
         }
     }

@@ -339,6 +339,114 @@ fn benchmark_large_point_selection_edit() {
 }
 
 #[test]
+fn deleting_interleaved_points_keeps_each_path_order_and_rolls_back_missing_fields() {
+    let mut project = Project::new();
+    project.add_layer("Actors", "Entities", 16).unwrap();
+    let def = project.add_entity_def("Actor", 16, 16).unwrap();
+    let uid = project
+        .add_field_definition(Some(def), "Path", "Point", true)
+        .unwrap();
+    for i in 0..2 {
+        project.add_entity(K, 0, def, 8 + i * 16, 8).unwrap();
+        let iid = project.layer(K, 0).unwrap()["entityInstances"][i as usize]["iid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = (0..5)
+            .map(|y| json!({"cx": if y%2==0 {3} else {5+i}, "cy": y}))
+            .collect();
+        project
+            .set_field_value(K, Some(&iid), uid, Value::Array(path))
+            .unwrap();
+    }
+    project.set_external_levels(true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("points.ldtk");
+    project.save(&path).unwrap();
+    let mut project = Project::load(&path).unwrap();
+    assert!(project.level_revision(K).is_some());
+    let mut selection = project
+        .copy_selection_group(K, &[0], [48, 0, 16, 80])
+        .unwrap();
+    let points = selection["layers"][0]["points"].as_array_mut().unwrap();
+    points.sort_by_key(|p| p["arrayIndex"].as_u64());
+    assert_eq!(points.len(), 6);
+    let before = project.level(K).unwrap().clone();
+    let mut stale = selection.clone();
+    stale["layers"][0]["points"][1]["fieldDefUid"] = json!(-1);
+    // Delete refreshes the selection first, so a stale point is dropped.
+    let mut refreshed = project.clone();
+    assert_eq!(refreshed.delete_selection_group(K, &stale).unwrap(), 5);
+    assert_eq!(
+        refreshed.layer(K, 0).unwrap()["entityInstances"][1]["fieldInstances"][0]["__value"][0],
+        json!({"cx":3,"cy":0})
+    );
+    // Pasting the stale clipboard must roll back the other insertions.
+    assert!(
+        project
+            .paste_selection_group(K, &stale, [64, 0], false, false, false)
+            .is_err()
+    );
+    assert_eq!(*project.level(K).unwrap(), before);
+    assert_eq!(project.delete_selection_group(K, &selection).unwrap(), 6);
+    for i in 0..2 {
+        let field = &project.layer(K, 0).unwrap()["entityInstances"][i]["fieldInstances"][0];
+        assert_eq!(
+            field["__value"],
+            json!([{"cx":5+i,"cy":1},{"cx":5+i,"cy":3}])
+        );
+        assert_eq!(field["realEditorValues"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+#[ignore = "manual long path prefix deletion benchmark"]
+fn benchmark_partial_path_delete() {
+    use std::time::{Duration, Instant};
+    let mut project = Project::new();
+    project.add_layer("Actors", "Entities", 16).unwrap();
+    let def = project.add_entity_def("Actor", 16, 16).unwrap();
+    let uid = project
+        .add_field_definition(Some(def), "Path", "Point", true)
+        .unwrap();
+    project.add_entity(K, 0, def, 8, 8).unwrap();
+    let iid = project.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for half in [1024, 8192] {
+        let points = (0..2 * half)
+            .map(|i| json!({"cx":if i < half { 3 } else { 4 }, "cy":i%4}))
+            .collect();
+        project
+            .set_field_value(K, Some(&iid), uid, Value::Array(points))
+            .unwrap();
+        let selection = project
+            .copy_selection_group(K, &[0], [48, 0, 16, 64])
+            .unwrap();
+        assert_eq!(selection["elementCount"], half);
+        let mut times = [Duration::ZERO; 5];
+        for time in &mut times {
+            let mut edited = project.clone();
+            let start = Instant::now();
+            assert_eq!(edited.delete_selection_group(K, &selection).unwrap(), half);
+            *time = start.elapsed();
+            let kept =
+                edited.layer(K, 0).unwrap()["entityInstances"][0]["fieldInstances"][0]["__value"]
+                    .as_array()
+                    .unwrap();
+            assert_eq!(kept.len(), half);
+            for (i, point) in kept.iter().enumerate() {
+                assert_eq!(point["cx"], 4);
+                assert_eq!(point["cy"], i % 4);
+            }
+        }
+        times.sort_unstable();
+        eprintln!("Delete first {half} points: median {:?}", times[2]);
+    }
+}
+
+#[test]
 #[ignore = "manual entity and point clipboard capture performance comparison"]
 fn benchmark_large_entity_selection_capture() {
     use std::time::{Duration, Instant};
@@ -1036,6 +1144,35 @@ fn project_with_two_path_points() -> Project {
     p.set_field_value(K, Some(&id), f, json!([{"cx":0,"cy":0},{"cx":1,"cy":0}]))
         .unwrap();
     p
+}
+
+#[test]
+fn copied_owner_and_points_keep_extra_metadata_through_another_move() {
+    let mut project = project_with_two_path_points();
+    project.layer_mut(K, 0).unwrap()["entityInstances"][0]["custom"] = json!({"label":"矿工"});
+    let mut group = project
+        .copy_selection_group(K, &[0], [0, 0, 160, 160])
+        .unwrap();
+    group["layers"][0]["points"][1]["extension"] = json!({"keep":true});
+    let pasted = project
+        .paste_selection_group_with_result(K, &group, [16, 0], false, false, false)
+        .unwrap();
+    let moved = project
+        .move_selection_group_with_result(K, &pasted, [16, 0], false, false)
+        .unwrap();
+    let original = &group["layers"][0]["clipboard"]["entityInstances"][0];
+    assert_eq!(original["px"], json!([128, 128]));
+    for (result, x) in [(&pasted, 2), (&moved, 3)] {
+        let layer = &result["layers"][0];
+        let owner = &layer["clipboard"]["entityInstances"][0];
+        assert_ne!(owner["iid"], original["iid"]);
+        assert_eq!(owner["custom"], json!({"label":"矿工"}));
+        let point = &layer["points"][1];
+        assert_eq!(point["entityIid"], owner["iid"]);
+        assert_eq!(point["extension"], json!({"keep":true}));
+        assert_eq!(point["value"], json!({"cx":x,"cy":0}));
+        assert_eq!(owner["fieldInstances"][0]["__value"][1], point["value"]);
+    }
 }
 
 #[test]

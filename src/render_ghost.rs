@@ -1,31 +1,133 @@
 use super::*;
+use std::{cell::OnceCell, collections::HashMap};
 
-pub(super) fn point_origin(entity: &Value, def: &Value, grid: f32) -> [f32; 2] {
-    let pivot = pair(&entity["px"], [0.; 2]);
-    let bounds = entities::entity_bounds(entity, def);
-    std::array::from_fn(|axis| {
-        let (resizable, pivot_key, center) = if axis == 0 {
-            ("resizableX", "pivotX", bounds.center().x)
-        } else {
-            ("resizableY", "pivotY", bounds.center().y)
-        };
-        if def[resizable] == true {
-            center
-        } else {
-            ((pivot[axis]
-                - if number(def, pivot_key, 0.) == 1. {
-                    1.
-                } else {
-                    0.
-                })
-                / grid)
-                .trunc()
-                * grid
-                + grid * 0.5
-        }
-    })
+fn array_index(point: &Value) -> usize {
+    point["arrayIndex"].as_u64().unwrap_or(0) as usize
 }
-impl Scene<'_> {
+
+#[derive(Default)]
+struct PointOwner<'a> {
+    source: Option<&'a Value>,
+    moved: Option<Value>,
+    points: Vec<&'a Value>,
+    selected: OnceCell<HashSet<(&'a Value, usize)>>,
+}
+
+impl PointOwner<'_> {
+    fn contains(&self, field_uid: &Value, index: usize) -> bool {
+        if let [p] = self.points.as_slice() {
+            return &p["fieldDefUid"] == field_uid && array_index(p) == index;
+        }
+        self.selected
+            .get_or_init(|| {
+                self.points
+                    .iter()
+                    .map(|p| (&p["fieldDefUid"], array_index(p)))
+                    .collect()
+            })
+            .contains(&(field_uid, index))
+    }
+}
+
+/// Keep draw order separate from owner lookup. Interleaved paths can overlap,
+/// and a clipboard may contain points without their owning entities.
+pub(super) struct GhostPoints<'a> {
+    points: &'a [Value],
+    owners: HashMap<&'a Value, PointOwner<'a>>,
+}
+
+impl<'a> GhostPoints<'a> {
+    pub(super) fn new(layer: &'a Value, points: &'a [Value]) -> Self {
+        let mut owners = HashMap::<_, PointOwner>::new();
+        for p in points {
+            owners.entry(&p["entityIid"]).or_default().points.push(p);
+        }
+        let mut missing = owners.len();
+        let entities = values(&layer["entityInstances"]);
+        if missing == 1 {
+            let (iid, owner) = owners.iter_mut().next().unwrap();
+            owner.source = entities.iter().find(|entity| entity["iid"] == **iid);
+        } else if missing > 1 {
+            for entity in entities {
+                if let Some(owner) = owners.get_mut(&entity["iid"])
+                    && owner.source.is_none()
+                {
+                    owner.source = Some(entity);
+                    missing -= 1;
+                    if missing == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        Self { points, owners }
+    }
+
+    pub(super) fn remap_entity(&self, entity: &mut Value, remap: impl Fn(&Value) -> Value) {
+        let Some(owner) = self.owners.get(&entity["iid"]) else {
+            return;
+        };
+        let Some(fields) = entity
+            .get_mut("fieldInstances")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        for point in &owner.points {
+            let Some(field) = fields
+                .iter_mut()
+                .find(|f| f["defUid"] == point["fieldDefUid"])
+            else {
+                continue;
+            };
+            if field["__type"] == "Array<Point>" {
+                if let Some(value) = field["__value"].get_mut(array_index(point)) {
+                    *value = remap(&point["value"]);
+                }
+            } else {
+                field["__value"] = remap(&point["value"]);
+            }
+        }
+    }
+
+    pub(super) fn remember_moved(&mut self, entity: Value) {
+        if !self.points.is_empty()
+            && entity["iid"].is_string()
+            && let Some(owner) = self.owners.get_mut(&entity["iid"])
+        {
+            owner.moved = Some(entity);
+        }
+    }
+
+    pub(super) fn draw(
+        &self,
+        scene: &Scene<'_, '_>,
+        painter: &Painter,
+        transform: Transform,
+        grid: f32,
+        mode: GhostMode,
+        remap: impl Fn(&Value) -> Value,
+    ) {
+        for point in self.points {
+            let owner = &self.owners[&point["entityIid"]];
+            let Some(entity) = owner.source else { continue };
+            let Some(def) = scene.scene_index.definition(entity) else {
+                continue;
+            };
+            let Some(field) = values(&def["fieldDefs"])
+                .iter()
+                .find(|f| f["uid"] == point["fieldDefUid"])
+            else {
+                continue;
+            };
+            scene.ghost_point(
+                painter, entity, def, field, point, owner, transform, grid, mode, &remap,
+            );
+        }
+    }
+}
+
+impl Scene<'_, '_> {
     pub(super) fn hovered_entity_cursor(
         &mut self,
         painter: &Painter,
@@ -33,10 +135,7 @@ impl Scene<'_> {
         transform: Transform,
         ui_scale: f32,
     ) {
-        let Some(def) = values(&self.project.json["defs"]["entities"])
-            .iter()
-            .find(|def| def["uid"] == entity["defUid"])
-        else {
+        let Some(def) = self.scene_index.definition(entity) else {
             return;
         };
         let bounds = entities::entity_bounds(entity, def);
@@ -185,7 +284,7 @@ impl Scene<'_> {
         transform: Transform,
         grid: f32,
     ) {
-        let origin = self.point(origin_transform.point(point_origin(entity, def, grid)));
+        let origin = self.point(origin_transform.point(entities::point_origin(entity, def, grid)));
         let color = lighten(self.smart_color(entity, def), 0.5);
         for field in values(&def["fieldDefs"]) {
             let mode = text(field, "editorDisplayMode", "");
@@ -194,12 +293,13 @@ impl Scene<'_> {
             }
             let value = fields::field_value(entity, field);
             let items = if field["isArray"] == true {
-                values(&value).iter().collect::<Vec<_>>()
+                values(&value)
             } else {
-                vec![value.as_ref()]
+                std::slice::from_ref(value.as_ref())
             };
-            for (index, point) in items.into_iter().enumerate() {
-                if point.is_null() || (index > 0 && mode == "PointPath") {
+            let count = if mode == "PointPath" { 1 } else { items.len() };
+            for point in items.iter().take(count) {
+                if point.is_null() {
                     continue;
                 }
                 let target = self.point(transform.point([
@@ -211,15 +311,14 @@ impl Scene<'_> {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn ghost_point(
+    fn ghost_point(
         &self,
         painter: &Painter,
         entity: &Value,
         entity_def: &Value,
         field: &Value,
         point: &Value,
-        entry: &Value,
-        moved_owner: Option<&Value>,
+        owner: &PointOwner<'_>,
         transform: Transform,
         grid: f32,
         mode: GhostMode,
@@ -242,14 +341,14 @@ impl Scene<'_> {
         }
         let bright = lighten(color, 0.5);
         let stroke = Stroke::new(self.view.zoom, bright);
-        let index = point["arrayIndex"].as_u64().unwrap_or(0) as usize;
+        let index = array_index(point);
         let display = text(field, "editorDisplayMode", "");
         if display == "PointStar" || index == 0 {
-            let owner = moved_owner.unwrap_or(entity);
+            let owner = owner.moved.as_ref().unwrap_or(entity);
             painter.line_segment(
                 [
                     target,
-                    self.point(transform.point(point_origin(owner, entity_def, grid))),
+                    self.point(transform.point(entities::point_origin(owner, entity_def, grid))),
                 ],
                 stroke,
             );
@@ -264,11 +363,7 @@ impl Scene<'_> {
                 let Some(neighbor) = items.get(adjacent).filter(|v| !v.is_null()) else {
                     continue;
                 };
-                let selected = values(&entry["points"]).iter().any(|p| {
-                    p["entityIid"] == entity["iid"]
-                        && p["fieldDefUid"] == field["uid"]
-                        && p["arrayIndex"].as_u64().unwrap_or(0) as usize == adjacent
-                });
+                let selected = owner.contains(&field["uid"], adjacent);
                 let mut end = if selected {
                     position(&remap(neighbor))
                 } else {
@@ -282,5 +377,51 @@ impl Scene<'_> {
                 painter.line_segment([target, end], stroke);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn interleaved_points_stay_with_their_owner_field_and_array_slot() {
+        let layer = json!({"entityInstances":[
+            {"iid":"a","fieldInstances":[
+                {"defUid":1,"__type":"Array<Point>","__value":[null,null]},
+                {"defUid":2,"__type":"Point","__value":null}
+            ]},
+            {"iid":"b"},
+            {"iid":"a","duplicate":true}
+        ]});
+        let points = json!([
+            {"entityIid":"a","fieldDefUid":1,"arrayIndex":1,"value":{"cx":1}},
+            {"entityIid":"b","fieldDefUid":1,"arrayIndex":0,"value":{"cx":2}},
+            {"entityIid":"a","fieldDefUid":2,"value":{"cx":3}},
+            {"entityIid":"absent","fieldDefUid":1,"value":{"cx":4}},
+            {"entityIid":"a","fieldDefUid":1,"arrayIndex":1,"value":{"cx":5}}
+        ]);
+        let mut selection = GhostPoints::new(&layer, values(&points));
+        let a = &selection.owners[&json!("a")];
+        assert_eq!(a.source, Some(&layer["entityInstances"][0]));
+        assert!(a.contains(&json!(1), 1) && a.contains(&json!(2), 0));
+        assert!(!a.contains(&json!(1), 0));
+        assert!(selection.owners[&json!("b")].contains(&json!(1), 0));
+        assert!(selection.owners[&json!("absent")].source.is_none());
+        let mut moved = a.source.unwrap().clone();
+        selection.remap_entity(&mut moved, |p| json!({"cx": p["cx"].as_i64().unwrap()+1}));
+        assert_eq!(
+            moved["fieldInstances"][0]["__value"],
+            json!([null,{"cx":6}])
+        );
+        assert_eq!(moved["fieldInstances"][1]["__value"], json!({"cx":4}));
+        selection.remember_moved(moved);
+        assert!(selection.owners[&json!("a")].moved.is_some());
+        assert!(selection.owners[&json!("b")].moved.is_none());
+        assert_eq!(
+            layer["entityInstances"][0]["fieldInstances"][0]["__value"],
+            json!([null, null])
+        );
     }
 }

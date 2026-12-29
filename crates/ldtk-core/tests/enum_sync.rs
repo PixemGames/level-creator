@@ -377,6 +377,84 @@ fn external_enum_resolutions_propagate_biomes_tile_tags_and_canonical_null_wrapp
     assert_eq!(p.json["defs"]["tilesets"][0]["enumTags"], json!([]));
 }
 #[test]
+fn batched_value_changes_preserve_confirmation_wrappers_and_tag_merge_order() {
+    use std::collections::BTreeMap;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("biomes.json");
+    let mut p = Project::new();
+    p.path = Some(dir.path().join("project.ldtk"));
+    fs::write(&file, r#"{"Biome":["Sand","Rock","Grass","Dry"]}"#).unwrap();
+    p.sync_external_enums(&file).unwrap();
+    let uid = p.json["defs"]["externalEnums"][0]["uid"].clone();
+    let field = p
+        .add_field_definition(None, "Terrain", "ExternEnum.Biome", true)
+        .unwrap();
+    let key = ldtk_core::LevelKey::default();
+    p.set_field_value(key, None, field, json!(["Dry", "Rock", "Sand", "Grass"]))
+        .unwrap();
+    p.set_external_levels(true).unwrap();
+    let path = dir.path().join("project.ldtk");
+    p.save(&path).unwrap();
+    let mut p = Project::load(&path).unwrap();
+    assert!(p.level_revision(key).is_some());
+    p.json["defs"]["tilesets"] = json!([{"uid":99,"tagsSourceEnumUid":uid,"enumTags":[
+        {"enumValueId":"Dry","tileIds":[5]},
+        {"enumValueId":"Rock","tileIds":[1,2],"extra":"keep"},
+        {"enumValueId":"Grass","tileIds":[2,3]},
+        {"enumValueId":"Sand","tileIds":[3,4]}
+    ]}]);
+    fs::write(&file, r#"{"Biome":["Grass"]}"#).unwrap();
+    let renames = BTreeMap::from([
+        ("Biome.Sand".into(), "Grass".into()),
+        ("Biome.Rock".into(), "Grass".into()),
+    ]);
+    let before = p.json.clone();
+    let original = p.level(key).unwrap().clone();
+    let preview = p.apply_external_enum_sync(&file, &renames, false).unwrap();
+    assert!(preview.requires_confirmation && !preview.applied);
+    assert_eq!(preview.removed, ["Biome.Sand", "Biome.Rock", "Biome.Dry"]);
+    assert_eq!(p.json, before);
+    assert_eq!(p.level(key), Some(&original));
+    let report = p.apply_external_enum_sync(&file, &renames, true).unwrap();
+    assert!(report.applied);
+    assert_eq!(report.removed, preview.removed);
+    let wrappers = &p.level(key).unwrap()["fieldInstances"][0]["realEditorValues"];
+    assert!(wrappers[0].is_null());
+    for i in 1..4 {
+        assert_eq!(wrappers[i]["params"][0], "Grass");
+    }
+    assert_eq!(
+        p.json["defs"]["tilesets"][0]["enumTags"],
+        json!([{"enumValueId":"Grass","tileIds":[1,2,3,4],"extra":"keep"}])
+    );
+}
+
+#[test]
+fn invalid_tile_list_cancels_external_enum_merge_without_partial_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("states.json");
+    let mut p = Project::new();
+    p.path = Some(dir.path().join("game.ldtk"));
+    fs::write(&file, r#"{"State":["Idle","Run"]}"#).unwrap();
+    p.sync_external_enums(&file).unwrap();
+    let uid = p.json["defs"]["externalEnums"][0]["uid"].clone();
+    fs::write(&file, r#"{"State":["Idle"]}"#).unwrap();
+    let renames = std::collections::BTreeMap::from([("State.Run".into(), "Idle".into())]);
+    for tags in [
+        json!([{"enumValueId":"Idle","tileIds":null}, {"enumValueId":"Run","tileIds":[1]}]),
+        json!(["bad tag", {"tileIds":[1]}]),
+    ] {
+        p.json["defs"]["tilesets"] = json!([{"uid":12,"tagsSourceEnumUid":uid,"enumTags":tags}]);
+        let before = p.json.clone();
+        let error = p
+            .apply_external_enum_sync(&file, &renames, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("tileIds"));
+        assert_eq!(p.json, before);
+    }
+}
+
+#[test]
 fn removing_external_source_drops_all_its_enums_and_dependent_fields_only() {
     let t = tempfile::tempdir().unwrap();
     let path = t.path().join("states.json");

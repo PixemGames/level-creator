@@ -301,7 +301,7 @@ impl Default for Project {
     }
 }
 
-fn project_template() -> &'static Value {
+pub(crate) fn project_template() -> &'static Value {
     static TEMPLATE: LazyLock<Value> = LazyLock::new(|| {
         serde_json::from_str(include_str!("empty.ldtk")).expect("bundled project template")
     });

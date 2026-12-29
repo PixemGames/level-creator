@@ -6,8 +6,7 @@ use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke, Vec2, vec2};
 use ldtk_core::{LevelKey, Project};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 fn text_width(ctx: &egui::Context, level: bool) -> f32 {
     // Heaps Text.maxWidth is in font pixels; the field root cancels DPI.
@@ -15,10 +14,14 @@ fn text_width(ctx: &egui::Context, level: bool) -> f32 {
 }
 
 pub(super) fn field_value<'a>(owner: &'a Value, def: &Value) -> Cow<'a, Value> {
-    if let Some(field) = values(&owner["fieldInstances"])
+    let field = values(&owner["fieldInstances"])
         .iter()
-        .find(|f| f["defUid"] == def["uid"])
-    {
+        .find(|f| f["defUid"] == def["uid"]);
+    resolved_value(field, def)
+}
+
+fn resolved_value<'a>(field: Option<&'a Value>, def: &Value) -> Cow<'a, Value> {
+    if let Some(field) = field {
         return Cow::Borrowed(&field["__value"]);
     }
     if def["isArray"] == true {
@@ -59,14 +62,40 @@ pub(super) fn field_kind(fd: &Value) -> &str {
         .unwrap_or(ty)
 }
 
-pub(super) fn enum_value<'a>(project: &'a Project, fd: &Value, value: &Value) -> Option<&'a Value> {
-    project.resolve_field_enum(fd, value).map(|(_, item)| item)
+// A single picker can look up a value directly. Canvas and palette passes
+// share their lazy index for every icon and smart color in the same frame.
+pub(super) trait EnumAppearance {
+    fn resolve_appearance(&self, fd: &Value, value: &Value) -> Option<(&Value, &Value)>;
 }
-pub(super) fn value_icon(project: &Project, fd: &Value, value: &Value) -> Option<Value> {
+
+impl EnumAppearance for Project {
+    fn resolve_appearance(&self, fd: &Value, value: &Value) -> Option<(&Value, &Value)> {
+        self.resolve_field_enum(fd, value)
+    }
+}
+
+impl EnumAppearance for ldtk_core::FieldEnumLookup<'_> {
+    fn resolve_appearance(&self, fd: &Value, value: &Value) -> Option<(&Value, &Value)> {
+        self.resolve(fd, value)
+    }
+}
+
+pub(super) fn enum_value<'a>(
+    enums: &'a impl EnumAppearance,
+    fd: &Value,
+    value: &Value,
+) -> Option<&'a Value> {
+    enums.resolve_appearance(fd, value).map(|(_, item)| item)
+}
+pub(super) fn value_icon(enums: &impl EnumAppearance, fd: &Value, value: &Value) -> Option<Value> {
+    resolved_icon(value, enums.resolve_appearance(fd, value))
+}
+
+fn resolved_icon(value: &Value, resolved: Option<(&Value, &Value)>) -> Option<Value> {
     if value.is_object() && value["tilesetUid"].is_i64() {
         return Some(value.clone());
     }
-    let (en, ev) = project.resolve_field_enum(fd, value)?;
+    let (en, ev) = resolved?;
     let mut tile = ev["tileRect"].clone();
     if !tile.is_object() {
         return None;
@@ -76,16 +105,13 @@ pub(super) fn value_icon(project: &Project, fd: &Value, value: &Value) -> Option
     }
     Some(tile)
 }
-fn displayed(owner: &Value, fd: &Value, world: bool) -> bool {
+fn displayed(field: Option<&Value>, fd: &Value, world: bool) -> bool {
     if fd["editorDisplayMode"] == "Hidden" || (world && fd["editorShowInWorld"] == false) {
         return false;
     }
     if fd["editorAlwaysShow"] == true {
         return true;
     }
-    let field = values(&owner["fieldInstances"])
-        .iter()
-        .find(|f| f["defUid"] == fd["uid"]);
     if fd["isArray"] == true {
         field.is_some_and(|f| !values(&f["__value"]).is_empty())
     } else {
@@ -93,25 +119,28 @@ fn displayed(owner: &Value, fd: &Value, world: bool) -> bool {
     }
 }
 
-pub(super) fn level_has_beneath_label(project: &Project, level: &Value) -> bool {
-    values(&level["fieldInstances"]).iter().any(|field| {
-        values(&project.json["defs"]["levelFields"])
-            .iter()
-            .find(|fd| fd["uid"] == field["defUid"])
-            .is_some_and(|fd| {
-                fd["editorDisplayPos"] == "Beneath"
-                    && matches!(
-                        fd["editorDisplayMode"].as_str(),
-                        Some(
-                            "ValueOnly"
-                                | "NameAndValue"
-                                | "ArrayCountNoLabel"
-                                | "ArrayCountWithLabel"
-                        )
-                    )
-                    && (fd["editorAlwaysShow"] == true || !field["realEditorValues"][0].is_null())
-            })
-    })
+fn field_items<'a>(def: &Value, value: &'a Value) -> &'a [Value] {
+    if def["isArray"] == true {
+        values(value)
+    } else {
+        std::slice::from_ref(value)
+    }
+}
+
+struct PreparedField<'a> {
+    def: &'a Value,
+    value: Cow<'a, Value>,
+    position: &'a str,
+    displayed: bool,
+    error: Option<String>,
+}
+
+fn draws_geometry(def: &Value) -> bool {
+    let mode = text(def, "editorDisplayMode", "");
+    matches!(
+        mode,
+        "RadiusPx" | "RadiusGrid" | "Points" | "PointStar" | "PointPath" | "PointPathLoop"
+    ) || mode.starts_with("RefLinkBetween")
 }
 
 #[derive(Clone)]
@@ -133,6 +162,22 @@ struct Row {
     label_brighten: f32,
     value_brighten: f32,
 }
+
+// Text and icons are measured in local font units. Fitting a group to a
+// level only changes the scaled, pixel-rounded bounds, not its line breaks.
+struct MeasuredRow {
+    row: Row,
+    label_size: Vec2,
+    value_size: Vec2,
+    positions: Vec<(Vec2, Vec2)>,
+}
+struct FieldLayout {
+    rows: Vec<MeasuredRow>,
+    label_width: f32,
+    value_width: f32,
+    max_width: f32,
+}
+
 fn full_brightness(c: Color32) -> Color32 {
     let m = c.r().max(c.g()).max(c.b()) as f32;
     if m == 0. {
@@ -177,15 +222,49 @@ fn display_value(value: &Value, fd: &Value) -> String {
         _ => raw.into_owned(),
     }
 }
-impl Scene<'_> {
-    fn field_error(&self, owner: &Value, fd: &Value) -> Option<String> {
-        let value = field_value(owner, fd);
+impl Scene<'_, '_> {
+    // A single evaluation feeds both the label and geometry passes. Hidden
+    // fields still contribute validation errors to their position's color.
+    fn prepare_fields<'a>(
+        &self,
+        owner: &'a Value,
+        defs: &'a [Value],
+        labels_visible: bool,
+    ) -> Vec<PreparedField<'a>> {
+        let instance = super::index::instance_lookup(owner, defs.len());
+        // Off-screen owners can still have a link or radius crossing the viewport.
+        // Only those groups need validation (including any hidden sibling).
+        let visible_groups = (!labels_visible).then(|| {
+            defs.iter()
+                .filter(|fd| draws_geometry(fd) && displayed(instance(fd), fd, self.options.world))
+                .map(|fd| text(fd, "editorDisplayPos", "Above"))
+                .collect::<HashSet<_>>()
+        });
+        defs.iter()
+            .filter_map(|fd| {
+                let position = text(fd, "editorDisplayPos", "Above");
+                if visible_groups
+                    .as_ref()
+                    .is_some_and(|groups| !groups.contains(position))
+                {
+                    return None;
+                }
+                let field = instance(fd);
+                let value = resolved_value(field, fd);
+                Some(PreparedField {
+                    def: fd,
+                    position,
+                    displayed: displayed(field, fd, self.options.world),
+                    error: self.field_error(owner, fd, &value),
+                    value,
+                })
+            })
+            .collect()
+    }
+
+    fn field_error(&self, owner: &Value, fd: &Value, value: &Value) -> Option<String> {
         let array = fd["isArray"] == true;
-        let items = if array {
-            values(&value)
-        } else {
-            std::slice::from_ref(value.as_ref())
-        };
+        let items = field_items(fd, value);
         if array
             && fd["arrayMinLength"]
                 .as_u64()
@@ -231,18 +310,15 @@ impl Scene<'_> {
                     .as_str()
                     .or_else(|| item.as_str())
                     .unwrap_or("");
-                let Some((_, _, target)) = self.entity_index.target(iid) else {
+                let Some((_, _, target)) = self.scene_index.target(iid) else {
                     return Some("Lost reference!".into());
                 };
-                let target_def = values(&self.project.json["defs"]["entities"])
-                    .iter()
-                    .find(|d| d["uid"] == target["defUid"])
-                    .unwrap_or(&Value::Null);
-                let name = crate::app::definition_names::entity(self.project, target);
                 let wrong = match text(fd, "allowedRefs", "OnlySame") {
                     "OnlySame" => !owner["defUid"].is_null() && owner["defUid"] != target["defUid"],
                     "OnlySpecificEntity" => target["defUid"] != fd["allowedRefsEntityUid"],
                     "OnlyTags" => {
+                        let target_def =
+                            self.scene_index.definition(target).unwrap_or(&Value::Null);
                         if !values(&target_def["tags"])
                             .iter()
                             .any(|t| values(&fd["allowedRefTags"]).contains(t))
@@ -254,18 +330,20 @@ impl Scene<'_> {
                     _ => false,
                 };
                 if wrong {
+                    let name = self.scene_index.definitions().label(target);
                     return Some(format!("Invalid ref type {name}"));
                 }
             }
         }
         None
     }
-    fn row(&self, owner: &Value, fd: &Value, base: Color32) -> Option<Row> {
+    fn row(&self, field: &PreparedField<'_>, base: Color32) -> Option<Row> {
+        let fd = field.def;
         if self.options.world && fd["editorShowInWorld"] == false {
             return None;
         }
-        let error = self.field_error(owner, fd);
-        if error.is_none() && !displayed(owner, fd, self.options.world) {
+        let error = &field.error;
+        if error.is_none() && !field.displayed {
             return None;
         }
         let mode = text(fd, "editorDisplayMode", "Hidden");
@@ -277,13 +355,8 @@ impl Scene<'_> {
         {
             return None;
         }
-        let value = field_value(owner, fd);
         let array = fd["isArray"] == true;
-        let items = if array {
-            values(&value)
-        } else {
-            std::slice::from_ref(value.as_ref())
-        };
+        let items = field_items(fd, &field.value);
         let color = fd["editorDisplayColor"]
             .as_str()
             .map(theme::color)
@@ -313,7 +386,8 @@ impl Scene<'_> {
                 if item.is_null() && fd["editorAlwaysShow"] != true {
                     continue;
                 }
-                if let Some(icon) = value_icon(self.project, fd, item) {
+                let resolved = self.scene_index.field_enums.resolve(fd, item);
+                if let Some(icon) = resolved_icon(item, resolved) {
                     parts.push(Part::Icon(icon))
                 } else if kind == "Color" {
                     parts.push(Part::Color(theme::color(
@@ -325,10 +399,10 @@ impl Scene<'_> {
                             .as_str()
                             .or_else(|| item.as_str())
                             .unwrap_or("");
-                        match self.entity_index.target(iid) {
+                        match self.scene_index.target(iid) {
                             Some((key, _, entity)) => format!(
                                 "@({} in {})",
-                                crate::app::definition_names::entity(self.project, entity),
+                                self.scene_index.definitions().label(entity),
                                 self.project
                                     .level_summary(key)
                                     .map(|l| crate::app::definition_names::label(l, "Level"))
@@ -336,7 +410,7 @@ impl Scene<'_> {
                             ),
                             None => "@(Lost reference!)".into(),
                         }
-                    } else if let Some(value) = enum_value(self.project, fd, item) {
+                    } else if let Some((_, value)) = resolved {
                         let id = item.as_str().unwrap_or_default();
                         let name = crate::app::definition_names::value_label(value, id);
                         if name != id {
@@ -387,7 +461,7 @@ impl Scene<'_> {
                 has_text,
                 vertical,
                 wrap: array && kind == "Point",
-                error,
+                error: error.clone(),
                 label_brighten: if mode == "NameAndValue" { 0.3 } else { 0. },
                 value_brighten: if matches!(mode, "NameAndValue" | "ValueOnly") {
                     0.25
@@ -397,25 +471,26 @@ impl Scene<'_> {
             })
         }
     }
-    fn part_size(&self, part: &Part, scale: f32, icon_size: f32, max_width: f32) -> Vec2 {
+    fn part_size(&self, part: &Part, icon_size: f32, max_width: f32) -> Vec2 {
         match part {
-            Part::Text(s) => bitmap_font::measure_flow(self.ctx, s, scale, max_width),
+            Part::Text(s) => bitmap_font::measure_flow(self.ctx, s, 1., max_width),
             Part::Icon(tile) => {
                 let w = number(tile, "w", 16.);
                 let h = number(tile, "h", 16.);
-                vec2(w, h) * (icon_size / w.max(h).max(1.)) * scale
+                vec2(w, h) * (icon_size / w.max(h).max(1.))
             }
-            Part::Color(_) => vec2(icon_size, icon_size) * scale,
+            Part::Color(_) => Vec2::splat(icon_size),
         }
     }
-    fn parts_layout(&self, row: &Row, max_width: f32) -> (Vec2, Vec<(Vec2, Vec2)>) {
+    fn measure_row(&self, row: Row, max_width: f32) -> MeasuredRow {
         let icon = if row.parts.len() > 1 { 16. } else { 24. };
-        let mut positions = Vec::new();
+        let mut positions = Vec::with_capacity(row.parts.len());
+        let density = self.ctx.pixels_per_point();
         let mut pen = Vec2::ZERO;
         let mut size = Vec2::ZERO;
         let mut line_height = 0f32;
         for part in &row.parts {
-            let p = self.part_size(part, 1., icon, max_width);
+            let p = self.part_size(part, icon, max_width);
             if row.wrap && pen.x > 0. && pen.x + p.x > max_width {
                 pen.x = 0.;
                 pen.y += line_height;
@@ -426,17 +501,15 @@ impl Scene<'_> {
             size.y = size.y.max(pen.y + p.y);
             line_height = line_height.max(p.y);
             if row.vertical {
-                pen.y += p.y + 8. / self.ctx.pixels_per_point();
+                pen.y += p.y + 8. / density;
             } else {
-                pen.x += p.x + 2. / self.ctx.pixels_per_point();
+                pen.x += p.x + 2. / density;
             }
         }
-        if !row.vertical {
+        if !row.vertical && !row.wrap {
             // Horizontal h2d.Flow vertically centers each item on its line.
             for (pos, p) in &mut positions {
-                if !row.wrap {
-                    pos.y = (size.y - p.y) * 0.5;
-                }
+                pos.y = (size.y - p.y) * 0.5;
             }
         }
         if let Some(error) = &row.error {
@@ -449,57 +522,63 @@ impl Scene<'_> {
             size.x += err.x;
             size.y = height;
         }
-        (size, positions)
+        MeasuredRow {
+            label_size: bitmap_font::measure_flow(self.ctx, &row.label, 1., max_width),
+            row,
+            value_size: size,
+            positions,
+        }
     }
-    fn rows_size(&self, rows: &[Row], max_width: f32) -> (Vec2, f32, Vec<(Vec2, Vec2)>) {
-        let mut max_label = 0f32;
-        let mut max_value = 0f32;
-        let mut sizes = Vec::new();
+    fn measure_rows(&self, rows: Vec<Row>, max_width: f32) -> FieldLayout {
+        let mut layout = FieldLayout {
+            rows: Vec::with_capacity(rows.len()),
+            label_width: 0.,
+            value_width: 0.,
+            max_width,
+        };
         for row in rows {
-            let label = bitmap_font::measure_flow(self.ctx, &row.label, 1., max_width);
-            let value = self.parts_layout(row, max_width).0;
-            max_label = max_label.max(label.x);
-            if self.options.fields_table || !row.label.is_empty() {
-                max_value = max_value.max(value.x);
+            let measured = self.measure_row(row, max_width);
+            layout.label_width = layout.label_width.max(measured.label_size.x);
+            if self.options.fields_table || !measured.row.label.is_empty() {
+                layout.value_width = layout.value_width.max(measured.value_size.x);
             }
-            sizes.push((label, value));
+            layout.rows.push(measured);
         }
+        layout
+    }
+    fn rows_size(&self, layout: &FieldLayout) -> Vec2 {
+        let density = self.ctx.pixels_per_point();
+        let rounded = |size: f32| (size * density).ceil() / density;
         let mut total = Vec2::ZERO;
-        for (i, (row, (label, value))) in rows.iter().zip(&sizes).enumerate() {
+        for (i, measured) in layout.rows.iter().enumerate() {
+            let row = &measured.row;
             let width = if !row.label.is_empty() {
-                max_label + 6. / self.ctx.pixels_per_point() + max_value
-            } else if self.options.fields_table && max_label > 0. {
-                max_label + 2. * self.options.ui_scale / self.ctx.pixels_per_point() + max_value
+                layout.label_width + 6. / density + layout.value_width
+            } else if self.options.fields_table && layout.label_width > 0. {
+                layout.label_width + 2. * self.options.ui_scale / density + layout.value_width
             } else {
-                value.x
+                measured.value_size.x
             };
-            total.x = total.x.max(
-                (width * row.scale * self.ctx.pixels_per_point()).ceil()
-                    / self.ctx.pixels_per_point(),
-            );
-            total.y += ((label.y.max(value.y)
-                + if !row.label.is_empty() {
-                    2. / self.ctx.pixels_per_point()
-                } else {
-                    0.
-                })
-                * row.scale
-                * self.ctx.pixels_per_point())
-            .ceil()
-                / self.ctx.pixels_per_point();
-            if i + 1 < rows.len() && self.options.fields_table {
-                total.y += (2. * self.options.ui_scale).round() / self.ctx.pixels_per_point();
+            let height = measured.label_size.y.max(measured.value_size.y);
+            let padding = if row.label.is_empty() {
+                0.
+            } else {
+                2. / density
+            };
+            total.x = total.x.max(rounded(width * row.scale));
+            total.y += rounded((height + padding) * row.scale);
+            if i + 1 < layout.rows.len() && self.options.fields_table {
+                total.y += (2. * self.options.ui_scale).round() / density;
             }
         }
-        (total, max_label, sizes)
+        total
     }
     fn paint_rows(
         &mut self,
         painter: &Painter,
-        rows: &[Row],
+        layout: FieldLayout,
         anchor: Pos2,
         align_y: f32,
-        max_width: f32,
         base_color: Color32,
     ) {
         let gpu_outline = !self.options.fields_table && super::outline::available();
@@ -508,10 +587,15 @@ impl Scene<'_> {
         if gpu_outline {
             unfiltered.set_opacity(1.);
         }
-        let max_width = max_width / self.options.ui_scale.max(0.001);
-        let (size, label_width, sizes) = self.rows_size(rows, max_width);
+        let size = self.rows_size(&layout);
+        let FieldLayout {
+            rows,
+            label_width,
+            max_width,
+            ..
+        } = layout;
         let min = anchor - vec2(size.x * 0.5, size.y * align_y);
-        if !self.options.fields_table && rows.iter().any(|row| row.has_text) {
+        if !self.options.fields_table && rows.iter().any(|r| r.row.has_text) {
             let pad = vec2(5., 2.) * self.options.ui_scale;
             painter.rect_filled(
                 Rect::from_min_size(min - pad, size + pad * 2.),
@@ -552,7 +636,13 @@ impl Scene<'_> {
         }
         let mut y = min.y;
         let density = self.ctx.pixels_per_point();
-        for (row, (label_size, value_size)) in rows.iter().zip(sizes) {
+        for MeasuredRow {
+            row,
+            label_size,
+            value_size,
+            positions,
+        } in rows
+        {
             let content_height = label_size.y.max(value_size.y);
             let h = (content_height * row.scale * density).ceil() / density;
             super::identifier_hint(
@@ -640,7 +730,6 @@ impl Scene<'_> {
                     (!self.options.fields_table && !gpu_outline).then_some(row.color),
                 );
             }
-            let (_, positions) = self.parts_layout(row, max_width);
             for (part, (offset, part_size)) in row.parts.iter().zip(positions) {
                 let p = value_origin + offset * row.scale;
                 let size = part_size * row.scale;
@@ -759,28 +848,33 @@ impl Scene<'_> {
                 def["identifier"].as_str().filter(|id| *id != name),
             );
         }
-        let fields = values(&def["fieldDefs"]);
-        if rect
+        let labels_visible = rect
             .expand(300. * self.options.ui_scale)
-            .intersects(self.canvas)
-        {
+            .intersects(self.canvas);
+        let fields = self.prepare_fields(entity, values(&def["fieldDefs"]), labels_visible);
+        let invalid: HashSet<_> = fields
+            .iter()
+            .filter(|field| field.error.is_some())
+            .map(|field| field.position)
+            .collect();
+        let group_color = |pos: &str| {
+            if invalid.contains(pos) {
+                Color32::RED
+            } else {
+                color
+            }
+        };
+        if labels_visible {
             for pos in ["Above", "Center", "Beneath"] {
-                let group = fields
+                let color = group_color(pos);
+                let mut rows = fields
                     .iter()
-                    .filter(|fd| text(fd, "editorDisplayPos", "Above") == pos)
+                    .filter(|field| field.position == pos)
+                    .filter_map(|field| self.row(field, color))
                     .collect::<Vec<_>>();
-                let color = if group
-                    .iter()
-                    .any(|fd| self.field_error(entity, fd).is_some())
-                {
-                    Color32::RED
-                } else {
-                    color
-                };
-                let mut rows = group
-                    .into_iter()
-                    .filter_map(|fd| self.row(entity, fd, color))
-                    .collect::<Vec<_>>();
+                if rows.is_empty() {
+                    continue;
+                }
                 let gap = vec2(0., 5. * self.options.ui_scale);
                 let (anchor, align) = match pos {
                     "Above" => (rect.center_top() - vec2(0., name_height) - gap, 1.),
@@ -817,25 +911,21 @@ impl Scene<'_> {
                 }
                 self.paint_rows(
                     &text_painter,
-                    &rows,
+                    self.measure_rows(rows, text_width(self.ctx, false)),
                     anchor,
                     align,
-                    text_width(self.ctx, false) * self.options.ui_scale,
                     color,
                 );
             }
         }
         if let Some(iid) = entity["iid"].as_str()
-            && let Some(refs) = self.entity_index.incoming(iid)
+            && let Some(refs) = self.scene_index.incoming(iid)
         {
             for &(source_key, source_layer, source, fd) in refs {
                 if source_key == key {
                     continue;
                 }
-                let source_def = values(&self.project.json["defs"]["entities"])
-                    .iter()
-                    .find(|d| d["uid"] == source["defUid"])
-                    .unwrap_or(&Value::Null);
+                let source_def = self.scene_index.definition(source).unwrap_or(&Value::Null);
                 let center = fd["editorDisplayMode"] == "RefLinkBetweenCenters";
                 let source_point = if center {
                     entity_bounds(source, source_def).center().into()
@@ -887,28 +977,16 @@ impl Scene<'_> {
             } else {
                 number(layer_def, "inactiveOpacity", 1.)
             };
-        for fd in fields {
-            if displayed(entity, fd, self.options.world) {
-                let color = if fields
-                    .iter()
-                    .filter(|other| {
-                        text(other, "editorDisplayPos", "Above")
-                            == text(fd, "editorDisplayPos", "Above")
-                    })
-                    .any(|other| self.field_error(entity, other).is_some())
-                {
-                    Color32::RED
-                } else {
-                    color
-                };
+        for field in &fields {
+            if field.displayed && draws_geometry(field.def) {
                 self.field_graphics(
                     painter,
                     entity,
                     def,
                     layer_def,
-                    fd,
+                    field,
                     transform,
-                    color.gamma_multiply(graphic_alpha),
+                    group_color(field.position).gamma_multiply(graphic_alpha),
                     key,
                 );
             }
@@ -931,18 +1009,19 @@ impl Scene<'_> {
             origin[1] + number(level, "pxHei", 256.),
         ]);
         let defs = values(&self.project.json["defs"]["levelFields"]);
-        let color = if defs.iter().any(|fd| self.field_error(level, fd).is_some()) {
+        let fields = self.prepare_fields(level, defs, true);
+        let color = if fields.iter().any(|field| field.error.is_some()) {
             Color32::RED
         } else {
             let [r, g, b] = self.project.level_smart_color(level, true);
             Color32::from_rgb(r, g, b)
         };
-        let mut rows = defs
+        let rows = fields
             .iter()
-            .filter_map(|fd| self.row(level, fd, color))
+            .filter_map(|field| self.row(field, color))
             .collect::<Vec<_>>();
-        let max_width = text_width(self.ctx, true);
-        let size = self.rows_size(&rows, max_width).0;
+        let mut fields = self.measure_rows(rows, text_width(self.ctx, true));
+        let size = self.rows_size(&fields);
         if size.x <= 0. || size.y <= 0. {
             return;
         }
@@ -961,8 +1040,8 @@ impl Scene<'_> {
             (bounds.width() / size.x).min(bounds.height() / size.y)
         }
         .min(1.);
-        for row in &mut rows {
-            row.scale *= fit;
+        for measured in &mut fields.rows {
+            measured.row.scale *= fit;
         }
         let mut painter = painter.clone();
         if self.options.world {
@@ -1004,38 +1083,28 @@ impl Scene<'_> {
                 0.,
             )
         };
-        self.paint_rows(
-            &painter,
-            &rows,
-            anchor,
-            align,
-            max_width * self.options.ui_scale,
-            color,
-        );
+        self.paint_rows(&painter, fields, anchor, align, color);
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn field_graphics(
+    fn field_graphics(
         &self,
         painter: &Painter,
         entity: &Value,
         def: &Value,
         layer_def: &Value,
-        fd: &Value,
+        field: &PreparedField<'_>,
         transform: Transform,
         base: Color32,
         key: LevelKey,
     ) {
+        let fd = field.def;
         let mode = text(fd, "editorDisplayMode", "Hidden");
         let color = fd["editorDisplayColor"]
             .as_str()
             .map(theme::color)
             .unwrap_or(base);
-        let value = field_value(entity, fd);
-        let items = if fd["isArray"] == true {
-            values(&value)
-        } else {
-            std::slice::from_ref(value.as_ref())
-        };
+        let value = &field.value;
+        let items = field_items(fd, value);
         let grid = number(layer_def, "gridSize", 16.).max(1.);
         let pivot = pair(&entity["px"], [0.; 2]);
         if mode == "RadiusPx" || mode == "RadiusGrid" {
@@ -1064,14 +1133,11 @@ impl Scene<'_> {
                 else {
                     continue;
                 };
-                let Some((target_key, target_layer, target)) = self.entity_index.target(iid) else {
+                let Some((target_key, target_layer, target)) = self.scene_index.target(iid) else {
                     continue;
                 };
-                let target_def = values(&self.project.json["defs"]["entities"])
-                    .iter()
-                    .find(|d| d["uid"] == target["defUid"])
-                    .unwrap_or(&Value::Null);
                 let local = if mode == "RefLinkBetweenCenters" {
+                    let target_def = self.scene_index.definition(target).unwrap_or(&Value::Null);
                     entity_bounds(target, target_def).center().into()
                 } else {
                     pair(&target["px"], [0.; 2])
@@ -1121,37 +1187,7 @@ impl Scene<'_> {
         if !matches!(mode, "Points" | "PointStar" | "PointPath" | "PointPathLoop") {
             return;
         }
-        let b = entity_bounds(entity, def);
-        let origin = [
-            if def["resizableX"] == true {
-                b.center().x
-            } else {
-                ((pivot[0]
-                    - if number(def, "pivotX", 0.) == 1. {
-                        1.
-                    } else {
-                        0.
-                    })
-                    / grid)
-                    .trunc()
-                    * grid
-                    + grid * 0.5
-            },
-            if def["resizableY"] == true {
-                b.center().y
-            } else {
-                ((pivot[1]
-                    - if number(def, "pivotY", 0.) == 1. {
-                        1.
-                    } else {
-                        0.
-                    })
-                    / grid)
-                    .trunc()
-                    * grid
-                    + grid * 0.5
-            },
-        ];
+        let origin = super::entities::point_origin(entity, def, grid);
         let start = self.point(transform.point(origin));
         let mut previous = start;
         for point in items {
@@ -1201,112 +1237,6 @@ impl Scene<'_> {
         }
     }
 }
-type EntityLocation<'a> = (LevelKey, &'a Value, &'a Value);
-type ReferenceSource<'a> = (LevelKey, &'a Value, &'a Value, &'a Value);
-type LinkDefinition<'a> = (&'a Value, Vec<&'a Value>);
-
-#[derive(Default)]
-struct EntityRecords<'a> {
-    targets: HashMap<&'a str, EntityLocation<'a>>,
-    incoming: HashMap<&'a str, Vec<ReferenceSource<'a>>>,
-}
-
-pub(super) struct EntityIndex<'a> {
-    project: &'a Project,
-    link_definitions: OnceCell<Vec<LinkDefinition<'a>>>,
-    records: OnceCell<EntityRecords<'a>>,
-}
-impl<'a> EntityIndex<'a> {
-    pub(super) fn new(project: &'a Project) -> Self {
-        Self {
-            project,
-            link_definitions: OnceCell::new(),
-            records: OnceCell::new(),
-        }
-    }
-
-    fn target(&self, iid: &str) -> Option<EntityLocation<'a>> {
-        self.records().targets.get(iid).copied()
-    }
-
-    fn incoming(&self, iid: &str) -> Option<&[ReferenceSource<'a>]> {
-        if self.link_definitions().is_empty() {
-            return None;
-        }
-        self.records().incoming.get(iid).map(Vec::as_slice)
-    }
-
-    fn link_definitions(&self) -> &[LinkDefinition<'a>] {
-        self.link_definitions.get_or_init(|| {
-            let definitions = values(&self.project.json["defs"]["entities"]);
-            definitions
-                .iter()
-                .enumerate()
-                .filter_map(|(i, def)| {
-                    let fields: Vec<_> = values(&def["fieldDefs"])
-                        .iter()
-                        .filter(|f| text(f, "editorDisplayMode", "").starts_with("RefLink"))
-                        .collect();
-                    // Keep the first definition for a UID, as the renderer does when looking it up.
-                    (!fields.is_empty() && !definitions[..i].iter().any(|d| d["uid"] == def["uid"]))
-                        .then_some((&def["uid"], fields))
-                })
-                .collect()
-        })
-    }
-
-    fn records(&self) -> &EntityRecords<'a> {
-        self.records.get_or_init(|| self.index_entities())
-    }
-
-    fn index_entities(&self) -> EntityRecords<'a> {
-        let link_definitions = self.link_definitions();
-        let mut records = EntityRecords::default();
-        for key in self.project.level_keys() {
-            let Some(level) = self.project.level_summary(key) else {
-                continue;
-            };
-            for layer in values(&level["layerInstances"]) {
-                for entity in values(&layer["entityInstances"]) {
-                    if let Some(iid) = entity["iid"].as_str() {
-                        records.targets.insert(iid, (key, layer, entity));
-                    }
-                    let Some((_, fields)) = link_definitions
-                        .iter()
-                        .find(|(uid, _)| **uid == entity["defUid"])
-                    else {
-                        continue;
-                    };
-                    for &fd in fields {
-                        if let Some(field) = values(&entity["fieldInstances"])
-                            .iter()
-                            .find(|f| f["defUid"] == fd["uid"])
-                        {
-                            let v = &field["__value"];
-                            for value in if fd["isArray"] == true {
-                                values(v)
-                            } else {
-                                std::slice::from_ref(v)
-                            } {
-                                if let Some(iid) =
-                                    value["entityIid"].as_str().or_else(|| value.as_str())
-                                {
-                                    records
-                                        .incoming
-                                        .entry(iid)
-                                        .or_default()
-                                        .push((key, layer, entity, fd));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        records
-    }
-}
-
 /// Source temporary links use the same geometry and Full endpoints as stored links.
 pub(crate) fn draw_entity_ref_link(
     painter: &Painter,
@@ -1518,56 +1448,7 @@ mod tests {
         let line = bitmap_font::measure(&ctx, "A", 1., f32::INFINITY).y;
         assert_eq!(size.y, line * 3.);
     }
-    #[test]
-    fn entity_index_is_lazy_without_links_and_keeps_cross_level_sources_in_order() {
-        let mut project = Project::new();
-        project.json["defs"]["entities"] = json!([
-            {
-                "uid": 3,
-                "fieldDefs": [{"uid": 4, "isArray": true, "editorDisplayMode": "Hidden"}]
-            },
-            {
-                "uid": 3,
-                "fieldDefs": [
-                    {"uid": 4, "isArray": true, "editorDisplayMode": "RefLinkBetweenCenters"}
-                ]
-            }
-        ]);
-        project.json["levels"] = json!([
-            {"layerInstances": [{"entityInstances": [
-                {"iid": "target", "defUid": 5}
-            ]}]},
-            {"layerInstances": [{"entityInstances": [
-                {"iid": "first", "defUid": 3, "fieldInstances": [
-                    {"defUid": 4, "__value": [{"entityIid": "target"}, "missing"]}
-                ]},
-                {"iid": "second", "defUid": 3, "fieldInstances": [
-                    {"defUid": 4, "__value": ["target"]}
-                ]}
-            ]}]}
-        ]);
-        {
-            let index = EntityIndex::new(&project);
-            assert!(index.incoming("target").is_none());
-            assert!(
-                index.records.get().is_none(),
-                "no entity scan for hidden links"
-            );
-            assert_eq!(index.target("target").unwrap().0.level, 0);
-            assert!(index.target("missing").is_none());
-        }
-        project.json["defs"]["entities"][0]["fieldDefs"][0]["editorDisplayMode"] =
-            json!("RefLinkBetweenCenters");
-        let index = EntityIndex::new(&project);
-        let links = index.incoming("target").unwrap();
-        assert_eq!(links.len(), 2);
-        assert_eq!(links[0].0.level, 1);
-        assert_eq!(links[0].2["iid"], "first");
-        assert_eq!(links[1].2["iid"], "second");
-        assert_eq!(index.target("target").unwrap().0.level, 0);
-    }
-
-    fn with_field_scene(project: &Project, check: impl FnOnce(&Scene<'_>)) {
+    fn with_field_scene(project: &Project, check: impl FnOnce(&Scene<'_, '_>)) {
         let ctx = egui::Context::default();
         let view = crate::viewport::Viewport::default();
         let hidden = std::collections::HashSet::new();
@@ -1587,7 +1468,7 @@ mod tests {
             projection_origin: Rect::EVERYTHING.min.into(),
             options: &options,
             assets: &mut assets,
-            entity_index: EntityIndex::new(project),
+            scene_index: &super::super::SceneIndex::new(project),
             file_states: Default::default(),
             next_tile_change_ms: None,
         };
@@ -1609,7 +1490,9 @@ mod tests {
                     json!({"defUid":1,"fieldInstances":[{"defUid":3,"__value":case["value"]}]});
                 let fd = json!({"uid":3,"__type":case["kind"],"isArray":case["isArray"],"canBeNull":case["canBeNull"].as_bool().unwrap_or(true),"arrayMinLength":case["arrayMinLength"],"arrayMaxLength":case["arrayMaxLength"],"allowedRefs":case["allowedRefs"].as_str().unwrap_or("Any"),"allowedRefsEntityUid":1,"allowedRefTags":["allowed"]});
                 assert_eq!(
-                    scene.field_error(&owner, &fd).as_deref(),
+                    scene
+                        .field_error(&owner, &fd, &field_value(&owner, &fd))
+                        .as_deref(),
                     case["expected"].as_str(),
                     "{case}"
                 );
@@ -1628,15 +1511,58 @@ mod tests {
             ] {
                 let fd = json!({"uid":1,"__type":format!("Array<{kind}>"),"isArray":true,
                     "editorDisplayMode":"ValueOnly"});
-                let row = scene.row(&owner, &fd, Color32::WHITE).unwrap();
+                let row = scene
+                    .row(
+                        &scene.prepare_fields(&owner, std::slice::from_ref(&fd), true)[0],
+                        Color32::WHITE,
+                    )
+                    .unwrap();
                 assert!(
                     matches!(&row.parts[..], [Part::Text(s)] if s == "Ocean"),
                     "{kind}"
                 );
                 assert!(!row.vertical && !row.wrap, "{kind}");
             }
-            assert!(scene.entity_index.records.get().is_none());
+            assert!(!scene.scene_index.has_records());
         });
+    }
+
+    #[test]
+    #[ignore = "manual world and palette enum appearance benchmark"]
+    fn benchmark_enum_appearance() {
+        use std::time::{Duration, Instant};
+        let mut project = Project::new();
+        let variants: Vec<_> = (0..512).map(|i| json!({
+            "id":format!("Variant{i}"), "color":0x123456, "tileRect":{"x":i,"y":0,"w":16,"h":16}
+        })).collect();
+        project.json["defs"]["enums"] =
+            json!([{"identifier":"Style","uid":5, "iconTilesetUid":9, "values":variants}]);
+        let def = json!({"fieldDefs":[{"uid":1,"__type":"LocalEnum.Style", "type":"F_Enum(5)",
+            "useForSmartColor":true, "editorDisplayMode":"EntityTile"}]});
+        let owners: Vec<_> = (0..1024)
+            .map(|i| {
+                json!({"fieldInstances":[
+            {"defUid":1,"__value":format!("Variant{}", i % 512)}]})
+            })
+            .collect();
+        let mut times = [Duration::ZERO; 5];
+        for time in &mut times {
+            with_field_scene(&project, |scene| {
+                let start = Instant::now();
+                for (i, owner) in owners.iter().enumerate() {
+                    assert_eq!(
+                        scene.smart_color(owner, &def),
+                        Color32::from_rgb(0x12, 0x34, 0x56)
+                    );
+                    let tile = scene.smart_tile(owner, &def).unwrap();
+                    assert_eq!(tile["x"], i % 512);
+                    assert_eq!(tile["tilesetUid"], 9);
+                }
+                *time = start.elapsed();
+            });
+        }
+        times.sort_unstable();
+        eprintln!("Enum appearance 1024 entities: median {:?}", times[2]);
     }
 
     #[test]
@@ -1652,6 +1578,13 @@ mod tests {
             let def = json!({"fieldDefs":[{"uid":1,"__type":kind,
                 "isArray":value.is_array(),"useForSmartColor":true}]});
             let owner = json!({"fieldInstances":[{"defUid":1,"__value":value}]});
+            with_field_scene(&project, |scene| {
+                assert_eq!(
+                    scene.smart_color(&owner, &def),
+                    theme::color(expected),
+                    "{kind}"
+                );
+            });
             assert_eq!(
                 super::super::entities::entity_smart_color(&project, &owner, &def, false),
                 theme::color(expected),
@@ -1666,27 +1599,88 @@ mod tests {
         with_field_scene(&project, |scene| {
             let owner = json!({"fieldInstances":[{"defUid":1,"__value":null}]});
             let mut fd = json!({"uid":1,"identifier":"Target","__type":"EntityRef","editorDisplayMode":"Hidden","canBeNull":false});
-            let row = scene.row(&owner, &fd, Color32::RED).unwrap();
+            let row = scene
+                .row(
+                    &scene.prepare_fields(&owner, std::slice::from_ref(&fd), true)[0],
+                    Color32::RED,
+                )
+                .unwrap();
             assert_eq!(row.error.as_deref(), Some("Value required"));
             assert_eq!(row.label, "Target");
             fd["__type"] = json!("Int");
-            assert!(scene.field_error(&owner, &fd).is_none());
+            assert!(
+                scene
+                    .field_error(&owner, &fd, &field_value(&owner, &fd))
+                    .is_none()
+            );
             fd["__type"] = json!("Array<EntityRef>");
             fd["isArray"] = json!(true);
             fd["arrayMinLength"] = json!(2);
             let owner =
                 json!({"fieldInstances":[{"defUid":1,"__value":[{"entityIid":"missing"}]}]});
             assert_eq!(
-                scene.field_error(&owner, &fd).as_deref(),
+                scene
+                    .field_error(&owner, &fd, &field_value(&owner, &fd))
+                    .as_deref(),
                 Some("Array too short")
             );
             fd["arrayMinLength"] = json!(0);
             assert_eq!(
-                scene.field_error(&owner, &fd).as_deref(),
+                scene
+                    .field_error(&owner, &fd, &field_value(&owner, &fd))
+                    .as_deref(),
                 Some("Lost reference!")
             );
         });
     }
+    #[test]
+    fn offscreen_geometry_preserves_group_errors_without_resolving_unrelated_fields() {
+        let project = Project::new();
+        with_field_scene(&project, |scene| {
+            let owner = json!({"fieldInstances":[
+                {"defUid":1,"__value":20},
+                {"defUid":2,"__value":null},
+                {"defUid":3,"__value":"unrelated.png"},
+                {"defUid":4,"__value":{"entityIid":"missing"}}
+            ]});
+            let defs = json!([
+                {"uid":1,"__type":"Int","editorDisplayMode":"RadiusPx","editorAlwaysShow":true},
+                {"uid":2,"__type":"EntityRef","editorDisplayMode":"Hidden","canBeNull":false},
+                {"uid":3,"__type":"FilePath","editorDisplayMode":"ValueOnly","editorDisplayPos":"Center"},
+                {"uid":4,"__type":"EntityRef","editorDisplayMode":"RefLinkBetweenCenters","editorDisplayPos":"Beneath"}
+            ]);
+            let fields = scene.prepare_fields(&owner, values(&defs), false);
+            assert_eq!(fields.len(), 2);
+            assert!(fields[0].displayed);
+            assert_eq!(fields[1].error.as_deref(), Some("Value required"));
+            assert!(scene.file_states.borrow().is_empty());
+            assert!(!scene.scene_index.has_records());
+            let fields = scene.prepare_fields(&owner, values(&defs), true);
+            assert_eq!(fields.len(), 4);
+            assert_eq!(fields[3].error.as_deref(), Some("Lost reference!"));
+            assert_eq!(scene.file_states.borrow().len(), 1);
+        });
+    }
+
+    #[test]
+    fn indexed_fields_keep_first_instance_and_definition_order() {
+        let project = Project::new();
+        with_field_scene(&project, |scene| {
+            let defs: Vec<_> = (0..12).map(|n| json!({"uid":n,"__type":"Int"})).collect();
+            let mut instances: Vec<_> = (0..12)
+                .rev()
+                .map(|n| json!({"defUid":n,"__value":n}))
+                .collect();
+            instances.push(json!({"defUid":0,"__value":99}));
+            let owner = json!({"fieldInstances":instances});
+            let fields = scene.prepare_fields(&owner, &defs, true);
+            assert_eq!(fields.len(), defs.len());
+            for (field, def) in fields.iter().zip(&defs) {
+                assert_eq!(field.value.as_ref(), &def["uid"]);
+            }
+        });
+    }
+
     #[test]
     fn arrows_line_clamps_source_out_of_range_alpha_on_short_links() {
         let ctx = egui::Context::default();
@@ -1710,9 +1704,9 @@ mod tests {
         let fd = json!({"uid":1,"editorDisplayMode":"NameAndValue","editorAlwaysShow":false});
         let mut owner =
             json!({"fieldInstances":[{"defUid":1,"__value":5,"realEditorValues":[null]}]});
-        assert!(!displayed(&owner, &fd, false));
+        assert!(!displayed(Some(&owner["fieldInstances"][0]), &fd, false));
         owner["fieldInstances"][0]["realEditorValues"] = json!([{"id":"V_Int","params":[5]}]);
-        assert!(displayed(&owner, &fd, false));
+        assert!(displayed(Some(&owner["fieldInstances"][0]), &fd, false));
     }
     #[test]
     fn canvas_field_label_preserves_literal_backslashes_and_line_breaks() {

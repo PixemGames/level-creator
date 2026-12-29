@@ -10,7 +10,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod cut_links;
+mod enum_edit;
+mod enum_lookup;
 pub use cut_links::CutLinks;
+pub use enum_lookup::FieldEnumLookup;
+use enum_lookup::{EnumValues, FieldEnums};
 
 /// One source editor array action, preserving every untouched ValueWrapper.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,20 +41,44 @@ fn array(d: &Value) -> bool {
     })
 }
 pub(crate) fn field_definitions(p: &Project) -> impl Iterator<Item = &Value> {
-    p.json["defs"]["levelFields"]
-        .as_array()
+    fields_in(&p.json["defs"])
+}
+
+fn fields_in(defs: &Value) -> impl Iterator<Item = &Value> {
+    defs["levelFields"].as_array().into_iter().flatten().chain(
+        defs["entities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|entity| entity["fieldDefs"].as_array().into_iter().flatten()),
+    )
+}
+/// As in the single-field editor, resolve entity fields before level fields.
+fn field_lists_mut(p: &mut Project) -> impl Iterator<Item = &mut Vec<Value>> {
+    let mut entities = None;
+    let mut levels = None;
+    for (key, values) in p
+        .json
+        .get_mut("defs")
+        .and_then(Value::as_object_mut)
         .into_iter()
         .flatten()
-        .chain(
-            p.json["defs"]["entities"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|entity| entity["fieldDefs"].as_array().into_iter().flatten()),
-        )
+    {
+        match key.as_str() {
+            "entities" => entities = values.as_array_mut(),
+            "levelFields" => levels = values.as_array_mut(),
+            _ => {}
+        }
+    }
+    entities
+        .into_iter()
+        .flatten()
+        .filter_map(|entity| entity.get_mut("fieldDefs").and_then(Value::as_array_mut))
+        .chain(levels)
 }
-fn field_defs(p: &Project) -> Vec<Value> {
-    field_definitions(p).cloned().collect()
+
+fn field_definitions_mut(p: &mut Project) -> impl Iterator<Item = &mut Value> {
+    field_lists_mut(p).flatten()
 }
 fn field_def(p: &Project, uid: i64) -> Result<Value> {
     field_definitions(p)
@@ -59,30 +87,7 @@ fn field_def(p: &Project, uid: i64) -> Result<Value> {
         .ok_or_else(|| invalid("field definition not found"))
 }
 fn field_def_mut(p: &mut Project, uid: i64) -> Option<&mut Value> {
-    let defs = p.json["defs"].as_object_mut()?;
-    let entity_owner = defs
-        .get("entities")
-        .and_then(Value::as_array)
-        .and_then(|entities| {
-            entities.iter().position(|e| {
-                e["fieldDefs"]
-                    .as_array()
-                    .is_some_and(|fields| fields.iter().any(|f| f["uid"] == uid))
-            })
-        });
-    if let Some(i) = entity_owner {
-        defs.get_mut("entities")?
-            .get_mut(i)?
-            .get_mut("fieldDefs")?
-            .as_array_mut()?
-            .iter_mut()
-            .find(|d| d["uid"] == uid)
-    } else {
-        defs.get_mut("levelFields")?
-            .as_array_mut()?
-            .iter_mut()
-            .find(|d| d["uid"] == uid)
-    }
+    field_definitions_mut(p).find(|d| d["uid"] == uid)
 }
 fn type_data(p: &Project, kind: &str, is_array: bool) -> Result<(String, Value)> {
     let internal = match kind {
@@ -119,6 +124,36 @@ fn type_data(p: &Project, kind: &str, is_array: bool) -> Result<(String, Value)>
         },
         internal,
     ))
+}
+fn new_field_definition(
+    uid: i64,
+    name: &str,
+    kind: &str,
+    is_array: bool,
+    public: String,
+    internal: Value,
+) -> Value {
+    let nullable = matches!(kind, "String" | "Multilines" | "FilePath" | "Point")
+        || (kind == "EntityRef" && !is_array);
+    let display = match kind {
+        "Point" => "PointPath",
+        "EntityRef" => "RefLinkBetweenCenters",
+        "Tile" => "EntityTile",
+        _ => "Hidden",
+    };
+    json!({
+        "identifier": name, "doc": null, "__type": public, "uid": uid, "type": internal,
+        "isArray": is_array, "canBeNull": nullable, "arrayMinLength": null, "arrayMaxLength": null,
+        "editorDisplayMode": display, "editorDisplayPos": "Above", "editorDisplayScale": 1,
+        "editorLinkStyle": if kind == "EntityRef" { "CurvedArrow" } else { "StraightArrow" },
+        "editorAlwaysShow": false, "editorShowInWorld": true, "editorCutLongValues": true,
+        "editorTextSuffix": null, "editorTextPrefix": null,
+        "useForSmartColor": kind == "Color" || kind.contains("Enum."),
+        "min": null, "max": null, "regex": null, "acceptFileTypes": null, "defaultOverride": null,
+        "textLanguageMode": null, "symmetricalRef": false, "autoChainRef": true,
+        "allowOutOfLevelRef": true, "allowedRefs": "OnlySame", "allowedRefsEntityUid": null,
+        "allowedRefTags": [], "tilesetUid": null, "exportToToc": false, "searchable": false
+    })
 }
 fn wrapper_value(v: &Value, depth: usize) -> Value {
     let mut value = v["params"][0].clone();
@@ -292,85 +327,8 @@ fn value_from_raw(d: &Value, raw: Value) -> Result<Value> {
         )),
     })
 }
-#[derive(Clone, Copy)]
-struct FieldEnums<'a> {
-    groups: [&'a Value; 2],
-    identifier_style: &'a str,
-}
-
 // Local enum wrappers can preserve the original spelling ("Heavy sword")
 // even when the definition uses the cleaned identifier ("Heavy_sword").
-fn local_enum_matches(value: &Value, id: &str, style: &str) -> bool {
-    value
-        .as_str()
-        .is_some_and(|raw| raw == id || crate::naming::cleanup(raw, style) == id)
-}
-
-impl<'a> FieldEnums<'a> {
-    fn from_project(p: &'a Project) -> Self {
-        Self {
-            groups: [&p.json["defs"]["enums"], &p.json["defs"]["externalEnums"]],
-            identifier_style: p.json["identifierStyle"].as_str().unwrap_or("Capitalize"),
-        }
-    }
-
-    fn definitions(self) -> impl Iterator<Item = &'a Value> {
-        self.groups
-            .into_iter()
-            .filter_map(Value::as_array)
-            .flatten()
-    }
-
-    fn field_value(self, d: &Value, value: &Value) -> Option<&'a Value> {
-        self.resolve_field(d, value).map(|(_, item)| item)
-    }
-
-    fn resolve_field(self, d: &Value, value: &Value) -> Option<(&'a Value, &'a Value)> {
-        let value = value.as_str()?;
-        let definition = self.definition(&d["type"], base(d))?;
-        Some((definition, self.item(definition, value)?))
-    }
-
-    fn definition(self, ty: &Value, kind: &str) -> Option<&'a Value> {
-        let uid = if ty["id"] == "F_Enum" {
-            ty["params"][0].as_i64()
-        } else {
-            ty.as_str()
-                .and_then(|s| s.strip_prefix("F_Enum("))
-                .and_then(|s| s.strip_suffix(')'))
-                .and_then(|s| s.parse::<i64>().ok())
-        };
-        if let Some(uid) = uid {
-            self.definitions().find(|e| e["uid"] == uid)
-        } else {
-            let name = kind
-                .strip_prefix("LocalEnum.")
-                .or_else(|| kind.strip_prefix("ExternEnum."))?;
-            self.definitions().find(|e| e["identifier"] == name)
-        }
-    }
-
-    fn item(self, definition: &'a Value, value: &str) -> Option<&'a Value> {
-        if let Some(exact) = definition["values"]
-            .as_array()?
-            .iter()
-            .find(|v| v["id"] == value)
-        {
-            return Some(exact);
-        }
-        let normalized;
-        let value = if definition["externalRelPath"].is_string() {
-            value
-        } else {
-            normalized = crate::naming::cleanup(value, self.identifier_style);
-            normalized.as_str()
-        };
-        definition["values"]
-            .as_array()?
-            .iter()
-            .find(|v| v["id"] == value)
-    }
-}
 impl Project {
     /// The source level tint before or after blending it 45% toward white.
     pub fn level_smart_color(&self, level: &Value, bright: bool) -> [u8; 3] {
@@ -437,84 +395,73 @@ impl Project {
                 .unwrap_or("Capitalize"),
         )
     }
-    /// Original EnumDef.getValue: local enums normalize a lookup, external enums compare verbatim.
-    /// Stored legacy wrappers keep their original strings when this lookup succeeds.
-    pub fn enum_value(&self, uid: i64, value: &str) -> Option<&Value> {
-        let enums = FieldEnums::from_project(self);
-        enums.item(enums.definitions().find(|e| e["uid"] == uid)?, value)
-    }
-
-    /// Resolve the enum for a picker even when no value is selected yet.
-    pub fn field_enum_definition(&self, field: &Value, scalar_kind: &str) -> Option<&Value> {
-        FieldEnums::from_project(self).definition(&field["type"], scalar_kind)
-    }
-
-    /// The referenced enum UID takes precedence over the cached type name.
-    pub fn resolve_field_enum(&self, field: &Value, value: &Value) -> Option<(&Value, &Value)> {
-        FieldEnums::from_project(self).resolve_field(field, value)
-    }
 }
-fn refresh_field(
-    enums: FieldEnums<'_>,
+fn refresh_field<'a>(
+    enums: &impl EnumValues<'a>,
     refs: &EntityReferences,
     d: &Value,
     f: &mut Value,
 ) -> Result<()> {
+    let is_array = array(d);
+    let kind = base(d);
+    let is_enum = kind.contains("Enum.");
     let values = f["realEditorValues"]
         .as_array()
-        .cloned()
-        .or_else(|| f.get("realEditorValue").map(|v| vec![v.clone()]))
+        .map(Vec::as_slice)
+        .or_else(|| f.get("realEditorValue").map(std::slice::from_ref))
         .unwrap_or_default();
-    let mut values: Vec<_> = if array(d) {
-        values
-    } else {
-        values.into_iter().take(1).collect()
-    };
-    let mut out = vec![];
-    let count = if array(d) { values.len() } else { 1 };
+    let count = if is_array { values.len() } else { 1 };
+    let mut out = Vec::with_capacity(count);
+    let mut invalid_items = Vec::new();
     for i in 0..count {
-        if base(d).contains("Enum.")
-            && let Some(value) = values.get_mut(i)
-            && !value.is_null()
-            && enums.field_value(d, &wrapper_value(value, 2)).is_none()
-        {
-            *value = Value::Null;
-        }
-        let v = values.get(i).unwrap_or(&Value::Null);
-        out.push(if v.is_null() {
-            field_default_value(enums, d)?
+        let Some(wrapper) = values.get(i).filter(|v| !v.is_null()) else {
+            out.push(field_default_value(enums, d)?);
+            continue;
+        };
+        let raw = wrapper_value(wrapper, 2);
+        if is_enum && enums.field_value(d, &raw).is_none() {
+            invalid_items.push(i);
+            out.push(field_default_value(enums, d)?);
+        } else if kind == "EntityRef" && !raw.is_null() {
+            let iid = raw
+                .as_str()
+                .ok_or_else(|| invalid("invalid entity reference wrapper"))?;
+            out.push(refs.get(iid).cloned().unwrap_or_else(
+                || json!({"entityIid":iid, "layerIid":"?", "levelIid":"?", "worldIid":"?"}),
+            ));
         } else {
-            let raw = wrapper_value(v, 2);
-            if base(d) == "EntityRef" && !raw.is_null() {
-                let iid = raw
-                    .as_str()
-                    .ok_or_else(|| invalid("invalid entity reference wrapper"))?;
-                refs.get(iid).cloned().unwrap_or_else(
-                    || json!({"entityIid":iid, "layerIid":"?", "levelIid":"?", "worldIid":"?"}),
-                )
-            } else {
-                value_from_raw(d, raw)?
-            }
-        });
+            out.push(value_from_raw(d, raw)?);
+        }
+    }
+    // Leave the original wrappers untouched if any conversion above failed.
+    // The singular legacy representation needs storage only on its first refresh.
+    if !f["realEditorValues"].is_array() {
+        f["realEditorValues"] = Value::Array(values.to_vec());
+    }
+    let wrappers = f["realEditorValues"]
+        .as_array_mut()
+        .expect("normalized field values");
+    wrappers.truncate(count);
+    for i in invalid_items {
+        wrappers[i] = Value::Null;
     }
     f["__identifier"] = d["identifier"].clone();
     f["__type"] = d["__type"].clone();
-    f["__value"] = if array(d) {
+    f["__value"] = if is_array {
         Value::Array(out)
     } else {
         out.into_iter().next().unwrap_or(Value::Null)
     };
-    f["realEditorValues"] = Value::Array(values);
     f["__tile"] = Value::Null;
     if d["editorDisplayMode"] == "EntityTile" || d["editorDisplayMode"] == "LevelTile" {
-        let v = if array(d) {
+        let v = if is_array {
             &f["__value"][0]
         } else {
             &f["__value"]
         };
-        if base(d) == "Tile" {
+        if kind == "Tile" {
             f["__tile"] = v.clone();
-        } else if base(d).contains("Enum.") {
+        } else if is_enum {
             f["__tile"] = enums
                 .field_value(d, v)
                 .map(|value| value["tileRect"].clone())
@@ -528,61 +475,49 @@ pub(crate) fn refresh_field_values(
     refs: &EntityReferences,
     keys: &[LevelKey],
 ) -> Result<()> {
-    for definition in field_defs(p) {
-        if base(&definition).contains("Enum.")
-            && !definition["defaultOverride"].is_null()
-            && FieldEnums::from_project(p)
-                .field_value(
-                    &definition,
-                    &wrapper_value(&definition["defaultOverride"], 1),
-                )
+    let lookup = FieldEnumLookup::new(p);
+    let mut invalid_defaults: BTreeSet<_> = field_definitions(p)
+        .filter(|d| !d["defaultOverride"].is_null() && base(d).contains("Enum."))
+        .filter(|d| {
+            lookup
+                .field_value(d, &wrapper_value(&d["defaultOverride"], 1))
                 .is_none()
-            && let Some(uid) = definition["uid"].as_i64()
-            && let Some(definition) = field_def_mut(p, uid)
-        {
-            definition["defaultOverride"] = Value::Null;
-        }
-    }
-    let defs = field_defs(p);
-    let mut order = HashMap::with_capacity(defs.len());
-    for (index, def) in defs.iter().enumerate() {
-        order.entry(&def["uid"]).or_insert(index);
-    }
-    // Field conversion reads enum definitions while mutating the level documents.
-    let enums = FieldEnums::from_project(p);
-    let groups = enums.groups.map(Value::clone);
-    let style = enums.identifier_style.to_owned();
-    let enums = FieldEnums {
-        groups: groups.each_ref(),
-        identifier_style: &style,
-    };
-    for &key in keys {
-        let level = p
-            .level_summary_mut(key)
-            .ok_or_else(|| invalid("level not loaded"))?;
-        let sort = |fields: &mut Vec<Value>| {
-            fields.sort_by_key(|f| order.get(&f["defUid"]).copied().unwrap_or(usize::MAX));
-        };
-        if let Some(fields) = level["fieldInstances"].as_array_mut() {
-            sort(fields);
-        }
-        if let Some(layers) = level["layerInstances"].as_array_mut() {
-            for layer in layers {
-                if let Some(es) = layer["entityInstances"].as_array_mut() {
-                    for e in es {
-                        if let Some(fields) = e["fieldInstances"].as_array_mut() {
-                            sort(fields);
-                        }
-                    }
+        })
+        .filter_map(|d| d["uid"].as_i64())
+        .collect();
+    if !invalid_defaults.is_empty() {
+        for definition in field_definitions_mut(p) {
+            if definition["uid"]
+                .as_i64()
+                .is_some_and(|uid| invalid_defaults.remove(&uid))
+            {
+                definition["defaultOverride"] = Value::Null;
+                if invalid_defaults.is_empty() {
+                    break;
                 }
             }
         }
+    }
+    let style = FieldEnums::from_project(p).identifier_style.to_owned();
+    let (defs, mut levels) = p.definitions_and_summaries_mut();
+    let enums = FieldEnumLookup::from_defs(defs, &style);
+    let mut order = HashMap::new();
+    for (index, def) in fields_in(defs).enumerate() {
+        order.entry(&def["uid"]).or_insert((index, def));
+    }
+    for &key in keys {
+        let level = levels
+            .get_mut(key)
+            .ok_or_else(|| invalid("level not loaded"))?;
         let mut error = None;
-        visit_fields_mut(level, |f| {
-            if let Some(&index) = order.get(&f["defUid"])
-                && let Err(e) = refresh_field(enums, refs, &defs[index], f)
-            {
-                error = Some(e);
+        crate::workflow::visit_field_groups_mut(level, |fields| {
+            fields.sort_by_key(|f| order.get(&f["defUid"]).map_or(usize::MAX, |&(i, _)| i));
+            for field in fields {
+                if let Some(&(_, def)) = order.get(&field["defUid"])
+                    && let Err(e) = refresh_field(&enums, refs, def, field)
+                {
+                    error = Some(e);
+                }
             }
         });
         if let Some(e) = error {
@@ -624,7 +559,7 @@ fn fields_at_mut<'a>(
             .ok_or_else(|| invalid("level fields missing"))
     }
 }
-fn field_default_value(enums: FieldEnums<'_>, d: &Value) -> Result<Value> {
+fn field_default_value<'a>(enums: &impl EnumValues<'a>, d: &Value) -> Result<Value> {
     let kind = base(d);
     if ["Point", "FilePath", "EntityRef"].contains(&kind) {
         return Ok(Value::Null);
@@ -652,12 +587,12 @@ fn field_default_value(enums: FieldEnums<'_>, d: &Value) -> Result<Value> {
 impl Project {
     /// Resolve the default value for a scalar field or one element of an array field.
     pub fn field_default_value(&self, d: &Value) -> Result<Value> {
-        field_default_value(FieldEnums::from_project(self), d)
+        field_default_value(&FieldEnums::from_project(self), d)
     }
     pub fn make_field_instance(&self, d: &Value) -> Result<Value> {
         let mut f = json!({"defUid":d["uid"],"__identifier":d["identifier"],"__type":d["__type"],"__value":null,"__tile":null,"realEditorValues":[]});
         refresh_field(
-            FieldEnums::from_project(self),
+            &FieldEnums::from_project(self),
             &EntityReferences::default(),
             d,
             &mut f,
@@ -1234,8 +1169,70 @@ impl Project {
         kind: &str,
         is_array: bool,
     ) -> Result<i64> {
-        self.edit_document(|p|{if !valid_identifier(name){return Err(invalid("invalid field identifier"));}let (public,internal)=type_data(p,kind,is_array)?;let defs=if let Some(uid)=entity_uid{p.definition("entities",uid).ok_or_else(||invalid("entity definition not found"))?["fieldDefs"].as_array()}else{p.json["defs"]["levelFields"].as_array()}.ok_or_else(||invalid("field definitions missing"))?;if defs.iter().any(|f|f["identifier"]==name){return Err(invalid("field identifier already exists"));}let uid=alloc_uid(p)?;let nullable=["String","Multilines","FilePath","Point"].contains(&kind)||(kind=="EntityRef"&&!is_array);let d=json!({"identifier":name,"doc":null,"__type":public,"uid":uid,"type":internal,"isArray":is_array,"canBeNull":nullable,"arrayMinLength":null,"arrayMaxLength":null,"editorDisplayMode":match kind{"Point"=>"PointPath","EntityRef"=>"RefLinkBetweenCenters","Tile"=>"EntityTile",_=>"Hidden"},"editorDisplayPos":"Above","editorDisplayScale":1,"editorLinkStyle":if kind=="EntityRef"{"CurvedArrow"}else{"StraightArrow"},"editorAlwaysShow":false,"editorShowInWorld":true,"editorCutLongValues":true,"editorTextSuffix":null,"editorTextPrefix":null,"useForSmartColor":kind=="Color"||kind.contains("Enum."),"min":null,"max":null,"regex":null,"acceptFileTypes":null,"defaultOverride":null,"textLanguageMode":null,"symmetricalRef":false,"autoChainRef":true,"allowOutOfLevelRef":true,"allowedRefs":"OnlySame","allowedRefsEntityUid":null,"allowedRefTags":[],"tilesetUid":null,"exportToToc":false,"searchable":false});let f=p.make_field_instance(&d)?;
- if let Some(owner)=entity_uid{let e=p.json["defs"]["entities"].as_array_mut().expect("validated definitions").iter_mut().find(|e|e["uid"]==owner).expect("validated entity");e["fieldDefs"].as_array_mut().expect("validated fields").push(d);for key in p.level_keys(){let level=p.level_summary_mut(key).ok_or_else(||invalid("level not loaded"))?;if let Some(layers)=level["layerInstances"].as_array_mut(){for l in layers{if let Some(es)=l["entityInstances"].as_array_mut(){for e in es{if e["defUid"]==owner{e["fieldInstances"].as_array_mut().ok_or_else(||invalid("entity fields missing"))?.push(f.clone());}}}}}}}else{p.json["defs"]["levelFields"].as_array_mut().expect("validated fields").push(d);for key in p.level_keys(){fields_at_mut(p,key,None)?.push(f.clone());}}p.refresh_derived_data()?;Ok(uid)})
+        self.edit_document(|p| {
+            if !valid_identifier(name) {
+                return Err(invalid("invalid field identifier"));
+            }
+            let (public, internal) = type_data(p, kind, is_array)?;
+            let defs = &p.json["defs"];
+            let owner = entity_uid
+                .map(|uid| {
+                    defs["entities"]
+                        .as_array()
+                        .and_then(|entities| entities.iter().position(|d| d["uid"] == uid))
+                        .ok_or_else(|| invalid("entity definition not found"))
+                })
+                .transpose()?;
+            let list = match owner {
+                Some(i) => &defs["entities"][i]["fieldDefs"],
+                None => &defs["levelFields"],
+            };
+            let list = list
+                .as_array()
+                .ok_or_else(|| invalid("field definitions missing"))?;
+            if list.iter().any(|f| f["identifier"] == name) {
+                return Err(invalid("field identifier already exists"));
+            }
+            let uid = alloc_uid(p)?;
+            let definition = new_field_definition(uid, name, kind, is_array, public, internal);
+            let instance = p.make_field_instance(&definition)?;
+            let defs = &mut p.json["defs"];
+            let list = match owner {
+                Some(i) => &mut defs["entities"][i]["fieldDefs"],
+                None => &mut defs["levelFields"],
+            };
+            list.as_array_mut()
+                .expect("validated field list")
+                .push(definition);
+            for key in p.level_keys() {
+                if let Some(owner) = entity_uid {
+                    let level = p
+                        .level_summary_mut(key)
+                        .ok_or_else(|| invalid("level not loaded"))?;
+                    for entity in level["layerInstances"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|layer| {
+                            layer["entityInstances"]
+                                .as_array_mut()
+                                .into_iter()
+                                .flatten()
+                        })
+                        .filter(|entity| entity["defUid"] == owner)
+                    {
+                        entity["fieldInstances"]
+                            .as_array_mut()
+                            .ok_or_else(|| invalid("entity fields missing"))?
+                            .push(instance.clone());
+                    }
+                } else {
+                    fields_at_mut(p, key, None)?.push(instance.clone());
+                }
+            }
+            p.refresh_derived_data()?;
+            Ok(uid)
+        })
     }
     pub fn set_field_default(&mut self, uid: i64, value: Value) -> Result<()> {
         self.edit_document(|p| {
@@ -1271,19 +1268,17 @@ impl Project {
                 return Err(invalid("invalid field identifier"));
             }
             if let Some(name) = patch.get("identifier").and_then(Value::as_str) {
-                let owners = p.json["defs"]["entities"]
+                let fields = p.json["defs"]["entities"]
                     .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let fields = owners
-                    .iter()
+                    .into_iter()
+                    .flatten()
                     .find(|e| {
                         e["fieldDefs"]
                             .as_array()
                             .is_some_and(|fs| fs.iter().any(|f| f["uid"] == uid))
                     })
-                    .map(|e| e["fieldDefs"].clone())
-                    .unwrap_or_else(|| p.json["defs"]["levelFields"].clone());
+                    .map(|e| &e["fieldDefs"])
+                    .unwrap_or(&p.json["defs"]["levelFields"]);
                 if fields.as_array().is_some_and(|fs| {
                     fs.iter()
                         .any(|f| f["uid"] != uid && f["identifier"] == name)
@@ -1335,58 +1330,58 @@ impl Project {
         })
     }
     pub fn remove_field_definition(&mut self, uid: i64) -> Result<()> {
-        self.edit_document(|p| {
-            field_def(p, uid)?;
-            if let Some(defs) = p.json["defs"]["levelFields"].as_array_mut() {
-                defs.retain(|d| d["uid"] != uid);
-            }
-            if let Some(es) = p.json["defs"]["entities"].as_array_mut() {
-                for e in es {
-                    if let Some(fs) = e["fieldDefs"].as_array_mut() {
-                        fs.retain(|d| d["uid"] != uid);
-                    }
+        self.edit_document(|p| p.remove_fields_in_edit(&BTreeSet::from([uid])))
+    }
+
+    /// The caller owns the document transaction. Remove dependent fields in
+    /// one pass before rebuilding rules, including external enum synchronization.
+    pub(crate) fn remove_fields_in_edit(&mut self, uids: &BTreeSet<i64>) -> Result<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let mut missing = uids.clone();
+        for list in field_lists_mut(self) {
+            list.retain(|d| {
+                if let Some(id) = d["uid"].as_i64().filter(|id| uids.contains(id)) {
+                    missing.remove(&id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !missing.is_empty() {
+            return Err(invalid("field definition not found"));
+        }
+        let removed = |id: &Value| id.as_i64().is_some_and(|id| uids.contains(&id));
+        for key in self.level_keys() {
+            let level = self
+                .level_summary_mut(key)
+                .ok_or_else(|| invalid("level not loaded"))?;
+            crate::workflow::visit_field_groups_mut(level, |fields| {
+                fields.retain(|f| !removed(&f["defUid"]))
+            });
+        }
+        let mut affects_tiles = false;
+        for layer in self.json["defs"]["layers"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if removed(&layer["biomeFieldUid"]) {
+                affects_tiles = true;
+                layer["biomeFieldUid"] = Value::Null;
+                for group in layer["autoRuleGroups"].as_array_mut().into_iter().flatten() {
+                    group["requiredBiomeValues"] = json!([]);
+                    group["biomeRequirementMode"] = json!(0);
                 }
             }
-            for key in p.level_keys() {
-                let l = p
-                    .level_summary_mut(key)
-                    .ok_or_else(|| invalid("level not loaded"))?;
-                if let Some(fs) = l["fieldInstances"].as_array_mut() {
-                    fs.retain(|f| f["defUid"] != uid);
-                }
-                if let Some(ls) = l["layerInstances"].as_array_mut() {
-                    for l in ls {
-                        if let Some(es) = l["entityInstances"].as_array_mut() {
-                            for e in es {
-                                if let Some(fs) = e["fieldInstances"].as_array_mut() {
-                                    fs.retain(|f| f["defUid"] != uid);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut affects_tiles = false;
-            if let Some(layers) = p.json["defs"]["layers"].as_array_mut() {
-                for layer in layers {
-                    if layer["biomeFieldUid"] == uid {
-                        affects_tiles = true;
-                        layer["biomeFieldUid"] = Value::Null;
-                        if let Some(groups) = layer["autoRuleGroups"].as_array_mut() {
-                            for group in groups {
-                                group["requiredBiomeValues"] = json!([]);
-                                group["biomeRequirementMode"] = json!(0);
-                            }
-                        }
-                    }
-                }
-            }
-            if affects_tiles {
-                p.refresh_auto_and_derived()
-            } else {
-                refresh_fields(p)
-            }
-        })
+        }
+        if affects_tiles {
+            self.refresh_auto_and_derived()
+        } else {
+            refresh_fields(self)
+        }
     }
     /// Conversions available in original FieldTypeConverter; `round` chooses rounding over truncation.
     pub fn convert_field_type(
@@ -1472,338 +1467,6 @@ impl Project {
                 });
                 if let Some(e) = err {
                     return Err(e);
-                }
-            }
-            refresh_fields(p)
-        })
-    }
-    pub fn add_enum_definition(&mut self, name: &str, values: &[&str]) -> Result<i64> {
-        self.edit_document(|p| {
-            if !valid_identifier(name) || values.iter().any(|s| !valid_identifier(s)) {
-                return Err(invalid_enum_identifier());
-            }
-            let mut sorted = values.to_vec();
-            sorted.sort_unstable();
-            sorted.dedup();
-            if sorted.len() != values.len() {
-                return Err(invalid("duplicate enum value"));
-            }
-            if p.definition_name_scope("enums").any(|e| e["identifier"] == name) {
-                return Err(invalid("enum identifier already exists"));
-            }
-            let uid = alloc_uid(p)?;
-            let defs = p.json["defs"]["enums"]
-                .as_array_mut()
-                .ok_or_else(|| invalid("enum definitions missing"))?;
-            defs.push(json!({
-                "uid":uid,"identifier":name,"iconTilesetUid":null,"externalRelPath":null,
-                "externalFileChecksum":null,"tags":[],
-                "values":values.iter().map(|id|json!({"id":id,"tileRect":null,"color":null})).collect::<Vec<_>>()
-            }));
-            Ok(uid)
-        })
-    }
-    pub fn rename_enum_value(&mut self, uid: i64, old: &str, new: &str) -> Result<()> {
-        self.rename_enum_value_to(uid, old, new, true)
-    }
-
-    /// Resolve an identifier typed in the enum panel using the project's naming convention.
-    pub fn rename_enum_value_from_editor(
-        &mut self,
-        uid: i64,
-        old: &str,
-        input: &str,
-    ) -> Result<String> {
-        // Reject invalid input before styling can silently replace it with "Unnamed".
-        if !valid_identifier(input) {
-            return Err(invalid_enum_identifier());
-        }
-        let values = self.json["defs"]["enums"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|e| e["uid"] == uid)
-            .and_then(|e| e["values"].as_array())
-            .ok_or_else(|| invalid("enum definition missing"))?;
-        if !values.iter().any(|value| value["id"] == old) {
-            return Err(invalid("enum value missing"));
-        }
-        let occupied = values
-            .iter()
-            .filter_map(|value| value["id"].as_str())
-            .filter(|id| *id != old)
-            .map(str::to_owned)
-            .collect();
-        let style = self.json["identifierStyle"]
-            .as_str()
-            .unwrap_or("Capitalize");
-        let new = crate::naming::unique_name(input, style, &occupied);
-        if new != old {
-            // LDtk's panel rewrites explicit instances and leaves the stored default override.
-            self.rename_enum_value_to(uid, old, &new, false)?;
-        }
-        Ok(new)
-    }
-
-    fn rename_enum_value_to(
-        &mut self,
-        uid: i64,
-        old: &str,
-        new: &str,
-        update_defaults: bool,
-    ) -> Result<()> {
-        self.edit_document(|p| {
-            if !valid_identifier(new) {
-                return Err(invalid_enum_identifier());
-            }
-            let e = p.json["defs"]["enums"]
-                .as_array_mut()
-                .and_then(|es| es.iter_mut().find(|e| e["uid"] == uid))
-                .ok_or_else(|| invalid("enum definition missing"))?;
-            let name = e["identifier"].as_str().unwrap_or("").to_owned();
-            let values = e["values"]
-                .as_array_mut()
-                .ok_or_else(|| invalid("enum values missing"))?;
-            if values.iter().any(|v| v["id"] == new && v["id"] != old) {
-                return Err(invalid("enum value already exists"));
-            }
-            let v = values
-                .iter_mut()
-                .find(|v| v["id"] == old)
-                .ok_or_else(|| invalid("enum value missing"))?;
-            v["id"] = json!(new);
-            let kind = format!("LocalEnum.{name}");
-            let style = FieldEnums::from_project(p).identifier_style.to_owned();
-            let mut uids = Vec::new();
-            let mut preserved_defaults = Vec::new();
-            for mut field in field_defs(p) {
-                let Some(uid) = field["uid"].as_i64() else {
-                    continue;
-                };
-                let field_kind = base(&field);
-                let affected = field_kind == kind;
-                let default = &field["defaultOverride"];
-                if !update_defaults && field_kind.contains("Enum.") && !default.is_null() {
-                    preserved_defaults.push((uid, std::mem::take(&mut field["defaultOverride"])));
-                } else if update_defaults
-                    && affected
-                    && local_enum_matches(&wrapper_value(default, 1), old, &style)
-                {
-                    field_def_mut(p, uid).expect("found field")["defaultOverride"]["params"][0] =
-                        json!(escape(new));
-                }
-                if affected {
-                    uids.push(uid);
-                }
-            }
-            for key in p.level_keys() {
-                let l = p
-                    .level_summary_mut(key)
-                    .ok_or_else(|| invalid("level missing"))?;
-                visit_fields_mut(l, |f| {
-                    if uids.iter().any(|uid| f["defUid"] == *uid)
-                        && let Some(vs) = f["realEditorValues"].as_array_mut()
-                    {
-                        for v in vs {
-                            if local_enum_matches(&wrapper_value(v, 2), old, &style) {
-                                v["params"][0] = json!(escape(&escape(new)));
-                            }
-                        }
-                    }
-                });
-            }
-            update_enum_uses(p, uid, &uids, old, Some(new))?;
-            // The panel leaves the invalid default in the definition until the next tidy.
-            // Derived instance values already reflect its absence.
-            for (uid, default) in preserved_defaults {
-                field_def_mut(p, uid).expect("found field")["defaultOverride"] = default;
-            }
-            Ok(())
-        })
-    }
-    /// Whether a local enum is referenced by a level or entity field definition.
-    pub fn is_enum_definition_used(&self, uid: i64) -> bool {
-        let Some(definition) = self.definition("enums", uid) else {
-            return false;
-        };
-        let kind = format!(
-            "LocalEnum.{}",
-            definition["identifier"].as_str().unwrap_or("")
-        );
-        field_definitions(self).any(|field| base(field) == kind)
-    }
-
-    /// Whether deleting this local enum value needs confirmation in the editor.
-    pub fn is_enum_value_used(&self, uid: i64, value: &str) -> bool {
-        fn items(value: &Value) -> &[Value] {
-            value.as_array().map_or(&[], Vec::as_slice)
-        }
-
-        let defs = &self.json["defs"];
-        let Some(definition) = items(&defs["enums"]).iter().find(|e| e["uid"] == uid) else {
-            return false;
-        };
-        let kind = format!(
-            "LocalEnum.{}",
-            definition["identifier"].as_str().unwrap_or("")
-        );
-        let style = FieldEnums::from_project(self).identifier_style;
-        let matches = |v: &Value| local_enum_matches(v, value, style);
-        let fields_use_value = |fields: &Value| {
-            items(fields).iter().any(|field| {
-                let current = &field["__value"];
-                base(field) == kind && (matches(current) || items(current).iter().any(matches))
-            })
-        };
-        self.iter_level_keys()
-            .filter_map(|key| self.level_summary(key))
-            .any(|level| {
-                fields_use_value(&level["fieldInstances"])
-                    || items(&level["layerInstances"])
-                        .iter()
-                        .flat_map(|layer| items(&layer["entityInstances"]))
-                        .any(|entity| fields_use_value(&entity["fieldInstances"]))
-            })
-            || items(&defs["layers"]).iter().any(|layer| {
-                let biome_field = &layer["biomeFieldUid"];
-                biome_field.is_number()
-                    && items(&defs["levelFields"])
-                        .iter()
-                        .any(|field| field["uid"] == *biome_field && base(field) == kind)
-                    && items(&layer["autoRuleGroups"])
-                        .iter()
-                        .flat_map(|group| items(&group["requiredBiomeValues"]))
-                        .any(|v| v == value)
-            })
-    }
-    pub fn remove_enum_value(&mut self, uid: i64, value: &str) -> Result<()> {
-        self.edit_document(|p| {
-            let e = p.json["defs"]["enums"]
-                .as_array_mut()
-                .and_then(|es| es.iter_mut().find(|e| e["uid"] == uid))
-                .ok_or_else(|| invalid("enum definition missing"))?;
-            let name = e["identifier"].as_str().unwrap_or("").to_owned();
-            let vs = e["values"]
-                .as_array_mut()
-                .ok_or_else(|| invalid("enum values missing"))?;
-            let before = vs.len();
-            vs.retain(|v| v["id"] != value);
-            if before == vs.len() {
-                return Err(invalid("enum value missing"));
-            }
-            let style = FieldEnums::from_project(p).identifier_style.to_owned();
-            let uids: Vec<_> = field_defs(p)
-                .into_iter()
-                .filter(|d| base(d) == format!("LocalEnum.{name}"))
-                .filter_map(|d| d["uid"].as_i64())
-                .collect();
-            for uid in &uids {
-                let d = field_def_mut(p, *uid).expect("found field");
-                if local_enum_matches(&wrapper_value(&d["defaultOverride"], 1), value, &style) {
-                    d["defaultOverride"] = Value::Null;
-                }
-            }
-            for key in p.level_keys() {
-                let l = p
-                    .level_summary_mut(key)
-                    .ok_or_else(|| invalid("level missing"))?;
-                visit_fields_mut(l, |f| {
-                    if uids.iter().any(|uid| f["defUid"] == *uid)
-                        && let Some(vs) = f["realEditorValues"].as_array_mut()
-                    {
-                        for v in vs {
-                            if local_enum_matches(&wrapper_value(v, 2), value, &style) {
-                                *v = Value::Null;
-                            }
-                        }
-                    }
-                });
-            }
-            update_enum_uses(p, uid, &uids, value, None)
-        })
-    }
-}
-impl Project {
-    pub(crate) fn rename_enum_type_cache(
-        &mut self,
-        kind: &str,
-        old: &str,
-        new: &str,
-    ) -> Result<()> {
-        let prefix = if kind == "externalEnums" {
-            "ExternEnum"
-        } else {
-            "LocalEnum"
-        };
-        let old_type = format!("{prefix}.{old}");
-        let new_type = format!("{prefix}.{new}");
-        let defs = field_defs(self);
-        for d in defs {
-            if base(&d) == old_type {
-                let uid = d["uid"]
-                    .as_i64()
-                    .ok_or_else(|| invalid("field UID missing"))?;
-                field_def_mut(self, uid).expect("found field")["__type"] = json!(if array(&d) {
-                    format!("Array<{new_type}>")
-                } else {
-                    new_type.clone()
-                });
-            }
-        }
-        refresh_fields(self)
-    }
-    pub fn update_enum_definition(&mut self, uid: i64, patch: &Value) -> Result<()> {
-        Self::validate_tag_patch(patch, &["tags"])?;
-        self.edit_document(|p| {
-            let fields = patch
-                .as_object()
-                .ok_or_else(|| invalid("enum patch must be an object"))?;
-            if fields.contains_key("uid") {
-                return Err(invalid("enum UID is immutable"));
-            }
-            if let Some(values) = patch.get("values") {
-                let values = values
-                    .as_array()
-                    .ok_or_else(|| invalid("enum values must be an array"))?;
-                let removed: Vec<_> = p
-                    .definition("enums", uid)
-                    .ok_or_else(|| invalid("enum definition missing"))?["values"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|old| {
-                        old["id"]
-                            .as_str()
-                            .filter(|id| !values.iter().any(|new| new["id"] == *id))
-                            .map(str::to_owned)
-                    })
-                    .collect();
-                for value in removed {
-                    p.remove_enum_value(uid, &value)?;
-                }
-            }
-            if let Some(identifier) = patch.get("identifier") {
-                let name = identifier.as_str().ok_or_else(invalid_enum_identifier)?;
-                p.rename_definition("enums", uid, name)?;
-            }
-            let d = p.json["defs"]["enums"]
-                .as_array_mut()
-                .and_then(|ds| ds.iter_mut().find(|d| d["uid"] == uid))
-                .ok_or_else(|| invalid("enum definition missing"))?;
-            for (k, v) in fields {
-                d[k] = v.clone();
-            }
-            let values = d["values"]
-                .as_array()
-                .ok_or_else(|| invalid("enum values must be an array"))?;
-            let mut names = std::collections::BTreeSet::new();
-            for value in values {
-                let id = value["id"]
-                    .as_str()
-                    .filter(|s| valid_identifier(s))
-                    .ok_or_else(invalid_enum_identifier)?;
-                if !names.insert(id) {
-                    return Err(invalid("duplicate enum value identifier"));
                 }
             }
             refresh_fields(p)
@@ -1932,27 +1595,6 @@ fn symmetry(
         }
     }
     tidy_symmetric_refs(p, uid, &touched, edited)
-}
-impl Project {
-    pub(crate) fn remove_enum_field_definitions(&mut self, name: &str, kind: &str) -> Result<()> {
-        let public = format!(
-            "{}.{name}",
-            if kind == "enums" {
-                "LocalEnum"
-            } else {
-                "ExternEnum"
-            }
-        );
-        let fields: Vec<_> = field_defs(self)
-            .into_iter()
-            .filter(|d| base(d) == public)
-            .filter_map(|d| d["uid"].as_i64())
-            .collect();
-        for uid in fields {
-            self.remove_field_definition(uid)?;
-        }
-        Ok(())
-    }
 }
 fn compile_regex(pattern: &str) -> Result<regress::Regex> {
     let (body, flags) = pattern
@@ -2112,86 +1754,19 @@ pub(crate) fn offset_point_fields(
 impl Project {
     pub fn reorder_field_definition(&mut self, uid: i64, index: usize) -> Result<()> {
         self.edit_document(|p| {
-            field_def(p, uid)?;
-            let owner = p.json["defs"]["entities"].as_array().and_then(|es| {
-                es.iter().position(|e| {
-                    e["fieldDefs"]
-                        .as_array()
-                        .is_some_and(|fs| fs.iter().any(|f| f["uid"] == uid))
+            let (fields, from) = field_lists_mut(p)
+                .find_map(|list| {
+                    let index = list.iter().position(|field| field["uid"] == uid)?;
+                    Some((list, index))
                 })
-            });
-            let fields = if let Some(i) = owner {
-                p.json["defs"]["entities"][i]["fieldDefs"].as_array_mut()
-            } else {
-                p.json["defs"]["levelFields"].as_array_mut()
-            }
-            .ok_or_else(|| invalid("field definitions missing"))?;
+                .ok_or_else(|| invalid("field definition not found"))?;
             if index >= fields.len() {
                 return Err(invalid("field index outside definition list"));
             }
-            let from = fields
-                .iter()
-                .position(|f| f["uid"] == uid)
-                .expect("found field");
             let field = fields.remove(from);
             fields.insert(index, field);
             p.refresh_derived_data()
         })
-    }
-}
-fn update_enum_uses(
-    p: &mut Project,
-    enum_uid: i64,
-    fields: &[i64],
-    old: &str,
-    new: Option<&str>,
-) -> Result<()> {
-    let mut affects_tiles = false;
-    if let Some(layers) = p.json["defs"]["layers"].as_array_mut() {
-        for layer in layers {
-            if !fields.iter().any(|uid| layer["biomeFieldUid"] == *uid) {
-                continue;
-            }
-            affects_tiles = true;
-            if let Some(groups) = layer["autoRuleGroups"].as_array_mut() {
-                for group in groups {
-                    if let Some(values) = group["requiredBiomeValues"].as_array_mut() {
-                        for v in values.iter_mut() {
-                            if *v == old {
-                                *v = new.map_or(Value::Null, |v| json!(v));
-                            }
-                        }
-                        values.retain(|v| !v.is_null());
-                        if values.len() <= 1 {
-                            group["biomeRequirementMode"] = json!(0);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(tilesets) = p.json["defs"]["tilesets"].as_array_mut() {
-        for tileset in tilesets {
-            if tileset["tagsSourceEnumUid"] != enum_uid {
-                continue;
-            }
-            if let Some(tags) = tileset["enumTags"].as_array_mut() {
-                if let Some(new) = new {
-                    for tag in tags {
-                        if tag["enumValueId"] == old {
-                            tag["enumValueId"] = json!(new);
-                        }
-                    }
-                } else {
-                    tags.retain(|tag| tag["enumValueId"] != old);
-                }
-            }
-        }
-    }
-    if affects_tiles {
-        p.refresh_auto_and_derived()
-    } else {
-        refresh_fields(p)
     }
 }
 fn tidy_symmetric_refs(

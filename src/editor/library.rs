@@ -2,6 +2,8 @@ use super::*;
 use crate::app::chrome::ActionTooltip as _;
 use serde_json::json;
 mod home_layout;
+mod palette_cells;
+use palette_cells::PaletteKind;
 
 fn tag_enum<'a>(project: &'a Project, tileset: &Value) -> Option<&'a Value> {
     let uid = tileset["tagsSourceEnumUid"].as_i64()?;
@@ -62,72 +64,6 @@ fn palette_group(
     } else {
         ui.add_space(2.);
     }
-}
-
-fn palette_fill(color: Color32, selected: bool) -> Color32 {
-    if selected {
-        color.lerp_to_gamma(Color32::WHITE, 0.66)
-    } else {
-        color.lerp_to_gamma(Color32::from_rgb(49, 56, 67), 0.72)
-    }
-}
-
-fn palette_item(
-    painter: &egui::Painter,
-    rect: Rect,
-    color: Color32,
-    selected: bool,
-    hovered: bool,
-    list: bool,
-) -> Color32 {
-    let fill = palette_fill(color, selected);
-    painter.rect_filled(rect, 0., fill);
-    if list {
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, egui::vec2(6., rect.height())),
-            0.,
-            color,
-        );
-    }
-    if selected || hovered {
-        painter.rect_stroke(
-            rect,
-            0.,
-            Stroke::new(1_f32, Color32::WHITE),
-            StrokeKind::Inside,
-        );
-    }
-    if selected {
-        Color32::BLACK
-    } else {
-        color.lerp_to_gamma(Color32::WHITE, 0.3)
-    }
-}
-
-fn palette_caption(ui: &egui::Ui, rect: Rect, list: bool, name: &str, color: Color32) -> bool {
-    let (area, align, style) = if list {
-        (
-            rect.with_min_x(rect.left() + 58.)
-                .with_max_x(rect.right() - 4.),
-            Align2::LEFT_CENTER,
-            egui::TextStyle::Body,
-        )
-    } else {
-        (
-            rect.with_min_y(rect.top() + rect.width())
-                .shrink2(egui::vec2(2., 0.)),
-            Align2::CENTER_CENTER,
-            egui::TextStyle::Small,
-        )
-    };
-    panels::source_controls::single_line_text(
-        ui,
-        area,
-        align,
-        name,
-        style.resolve(ui.style()),
-        color,
-    )
 }
 
 #[derive(Clone)]
@@ -552,90 +488,14 @@ impl EditorApp {
                                     }
                                     has_matches = true;
                                     let draw = |ui: &mut egui::Ui| {
-                                        let width = if columns == 1 {
-                                            ui.available_width()
-                                        } else {
-                                            (ui.available_width() - (columns - 1) as f32)
-                                                / columns as f32
-                                        };
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = egui::vec2(1., 1.);
-                                            for value in &group {
-                                                let id =
-                                                    value["value"].as_i64().unwrap_or(1) as i32;
-                                                let (rect, response) = ui.allocate_exact_size(
-                                                    egui::vec2(
-                                                        width,
-                                                        if columns == 1 {
-                                                            46.
-                                                        } else {
-                                                            width + 18.
-                                                        },
-                                                    ),
-                                                    Sense::click(),
-                                                );
-                                                let selected = self.int_value == id;
-                                                let color =
-                                                    theme::color(text(value, "color", "#ffcc00"));
-                                                let text_color = palette_item(
-                                                    ui.painter(),
-                                                    rect,
-                                                    color,
-                                                    selected,
-                                                    response.hovered(),
-                                                    columns == 1,
-                                                );
-                                                let icon = Rect::from_center_size(
-                                                    if columns == 1 {
-                                                        egui::pos2(
-                                                            rect.left() + 33.,
-                                                            rect.center().y,
-                                                        )
-                                                    } else {
-                                                        egui::pos2(
-                                                            rect.center().x,
-                                                            rect.top() + width / 2.,
-                                                        )
-                                                    },
-                                                    Vec2::splat(if columns == 1 {
-                                                        34.
-                                                    } else {
-                                                        (width - 4.).max(4.)
-                                                    }),
-                                                );
-                                                let border = if columns == 1 {
-                                                    Stroke::new(
-                                                        1_f32,
-                                                        color.lerp_to_gamma(Color32::WHITE, 0.2),
-                                                    )
-                                                } else {
-                                                    Stroke::NONE
-                                                };
-                                                ui.painter().rect(
-                                                    icon,
-                                                    2.,
-                                                    color.lerp_to_gamma(Color32::BLACK, 0.5),
-                                                    border,
-                                                    StrokeKind::Inside,
-                                                );
-                                                if !value["tile"].is_null() {
-                                                    paint_tile(
-                                                        ctx,
-                                                        ui.painter(),
-                                                        icon.shrink(border.width),
-                                                        project,
-                                                        &value["tile"],
-                                                        &mut self.assets,
-                                                    );
-                                                }
-                                                let name=definition_names::label(value,"");
-                                                if !name.is_empty() && (palette_caption(ui, rect, columns == 1, name, text_color) || definition_names::display_name(value).is_some()){
-                                                    response.clone().detail_tooltip(definition_names::choice(value,name).as_ref());
-                                                }
-                                                if response.clicked() {
-                                                    self.int_value = id;
-                                                    brush_picked = true;
-                                                }
+                                        PaletteKind::IntGrid.show(ui, columns, &group, |ui, value, cell| {
+                                            let id = value["value"].as_i64().unwrap_or(1) as i32;
+                                            if cell.visible(ui) {
+                                                cell.paint_int_grid(ui, project, value, self.int_value == id, &mut self.assets);
+                                            }
+                                            if cell.response.clicked() {
+                                                self.int_value = id;
+                                                brush_picked = true;
                                             }
                                         });
                                     };
@@ -675,6 +535,7 @@ impl EditorApp {
                                     self.entity_uid =
                                         definitions.first().and_then(|e| e["uid"].as_i64());
                                 }
+                                let scene_index = canvas::SceneIndex::new(project);
                                 let groups = panels::source_controls::group_by_tags(definitions);
                                 let grouped = groups.len() > 1;
                                 for (tag, mut group) in groups {
@@ -686,83 +547,24 @@ impl EditorApp {
                                     }
                                     has_matches = true;
                                     let draw = |ui: &mut egui::Ui| {
-                                        let width = if columns == 1 {
-                                            ui.available_width()
-                                        } else {
-                                            (ui.available_width() - (columns - 1) as f32)
-                                                / columns as f32
-                                        };
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = egui::vec2(1., 1.);
-                                            for def in &group {
-                                                let uid = def["uid"].as_i64().unwrap_or(-1);
-                                                let color =
-                                                    theme::color(text(def, "color", "#ffcc00"));
-                                                let (rect, response) = ui.allocate_exact_size(
-                                                    egui::vec2(
-                                                        width,
-                                                        if columns == 1 {
-                                                            44.
-                                                        } else {
-                                                            width + 20.
-                                                        },
-                                                    ),
-                                                    Sense::click(),
-                                                );
-                                                let selected = self.entity_uid == Some(uid);
-                                                let text_color = palette_item(
-                                                    ui.painter(),
-                                                    rect,
-                                                    color,
-                                                    selected,
-                                                    response.hovered(),
-                                                    columns == 1,
-                                                );
-                                                let preview = Rect::from_min_size(
-                                                    rect.min
-                                                        + if columns == 1 {
-                                                            egui::vec2(14., 6.)
-                                                        } else {
-                                                            egui::vec2(2., 2.)
-                                                        },
-                                                    if columns == 1 {
-                                                        Vec2::splat(32.)
-                                                    } else {
-                                                        Vec2::splat((width - 4.).max(4.))
-                                                    },
-                                                );
-                                                canvas::entity_preview(
-                                                    ctx,
-                                                    ui.painter(),
-                                                    preview,
-                                                    project,
-                                                    def,
-                                                    &mut self.assets,
-                                                );
-                                                let caption = definition_names::Caption::entity(def, locale::tr(ui, "Entity"));
-                                                let elided = if columns == 1 {
-                                                    caption.paint(ui, rect.with_min_x(rect.left() + 58.).with_max_x(rect.right() - 4.),
-                                                        egui::TextStyle::Body.resolve(ui.style()), text_color, palette_fill(color, selected))
-                                                } else {
-                                                    palette_caption(ui, rect, false, &caption.name, text_color)
-                                                };
-                                                if response.clicked() {
-                                                    self.entity_uid = Some(uid);
-                                                    brush_picked = true;
-                                                }
-                                                if response.hovered() {
-                                                    caption.tooltip(&response, elided);
-                                                }
-                                                egui::Popup::context_menu(&response)
-                                                    .frame(panels::source_controls::context_menu_frame(ui.style()))
-                                                    .show(|ui| {
-                                                        if panels::source_controls::context_menu_item(ui, "Edit entity definition").clicked() {
-                                                            self.definition_uid = Some(uid);
-                                                            open_definition = Some(uid);
-                                                            ui.close();
-                                                        }
-                                                    });
+                                        PaletteKind::Entity.show(ui, columns, &group, |ui, def, cell| {
+                                            let uid = def["uid"].as_i64().unwrap_or(-1);
+                                            if cell.visible(ui) {
+                                                cell.paint_entity(ui, &scene_index, def, self.entity_uid == Some(uid), &mut self.assets);
                                             }
+                                            if cell.response.clicked() {
+                                                self.entity_uid = Some(uid);
+                                                brush_picked = true;
+                                            }
+                                            egui::Popup::context_menu(&cell.response)
+                                                .frame(panels::source_controls::context_menu_frame(ui.style()))
+                                                .show(|ui| {
+                                                    if panels::source_controls::context_menu_item(ui, "Edit entity definition").clicked() {
+                                                        self.definition_uid = Some(uid);
+                                                        open_definition = Some(uid);
+                                                        ui.close();
+                                                    }
+                                                });
                                         });
                                     };
                                     if grouped {
@@ -2307,6 +2109,140 @@ mod tests {
                 assert_eq!((app.entity_uid, app.int_value), (selected, 2));
             }
         }
+    }
+
+    #[test]
+    fn clipped_palettes_keep_cells_clickable_after_scrolling_to_the_end() {
+        for kind in ["Entities", "IntGrid"] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let mut project = Project::new();
+            let layer = project.add_layer("Palette", kind, 16).unwrap();
+            let iid = text(&project.json, "iid", "").to_owned();
+            if kind == "Entities" {
+                project.json["defs"]["entities"] = (0..64)
+                    .map(|i| json!({"identifier":format!("A{i}"),"uid":100+i,"width":16,"height":16}))
+                    .collect();
+            } else {
+                project.json["defs"]["layers"][0]["intGridValues"] = (0..64)
+                    .map(|i| json!({"identifier":format!("A{i}"),"value":i+1}))
+                    .collect();
+            }
+            let mut app = EditorApp::empty();
+            app.set_project(project);
+            let mut frame = |scroll: bool, events: Vec<egui::Event>| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(280., 320.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if scroll {
+                                let id = ui.make_persistent_id(egui::Id::new((
+                                    "palette-items",
+                                    Some(iid.as_str()),
+                                    layer,
+                                )));
+                                let mut state = egui::scroll_area::State::load(ctx, id).unwrap();
+                                state.offset.y = 10000.;
+                                state.store(ctx, id);
+                            }
+                            app.library_palette(ctx, ui);
+                        });
+                    },
+                )
+            };
+            let label = |out: &egui::FullOutput, name: &str| {
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+            };
+            let first = frame(false, vec![]);
+            assert!(label(&first, "A0").is_some());
+            assert!(label(&first, "A63").is_none());
+            frame(true, vec![]);
+            let last = frame(false, vec![]);
+            assert!(label(&last, "A0").is_none());
+            let pos = label(&last, "A63").unwrap();
+            for pressed in [true, false] {
+                frame(
+                    false,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            if kind == "Entities" {
+                assert_eq!(app.entity_uid, Some(163));
+            } else {
+                assert_eq!(app.int_value, 64);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual clipped entity palette benchmark"]
+    fn benchmark_clipped_entity_palette() {
+        use std::time::{Duration, Instant};
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut project = Project::new();
+        project.add_layer("Objects", "Entities", 16).unwrap();
+        let uid = project.add_entity_def("First", 16, 16).unwrap();
+        let template = project.json["defs"]["entities"][0].clone();
+        project.json["defs"]["entities"] = (0..512)
+            .map(|i| {
+                let mut def = template.clone();
+                def["identifier"] = json!(format!("Actor{i}"));
+                def["uid"] = json!(uid + i);
+                def
+            })
+            .collect();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280., 600.));
+        let mut frames = [Duration::ZERO; 6];
+        for time in &mut frames {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let start = Instant::now();
+                        app.library_palette(ctx, ui);
+                        *time = start.elapsed();
+                    });
+                },
+            );
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()=="Actor0"))
+            );
+            assert_eq!(app.entity_uid, Some(uid));
+        }
+        frames[1..].sort_unstable();
+        eprintln!(
+            "512 entity definitions, clipped palette: median {:?}",
+            frames[3]
+        );
     }
 
     #[test]

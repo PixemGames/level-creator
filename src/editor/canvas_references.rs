@@ -77,10 +77,7 @@ pub(super) fn menu(
         .iter()
         .any(|f| matches!(f["__type"].as_str(), Some("EntityRef" | "Array<EntityRef>")))
     {
-        for level in project
-            .iter_level_keys()
-            .filter_map(|k| project.level_summary(k))
-        {
+        for (_, level) in project.iter_level_summaries() {
             for link in labeled_links(project, level).filter(|link| link.iid == iid) {
                 let mut item = Row::new(link_name(ctx, &link, true), Command::Follow(links.len()));
                 item.detail = Some(format!(

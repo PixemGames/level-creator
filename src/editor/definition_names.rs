@@ -4,6 +4,7 @@ use chrome::ActionTooltip as _;
 use eframe::egui::{self, Align2, Color32, FontId, Rect};
 use ldtk_core::{Error, Project, Result};
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub(crate) use ldtk_core::display_name;
 
@@ -51,10 +52,49 @@ pub(super) fn entity_by_uid(project: &Project, uid: i64) -> Option<&Value> {
 }
 
 pub(crate) fn entity<'a>(project: &'a Project, instance: &'a Value) -> &'a str {
+    entity_label(instance, || entity_def(project, instance))
+}
+
+fn entity_label<'a>(
+    instance: &'a Value,
+    definition: impl FnOnce() -> Option<&'a Value>,
+) -> &'a str {
     display_name(instance).unwrap_or_else(|| {
         let fallback = instance["__identifier"].as_str().unwrap_or("Entity");
-        entity_def(project, instance).map_or(fallback, |def| label(def, fallback))
+        definition().map_or(fallback, |def| label(def, fallback))
     })
+}
+
+/// One borrowed lookup per scene or search pass. Match the first definition,
+/// including when inspecting a project that still needs duplicate UID repair.
+pub(crate) struct EntityDefinitions<'a> {
+    by_uid: HashMap<&'a Value, &'a Value>,
+}
+
+impl<'a> EntityDefinitions<'a> {
+    pub(crate) fn new(project: &'a Project) -> Self {
+        let defs = project.json["defs"]["entities"].as_array();
+        let mut by_uid = HashMap::with_capacity(defs.map_or(0, Vec::len));
+        for def in defs.into_iter().flatten() {
+            by_uid.entry(&def["uid"]).or_insert(def);
+        }
+        Self { by_uid }
+    }
+
+    pub(crate) fn get(&self, instance: &Value) -> Option<&'a Value> {
+        self.by_uid.get(&instance["defUid"]).copied()
+    }
+
+    pub(crate) fn label(&self, instance: &'a Value) -> &'a str {
+        entity_label(instance, || {
+            instance["defUid"].as_i64()?;
+            self.get(instance)
+        })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &'a Value> + '_ {
+        self.by_uid.values().copied()
+    }
 }
 
 pub(super) fn matches(def: &Value, query: &str) -> bool {
@@ -282,6 +322,34 @@ mod tests {
         p.disable_multiworlds().unwrap();
         assert_eq!(display_name(&p.json), Some("草原"));
         assert_eq!(p.json["levelEditor"]["extra"], 42);
+    }
+
+    #[test]
+    fn indexed_entity_names_match_single_lookups_and_keep_first_definition() {
+        let mut project = Project::new();
+        project.json["defs"]["entities"] = json!([
+            {"uid":1,"identifier":"Chest","levelEditor":{"displayName":" 宝箱 "}},
+            {"uid":1,"identifier":"Duplicate"},
+            {"uid":2,"identifier":"Lantern"},
+            {"uid":3},
+            {"identifier":"MissingUid"}
+        ]);
+        let defs = EntityDefinitions::new(&project);
+        for (entity, expected) in [
+            (json!({"defUid":1}), "宝箱"),
+            (
+                json!({"defUid":1,"levelEditor":{"displayName":"入口"}}),
+                "入口",
+            ),
+            (json!({"defUid":2,"__identifier":"OldName"}), "Lantern"),
+            (json!({"defUid":3,"__identifier":"Actor"}), "Actor"),
+            (json!({"defUid":4,"__identifier":"Deleted"}), "Deleted"),
+            (json!({"__identifier":"Unknown"}), "Unknown"),
+            (json!({}), "Entity"),
+        ] {
+            assert_eq!(defs.label(&entity), expected);
+            assert_eq!(defs.label(&entity), super::entity(&project, &entity));
+        }
     }
 
     #[test]

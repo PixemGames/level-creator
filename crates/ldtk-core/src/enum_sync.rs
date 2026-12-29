@@ -245,77 +245,154 @@ fn strip_comments(raw: &str) -> String {
     out
 }
 fn enum_type(v: &Value, id: &str, uid: i64) -> bool {
-    let public = v["__type"]
-        .as_str()
-        .unwrap_or("")
+    let public = s(v, "__type")
         .trim_start_matches("Array<")
         .trim_end_matches('>');
-    public == format!("ExternEnum.{id}")
-        || public == format!("LocalEnum.{id}")
-        || v["type"] == format!("F_Enum({uid})")
+    public
+        .strip_prefix("ExternEnum.")
+        .or_else(|| public.strip_prefix("LocalEnum."))
+        == Some(id)
+        || v["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("F_Enum(") && t == format!("F_Enum({uid})"))
         || v["type"]["id"] == "F_Enum" && v["type"]["params"][0] == uid
 }
-fn contains(value: &Value, target: &str) -> bool {
-    match value {
-        Value::String(s) => s == target,
-        Value::Array(a) => a.iter().any(|v| contains(v, target)),
-        Value::Object(o) => o.get("params").is_some_and(|v| contains(v, target)),
-        _ => false,
+
+// Rename targets must exist in the new source, so they cannot themselves
+// be removed. Resolve all values of one enum in a single document walk.
+struct EnumChanges<'a> {
+    id: &'a str,
+    uid: i64,
+    values: indexmap::IndexMap<&'a str, Option<&'a str>>,
+}
+
+impl EnumChanges<'_> {
+    fn contains_removal(&self, value: &Value) -> bool {
+        match value {
+            Value::String(s) => self.values.get(s.as_str()).is_some_and(Option::is_none),
+            Value::Array(a) => a.iter().any(|v| self.contains_removal(v)),
+            Value::Object(o) => o.get("params").is_some_and(|v| self.contains_removal(v)),
+            _ => false,
+        }
+    }
+
+    fn in_use(&self, v: &Value, whole_enum: bool) -> bool {
+        match v {
+            Value::Object(o) => {
+                (enum_type(v, self.id, self.uid)
+                    && (whole_enum
+                        || self.contains_removal(&v["__value"])
+                        || self.contains_removal(&v["defaultOverride"])))
+                    || o.values().any(|v| self.in_use(v, whole_enum))
+            }
+            Value::Array(a) => a.iter().any(|v| self.in_use(v, whole_enum)),
+            _ => false,
+        }
+    }
+
+    fn replace(&self, v: &mut Value) {
+        match v {
+            Value::String(s) => {
+                if let Some(to) = self.values.get(s.as_str()) {
+                    *v = json!(to);
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    self.replace(v);
+                }
+            }
+            Value::Object(o) => {
+                if let Some(params) = o.get_mut("params") {
+                    if self.contains_removal(params) {
+                        *v = Value::Null;
+                    } else {
+                        self.replace(params);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn remap_fields(&self, v: &mut Value) {
+        if v.is_object() && enum_type(v, self.id, self.uid) {
+            for key in ["__value", "realEditorValues", "defaultOverride"] {
+                if let Some(v) = v.get_mut(key) {
+                    self.replace(v);
+                }
+            }
+        }
+        match v {
+            Value::Object(o) => {
+                for v in o.values_mut() {
+                    self.remap_fields(v);
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    self.remap_fields(v);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn remap_tags(&self, tileset: &mut Value) -> Result<()> {
+        if tileset["tagsSourceEnumUid"] != self.uid {
+            return Ok(());
+        }
+        let mut tags = tileset["enumTags"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        tags.retain(|tag| {
+            tag["enumValueId"]
+                .as_str()
+                .is_none_or(|id| !matches!(self.values.get(id), Some(None)))
+        });
+        // A rename may join multiple tags. Preserve the original merge order,
+        // including the initial deduplication of tags in imported documents.
+        for (index, (&from, &to)) in self.values.iter().enumerate() {
+            if index > 0 && to.is_none() {
+                continue;
+            }
+            let mut merged = indexmap::IndexMap::<Value, Value>::with_capacity(tags.len());
+            for mut tag in tags {
+                if let Some(to) = to
+                    && tag["enumValueId"] == from
+                {
+                    tag["enumValueId"] = json!(to);
+                }
+                if let Some(existing) = merged.get_mut(&tag["enumValueId"]) {
+                    if let Some(tiles) = tag.get_mut("tileIds").and_then(Value::as_array_mut)
+                        && !tiles.is_empty()
+                    {
+                        let dest = existing
+                            .get_mut("tileIds")
+                            .and_then(Value::as_array_mut)
+                            .ok_or_else(|| {
+                                Error::Invalid(
+                                    "cannot merge enum tags without a tileIds array".into(),
+                                )
+                            })?;
+                        for tile in tiles.drain(..) {
+                            if !dest.contains(&tile) {
+                                dest.push(tile);
+                            }
+                        }
+                    }
+                } else {
+                    merged.insert(tag["enumValueId"].clone(), tag);
+                }
+            }
+            tags = merged.into_values().collect();
+        }
+        tileset["enumTags"] = Value::Array(tags);
+        Ok(())
     }
 }
-fn used(v: &Value, id: &str, uid: i64, value: Option<&str>) -> bool {
-    match v {
-        Value::Object(o) => {
-            (enum_type(v, id, uid)
-                && value.is_none_or(|value| {
-                    contains(&v["__value"], value) || contains(&v["defaultOverride"], value)
-                }))
-                || o.values().any(|v| used(v, id, uid, value))
-        }
-        Value::Array(a) => a.iter().any(|v| used(v, id, uid, value)),
-        _ => false,
-    }
-}
-fn replace_value(v: &mut Value, from: &str, to: Option<&str>) {
-    match v {
-        Value::String(s) if s == from => *v = to.map(|s| json!(s)).unwrap_or(Value::Null),
-        Value::Array(a) => {
-            for v in a {
-                replace_value(v, from, to);
-            }
-        }
-        Value::Object(o) => {
-            if to.is_none() && o.get("params").is_some_and(|value| contains(value, from)) {
-                *v = Value::Null;
-            } else if let Some(v) = o.get_mut("params") {
-                replace_value(v, from, to);
-            }
-        }
-        _ => (),
-    }
-}
-fn remap_field_values(v: &mut Value, id: &str, uid: i64, from: &str, to: Option<&str>) {
-    if enum_type(v, id, uid) {
-        for key in ["__value", "realEditorValues", "defaultOverride"] {
-            if let Some(v) = v.get_mut(key) {
-                replace_value(v, from, to);
-            }
-        }
-    }
-    match v {
-        Value::Object(o) => {
-            for v in o.values_mut() {
-                remap_field_values(v, id, uid, from, to);
-            }
-        }
-        Value::Array(a) => {
-            for v in a {
-                remap_field_values(v, id, uid, from, to);
-            }
-        }
-        _ => (),
-    }
-}
+
 fn rename_enum_types(v: &mut Value, from: &str, to: &str) {
     match v {
         Value::Object(o) => {
@@ -531,27 +608,26 @@ impl Project {
             .cloned()
             .collect();
         let mut report = EnumSyncReport::default();
-        let mut removals = Vec::new();
+        let mut changes = Vec::new();
         for e in &old {
             let id = s(e, "identifier");
-            let enum_uid = n(e, "uid");
             let new = parsed.iter().find(|p| p.identifier == id);
             if new.is_none() {
                 report.removed.push(id.into());
-                let is_used = candidate
-                    .native_root_values()
-                    .any(|v| used(v, id, enum_uid, None))
-                    || candidate
-                        .external_levels
-                        .summaries()
-                        .any(|v| used(v, id, enum_uid, None));
-                if is_used && !allow_removals {
-                    report.requires_confirmation = true;
-                }
             }
+            let available: BTreeSet<_> = new
+                .into_iter()
+                .flat_map(|e| &e.values)
+                .map(|v| s(v, "id"))
+                .collect();
+            let mut edit = EnumChanges {
+                id,
+                uid: n(e, "uid"),
+                values: Default::default(),
+            };
             for value in arr(&e["values"]) {
                 let value_id = s(value, "id");
-                if new.is_some_and(|e| e.values.iter().any(|v| s(v, "id") == value_id)) {
+                if available.contains(value_id) {
                     continue;
                 }
                 let rename = renames.get(&format!("{id}.{value_id}")).or_else(|| {
@@ -561,38 +637,35 @@ impl Project {
                         .and_then(|(from, _)| renames.get(&format!("{from}.{value_id}")))
                 });
                 if let Some(to) = rename
-                    && !new.is_some_and(|e| e.values.iter().any(|v| s(v, "id") == to))
+                    && !available.contains(to.as_str())
                 {
                     return Err(Error::Invalid(format!(
                         "rename target {id}.{to} not in source"
                     )));
                 }
-                let in_use = candidate
-                    .native_root_values()
-                    .any(|v| used(v, id, enum_uid, Some(value_id)))
-                    || candidate
-                        .external_levels
-                        .summaries()
-                        .any(|v| used(v, id, enum_uid, Some(value_id)));
-                if in_use && rename.is_none() && !allow_removals {
-                    report.requires_confirmation = true;
-                }
                 report.removed.push(format!("{id}.{value_id}"));
-                removals.push((
-                    id.to_owned(),
-                    enum_uid,
-                    value_id.to_owned(),
-                    rename.cloned(),
-                ));
+                edit.values.insert(value_id, rename.map(String::as_str));
+            }
+            if !allow_removals
+                && !report.requires_confirmation
+                && (new.is_none() || edit.values.values().any(Option::is_none))
+            {
+                report.requires_confirmation = candidate
+                    .native_root_values()
+                    .chain(candidate.external_levels.summaries())
+                    .any(|v| edit.in_use(v, new.is_none()));
+            }
+            if !edit.values.is_empty() {
+                changes.push(edit);
             }
         }
         if report.requires_confirmation {
             return Ok(report);
         }
-        for (id, enum_uid, from, to) in removals {
+        for edit in changes {
             let biome_fields: BTreeSet<_> = arr(&candidate.json["defs"]["levelFields"])
                 .iter()
-                .filter(|f| enum_type(f, &id, enum_uid))
+                .filter(|f| enum_type(f, edit.id, edit.uid))
                 .map(|f| n(f, "uid"))
                 .collect();
             for layer in candidate.json["defs"]["layers"].as_array_mut().unwrap() {
@@ -602,11 +675,11 @@ impl Project {
                 {
                     for group in layer["autoRuleGroups"].as_array_mut().into_iter().flatten() {
                         let required = &mut group["requiredBiomeValues"];
-                        if !allow_removals && to.is_none() && contains(required, &from) {
+                        if !allow_removals && edit.contains_removal(required) {
                             report.requires_confirmation = true;
                             return Ok(report);
                         }
-                        replace_value(required, &from, to.as_deref());
+                        edit.replace(required);
                         if let Some(values) = required.as_array_mut() {
                             values.retain(|v| !v.is_null());
                         }
@@ -614,40 +687,13 @@ impl Project {
                 }
             }
             for field in candidate.native_root_values_mut() {
-                remap_field_values(field, &id, enum_uid, &from, to.as_deref());
+                edit.remap_fields(field);
             }
             for level in candidate.external_levels.summaries_mut() {
-                remap_field_values(level, &id, enum_uid, &from, to.as_deref());
+                edit.remap_fields(level);
             }
             for tileset in candidate.json["defs"]["tilesets"].as_array_mut().unwrap() {
-                if tileset["tagsSourceEnumUid"] == enum_uid {
-                    let mut tags = Vec::<Value>::new();
-                    for mut tag in arr(&tileset["enumTags"]).to_vec() {
-                        if tag["enumValueId"] == from {
-                            if let Some(to) = &to {
-                                tag["enumValueId"] = json!(to);
-                            } else {
-                                continue;
-                            }
-                        }
-                        if let Some(existing) = tags
-                            .iter_mut()
-                            .find(|entry| entry["enumValueId"] == tag["enumValueId"])
-                        {
-                            for tile in arr(&tag["tileIds"]) {
-                                if !arr(&existing["tileIds"]).contains(tile) {
-                                    existing["tileIds"]
-                                        .as_array_mut()
-                                        .unwrap()
-                                        .push(tile.clone());
-                                }
-                            }
-                        } else {
-                            tags.push(tag);
-                        }
-                    }
-                    tileset["enumTags"] = json!(tags);
-                }
+                edit.remap_tags(tileset)?;
             }
         }
         let checksum = md5_hex(source.as_bytes());
@@ -788,13 +834,7 @@ impl Project {
                 tileset["enumTags"] = json!([]);
             }
         }
-        let removed_fields: Vec<_> = arr(&candidate.json["defs"]["levelFields"])
-            .iter()
-            .chain(
-                arr(&candidate.json["defs"]["entities"])
-                    .iter()
-                    .flat_map(|e| arr(&e["fieldDefs"])),
-            )
+        let removed_fields = crate::field_edit::field_definitions(&candidate)
             .filter(|field| {
                 removed_enums
                     .iter()
@@ -802,9 +842,7 @@ impl Project {
             })
             .map(|f| n(f, "uid"))
             .collect();
-        for uid in removed_fields {
-            candidate.remove_field_definition(uid)?;
-        }
+        candidate.remove_fields_in_edit(&removed_fields)?;
         let enums = candidate.json["defs"]["externalEnums"]
             .as_array_mut()
             .ok_or_else(|| Error::Invalid("externalEnums missing".into()))?;

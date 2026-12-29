@@ -30,41 +30,12 @@ fn check_identifier(project: &Project, kind: &str, identifier: &str) -> Result<(
     Ok(())
 }
 fn next_uid(project: &Project) -> Result<i64> {
-    fn max_uid(value: &Value) -> i64 {
-        match value {
-            Value::Object(map) => map
-                .values()
-                .map(max_uid)
-                .max()
-                .unwrap_or(-1)
-                .max(map.get("uid").and_then(Value::as_i64).unwrap_or(-1)),
-            Value::Array(values) => values.iter().map(max_uid).max().unwrap_or(-1),
-            _ => -1,
-        }
-    }
-    let uid = project
-        .json
-        .get("nextUid")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(
-            project
-                .native_root_values()
-                .map(max_uid)
-                .max()
-                .unwrap_or(-1)
-                .checked_add(1)
-                .ok_or_else(|| invalid("UID overflow"))?,
-        );
+    let uid = crate::workflow::first_available_uid(project)?;
     if uid < 0 || uid >= i32::MAX as i64 {
         return Err(invalid("UID exceeds LDtk integer range"));
     }
     Ok(uid)
 }
-fn new_uuid() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BakeMode {
     Keep,
@@ -289,21 +260,16 @@ impl Project {
                 .get("layerInstances")
                 .and_then(Value::as_array)
                 .ok_or_else(|| invalid("level layerInstances must be an array"))?;
-            let csv = if kind == "IntGrid" {
-                let mut csv = Vec::new();
-                csv.try_reserve_exact(cells as usize)
-                    .map_err(|_| invalid("not enough memory for IntGrid layer"))?;
-                csv.resize(cells as usize, json!(0));
-                csv
-            } else {
-                vec![]
-            };
-            instances.push((key,json!({
+            let mut instance = json!({
                 "__identifier":identifier,"__type":kind,"__cWid":cell_width,"__cHei":cell_height,"__gridSize":grid,"__opacity":1,
                 "__pxTotalOffsetX":0,"__pxTotalOffsetY":0,"__tilesetDefUid":null,"__tilesetRelPath":null,
-                "iid":new_uuid(),"levelId":level["uid"],"layerDefUid":uid,"pxOffsetX":0,"pxOffsetY":0,"visible":true,
-                "optionalRules":[],"intGridCsv":csv,"autoLayerTiles":[],"seed":0,"overrideTilesetUid":null,"gridTiles":[],"entityInstances":[]
-            })));
+                "iid":crate::workflow::iid(),"levelId":level["uid"],"layerDefUid":uid,"pxOffsetX":0,"pxOffsetY":0,"visible":true,
+                "optionalRules":[],"intGridCsv":[],"autoLayerTiles":[],"seed":0,"overrideTilesetUid":null,"gridTiles":[],"entityInstances":[]
+            });
+            if kind == "IntGrid" {
+                instance["intGridCsv"] = crate::workflow::empty_int_grid(cells as usize)?;
+            }
+            instances.push((key, instance));
         }
         let definition = json!({
             "__type":kind,"identifier":identifier,"type":kind,"uid":uid,"doc":null,"uiColor":null,"gridSize":grid,

@@ -1,4 +1,4 @@
-use super::Project;
+use super::{ExternalLevels, Project};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -15,7 +15,64 @@ pub struct EntityMatch<'a> {
     pub entity: &'a Value,
 }
 
+/// Metadata passes can borrow definitions while updating root, world and
+/// external levels. No definition is removed from the ordered JSON object.
+pub(crate) struct LevelSummariesMut<'a> {
+    root: Option<&'a mut Value>,
+    worlds: Option<&'a mut Value>,
+    root_layout: Option<&'a str>,
+    external: &'a mut ExternalLevels,
+}
+
+impl LevelSummariesMut<'_> {
+    pub(crate) fn layout(&self, world: Option<usize>) -> Option<&str> {
+        match world {
+            Some(i) => self.worlds.as_deref()?.get(i)?["worldLayout"].as_str(),
+            None => self.root_layout,
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self, key: LevelKey) -> Option<&mut Value> {
+        let levels = match key.world {
+            Some(i) => self.worlds.as_deref_mut()?.get_mut(i)?.get_mut("levels")?,
+            None => self.root.as_deref_mut()?,
+        };
+        resolve_summary_mut(levels.get_mut(key.level)?, self.external)
+    }
+}
+
+fn resolve_summary_mut<'a>(
+    stub: &'a mut Value,
+    external: &'a mut ExternalLevels,
+) -> Option<&'a mut Value> {
+    if let Some(rel) = stub["externalRelPath"].as_str() {
+        return Some(external.0.get_mut(rel)?.summary_mut());
+    }
+    Some(stub)
+}
+
 impl Project {
+    pub(crate) fn definitions_and_summaries_mut(&mut self) -> (&Value, LevelSummariesMut<'_>) {
+        let mut defs = &Value::Null;
+        let mut summaries = LevelSummariesMut {
+            root: None,
+            worlds: None,
+            root_layout: None,
+            external: &mut self.external_levels,
+        };
+        // Iteration yields disjoint borrows even with serde_json's ordered map.
+        for (key, value) in self.json.as_object_mut().into_iter().flatten() {
+            match key.as_str() {
+                "defs" => defs = value,
+                "levels" => summaries.root = Some(value),
+                "worlds" => summaries.worlds = Some(value),
+                "worldLayout" => summaries.root_layout = value.as_str(),
+                _ => {}
+            }
+        }
+        (defs, summaries)
+    }
+
     /// Snapshot the keys when an operation needs to mutate the project during traversal.
     pub fn level_keys(&self) -> Vec<LevelKey> {
         self.iter_level_keys().collect()
@@ -56,7 +113,7 @@ impl Project {
         &self,
         world: Option<usize>,
     ) -> impl DoubleEndedIterator<Item = (LevelKey, &Value)> {
-        self.levels_in_world_from(world, 0)
+        self.levels_in_world_from(world, 0, Self::resolve_level_stub)
     }
 
     /// World layout and entity queries do not require the tile buffers.
@@ -64,17 +121,17 @@ impl Project {
         &self,
         world: Option<usize>,
     ) -> impl DoubleEndedIterator<Item = (LevelKey, &Value)> {
-        self.level_keys_in_world(world)
-            .filter_map(move |key| Some((key, self.level_summary(key)?)))
+        self.levels_in_world_from(world, 0, Self::resolve_summary_stub)
     }
 
     /// Visit available level documents starting at this slot, then continue into later worlds.
     pub fn iter_levels_from(&self, start: LevelKey) -> impl Iterator<Item = (LevelKey, &Value)> {
-        self.world_indices()
-            .skip(start.world.map_or(0, |i| i.saturating_add(1)))
-            .flat_map(move |world| {
-                self.levels_in_world_from(world, if world == start.world { start.level } else { 0 })
-            })
+        self.resolve_levels_from(start, Self::resolve_level_stub)
+    }
+
+    /// Document order, including root levels, without decoding tile buffers.
+    pub fn iter_level_summaries(&self) -> impl Iterator<Item = (LevelKey, &Value)> {
+        self.iter_level_summaries_from(LevelKey::default())
     }
 
     /// Resume a metadata scan without decoding the tile buffers of skipped levels.
@@ -82,27 +139,34 @@ impl Project {
         &self,
         start: LevelKey,
     ) -> impl Iterator<Item = (LevelKey, &Value)> {
+        self.resolve_levels_from(start, Self::resolve_summary_stub)
+    }
+
+    fn resolve_levels_from<'a>(
+        &'a self,
+        start: LevelKey,
+        resolve: impl Fn(&'a Self, &'a Value) -> Option<&'a Value> + Copy + 'a,
+    ) -> impl Iterator<Item = (LevelKey, &'a Value)> {
         self.world_indices()
             .skip(start.world.map_or(0, |i| i.saturating_add(1)))
             .flat_map(move |world| {
-                self.level_keys_in_world(world)
-                    .skip(if world == start.world { start.level } else { 0 })
+                let offset = if world == start.world { start.level } else { 0 };
+                self.levels_in_world_from(world, offset, resolve)
             })
-            .filter_map(move |key| Some((key, self.level_summary(key)?)))
     }
 
-    fn levels_in_world_from(
-        &self,
+    fn levels_in_world_from<'a>(
+        &'a self,
         world: Option<usize>,
         start: usize,
-    ) -> impl DoubleEndedIterator<Item = (LevelKey, &Value)> {
+        resolve: impl Fn(&'a Self, &'a Value) -> Option<&'a Value> + 'a,
+    ) -> impl DoubleEndedIterator<Item = (LevelKey, &'a Value)> {
         self.level_stubs_in_world(world)
             .iter()
             .enumerate()
             .skip(start)
             .filter_map(move |(level, stub)| {
-                self.resolve_level_stub(stub)
-                    .map(|data| (LevelKey { world, level }, data))
+                resolve(self, stub).map(|data| (LevelKey { world, level }, data))
             })
     }
 
@@ -117,8 +181,8 @@ impl Project {
         };
         let layout = container["worldLayout"].as_str().unwrap_or("Free");
         let mut cursor = 0_i64;
-        self.level_keys_in_world(world).map(move |key| {
-            let level = self.level_summary(key)?;
+        self.level_stubs_in_world(world).iter().map(move |stub| {
+            let level = self.resolve_summary_stub(stub)?;
             let position = if layout.starts_with("Linear") {
                 let horizontal = layout == "LinearHorizontal";
                 let origin = cursor;
@@ -137,11 +201,9 @@ impl Project {
         })
     }
 
-    pub(crate) fn level_key_by_iid(&self, iid: &str) -> Option<LevelKey> {
-        self.iter_level_keys().find(|key| {
-            self.level_summary(*key)
-                .is_some_and(|level| level["iid"] == iid)
-        })
+    pub fn level_key_by_iid(&self, iid: &str) -> Option<LevelKey> {
+        self.iter_level_summaries()
+            .find_map(|(key, level)| (level["iid"] == iid).then_some(key))
     }
 
     pub fn level_by_iid(&self, iid: &str) -> Option<(LevelKey, &Value)> {
@@ -207,16 +269,23 @@ impl Project {
     }
 
     pub(super) fn level_stub_mut(&mut self, key: LevelKey) -> Option<&mut Value> {
+        Self::stub_mut(&mut self.json, key)
+    }
+
+    fn stub_mut(json: &mut Value, key: LevelKey) -> Option<&mut Value> {
         let container = match key.world {
-            Some(world) => self.json.get_mut("worlds")?.get_mut(world)?,
-            None => &mut self.json,
+            Some(world) => json.get_mut("worlds")?.get_mut(world)?,
+            None => json,
         };
         container.get_mut("levels")?.get_mut(key.level)
     }
 
     /// Placement and entity metadata. Tile buffers may be absent on a cold Level.
     pub fn level_summary(&self, key: LevelKey) -> Option<&Value> {
-        let stub = self.level_stub(key)?;
+        self.resolve_summary_stub(self.level_stub(key)?)
+    }
+
+    fn resolve_summary_stub<'a>(&'a self, stub: &'a Value) -> Option<&'a Value> {
         match stub["externalRelPath"].as_str() {
             Some(rel) => self.external_levels.summary(rel),
             None => Some(stub),
@@ -225,13 +294,10 @@ impl Project {
 
     // Metadata-only passes must preserve layer order, tile buffers and rule inputs.
     pub(crate) fn level_summary_mut(&mut self, key: LevelKey) -> Option<&mut Value> {
-        let rel = self.level_stub(key)?["externalRelPath"]
-            .as_str()
-            .map(str::to_owned);
-        if let Some(rel) = rel {
-            return Some(self.external_levels.0.get_mut(&rel)?.summary_mut());
-        }
-        self.level_stub_mut(key)
+        resolve_summary_mut(
+            Self::stub_mut(&mut self.json, key)?,
+            &mut self.external_levels,
+        )
     }
 
     pub fn level(&self, key: LevelKey) -> Option<&Value> {

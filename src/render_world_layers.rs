@@ -37,18 +37,56 @@ struct VisibleWorldCells {
     grid: i32,
     columns: Range<i64>,
     rows: Range<i64>,
-    bits: Vec<u64>,
+    bits: CellMask,
+}
+
+/// Row-major coverage shared by the live renderer and cached world previews.
+pub(super) struct CellMask(Vec<u64>);
+
+impl CellMask {
+    pub(super) fn new(len: usize) -> Self {
+        Self(vec![0; len.div_ceil(64)])
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.0[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    pub(super) fn insert(&mut self, index: usize) -> bool {
+        let word = &mut self.0[index / 64];
+        let bit = 1 << (index % 64);
+        let added = *word & bit == 0;
+        *word |= bit;
+        added
+    }
+
+    pub(super) fn count(&self, range: Range<usize>) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        let first = range.start / 64;
+        let last = (range.end - 1) / 64;
+        let head = u64::MAX << (range.start % 64);
+        let tail = u64::MAX >> (63 - (range.end - 1) % 64);
+        if first == last {
+            return (self.0[first] & head & tail).count_ones() as usize;
+        }
+        let inside = self.0[first + 1..last]
+            .iter()
+            .map(|w| w.count_ones())
+            .sum::<u32>();
+        (inside + (self.0[first] & head).count_ones() + (self.0[last] & tail).count_ones()) as usize
+    }
 }
 
 impl VisibleWorldCells {
-    fn slot(&self, (grid, x, y): (i32, i32, i32)) -> Option<(usize, u64)> {
+    fn slot(&self, (grid, x, y): (i32, i32, i32)) -> Option<usize> {
         let (x, y) = (i64::from(x), i64::from(y));
         if grid != self.grid || !self.columns.contains(&x) || !self.rows.contains(&y) {
             return None;
         }
         let width = self.columns.end - self.columns.start;
-        let index = ((y - self.rows.start) * width + (x - self.columns.start)) as usize;
-        Some((index / 64, 1 << (index % 64)))
+        Some(((y - self.rows.start) * width + (x - self.columns.start)) as usize)
     }
 }
 
@@ -65,14 +103,14 @@ impl WorldCells {
             grid,
             columns,
             rows,
-            bits: vec![0; (area as usize).div_ceil(64)],
+            bits: CellMask::new(area as usize),
         };
         // Textured layers or neighbor edges may already cover cells inside this region.
         self.other.retain(|&cell| {
-            let Some((word, bit)) = visible.slot(cell) else {
+            let Some(index) = visible.slot(cell) else {
                 return true;
             };
-            visible.bits[word] |= bit;
+            visible.bits.insert(index);
             false
         });
         self.visible = Some(visible);
@@ -80,21 +118,18 @@ impl WorldCells {
 
     fn contains(&self, cell: (i32, i32, i32)) -> bool {
         if let Some(visible) = &self.visible
-            && let Some((word, bit)) = visible.slot(cell)
+            && let Some(index) = visible.slot(cell)
         {
-            return visible.bits[word] & bit != 0;
+            return visible.bits.contains(index);
         }
         self.other.contains(&cell)
     }
 
     fn insert(&mut self, cell: (i32, i32, i32)) -> bool {
         if let Some(visible) = &mut self.visible
-            && let Some((word, bit)) = visible.slot(cell)
+            && let Some(index) = visible.slot(cell)
         {
-            let bits = &mut visible.bits[word];
-            let added = *bits & bit == 0;
-            *bits |= bit;
-            return added;
+            return visible.bits.insert(index);
         }
         self.other.insert(cell)
     }
@@ -128,7 +163,7 @@ impl TileRef<'_> {
     }
 }
 
-impl Scene<'_> {
+impl Scene<'_, '_> {
     pub(super) fn world_layers(
         &mut self,
         painter: &Painter,
@@ -298,6 +333,7 @@ impl Scene<'_> {
                     count += 1;
                     Some(egui::Shape::rect_filled(dst, 0., color(value)))
                 });
+                // A transparent painter must still consume the iterator for coverage.
                 if painter.opacity() == 0. || !painter.is_visible() {
                     for shape in shapes {
                         painter.add(shape);
@@ -336,36 +372,47 @@ impl Scene<'_> {
                 }
             });
             // Four bounds over the signed cell domain take up to 128 projections.
-            let visible = (compact.map_or(tiles.len(), Vec::len) >= 128).then(|| {
-                // Tile anchors can be negative or outside the nominal layer dimensions.
-                let cell_domain = i64::from(i32::MIN)..i64::from(i32::MAX) + 1;
-                let columns = visible_cell_range(
-                    cell_domain.clone(),
-                    grid,
-                    |x| project_axis(0, x),
-                    clip.left(),
-                    clip.right(),
-                );
-                let rows = visible_cell_range(
-                    cell_domain,
-                    grid,
-                    |y| project_axis(1, y),
-                    clip.top(),
-                    clip.bottom(),
-                );
-                (columns, rows)
-            });
+            let visible =
+                (raster.is_none() && compact.map_or(tiles.len(), Vec::len) >= 128).then(|| {
+                    // Tile anchors can be negative or outside the nominal layer dimensions.
+                    let cell_domain = i64::from(i32::MIN)..i64::from(i32::MAX) + 1;
+                    let columns = visible_cell_range(
+                        cell_domain.clone(),
+                        grid,
+                        |x| project_axis(0, x),
+                        clip.left(),
+                        clip.right(),
+                    );
+                    let rows = visible_cell_range(
+                        cell_domain,
+                        grid,
+                        |y| project_axis(1, y),
+                        clip.top(),
+                        clip.bottom(),
+                    );
+                    (columns, rows)
+                });
             let cell = |px: f32| (px / grid) as i32;
-            let groups = tile_groups::visible_chunks(self.options.tile_groups, tiles, |bounds| {
-                visible.as_ref().is_none_or(|(columns, rows)| {
-                    i64::from(cell(bounds.min.x)) < columns.end
-                        && i64::from(cell(bounds.max.x)) >= columns.start
-                        && i64::from(cell(bounds.min.y)) < rows.end
-                        && i64::from(cell(bounds.max.y)) >= rows.start
-                })
-            });
+            let groups = tile_groups::visible_chunks(
+                self.options.tile_groups.filter(|_| visible.is_some()),
+                tiles,
+                |bounds| {
+                    visible.as_ref().is_none_or(|(columns, rows)| {
+                        i64::from(cell(bounds.min.x)) < columns.end
+                            && i64::from(cell(bounds.max.x)) >= columns.start
+                            && i64::from(cell(bounds.min.y)) < rows.end
+                            && i64::from(cell(bounds.max.y)) >= rows.start
+                    })
+                },
+            );
             let mut seen = WorldCells::default();
-            if let Some((columns, rows)) = &visible {
+            // A preview has finite storage, but overhanging tiles must still reach
+            // Raster::paint so that they trigger the uncached fallback.
+            let bounds = raster.as_ref().map(|image| {
+                let [w, h] = image.size();
+                (0..w as i64, 0..h as i64)
+            });
+            if let Some((columns, rows)) = visible.as_ref().or(bounds.as_ref()) {
                 done.track_visible(grid as i32, columns.clone(), rows.clone());
                 if manual_tiles {
                     seen.track_visible(grid as i32, columns.clone(), rows.clone());
@@ -454,7 +501,8 @@ impl Scene<'_> {
         for fd in values(&self.project.json["defs"]["levelFields"]) {
             if fd["editorDisplayMode"] == "LevelTile" {
                 let value = super::fields::field_value(level, fd);
-                if let Some(icon) = super::fields::value_icon(self.project, fd, &value)
+                if let Some(icon) =
+                    super::fields::value_icon(&self.scene_index.field_enums, fd, &value)
                     && let Some(atlas) = icon["tilesetUid"]
                         .as_i64()
                         .and_then(|uid| self.project.tileset(uid))
@@ -492,6 +540,27 @@ impl Scene<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn clipped_counts_match_individual_cells_across_unaligned_rows() {
+        let mut mask = CellMask::new(3 * 67);
+        let mut expected = [false; 3 * 67];
+        for (i, occupied) in expected.iter_mut().enumerate() {
+            if i % 5 != 2 {
+                *occupied = true;
+                assert!(mask.insert(i));
+                assert!(!mask.insert(i));
+            }
+        }
+        for start in 0..=expected.len() {
+            for end in start..=expected.len() {
+                assert_eq!(
+                    mask.count(start..end),
+                    expected[start..end].iter().filter(|&&v| v).count()
+                );
+            }
+        }
+    }
+
     #[test]
     fn world_cell_mask_preserves_previous_coverage_and_keeps_other_keys_distinct() {
         let mut cells = WorldCells::default();

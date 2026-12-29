@@ -105,8 +105,7 @@ fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
 
 fn require_level(project: &Project, iid: &str) -> ldtk_core::Result<LevelKey> {
     project
-        .iter_level_keys()
-        .find(|key| project.level_summary(*key).is_some_and(|l| l["iid"] == iid))
+        .level_key_by_iid(iid)
         .ok_or_else(|| ldtk_core::Error::Invalid("selected level no longer exists".into()))
 }
 

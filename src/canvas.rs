@@ -66,6 +66,8 @@ mod fields;
 mod geometry;
 #[path = "render_ghost.rs"]
 mod ghost;
+#[path = "render_index.rs"]
+mod index;
 #[path = "render_outline.rs"]
 mod outline;
 #[path = "render_shadow.rs"]
@@ -76,8 +78,9 @@ use crate::{
     viewport::{Viewport, tile_uv},
 };
 use eframe::egui::{self, Color32, Mesh, Painter, Pos2, Rect, Stroke, StrokeKind};
-pub(crate) use entities::{entity_field_tile, entity_smart_color};
+pub(crate) use entities::{entity_field_tile, entity_smart_color, preview as entity_preview};
 pub(crate) use fields::{draw_entity_ref_link, level_smart_color};
+pub(crate) use index::SceneIndex;
 use ldtk_core::{LevelKey, Project};
 use serde_json::Value;
 use std::{collections::HashSet, path::PathBuf};
@@ -696,19 +699,19 @@ pub fn layer_to_world(
 ) -> [f32; 2] {
     editing_transform(project, key, index, view).map_or(local, |t| t.point(local))
 }
-pub(super) struct Scene<'a> {
+pub(super) struct Scene<'a, 'project> {
     pub ctx: &'a egui::Context,
-    pub project: &'a Project,
+    pub project: &'project Project,
     pub view: &'a Viewport,
     pub canvas: Rect,
     projection_origin: [f32; 2],
     pub options: &'a RenderOptions<'a>,
     pub assets: &'a mut Assets,
-    entity_index: fields::EntityIndex<'a>,
+    scene_index: &'a SceneIndex<'project>,
     file_states: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
     next_tile_change_ms: Option<f64>,
 }
-impl Scene<'_> {
+impl Scene<'_, '_> {
     fn world_background(&mut self, painter: &Painter) {
         let base = theme::color(text(&self.project.json, "bgColor", "#292c39"));
         let target = [129., 135., 189.];
@@ -1738,7 +1741,7 @@ impl Scene<'_> {
             (&vertical, [-20., (h * 0.5).trunc()], h, true),
             (&vertical, [w + 20., (h * 0.5).trunc()], h, true),
         ] {
-            if !vertical && fields::level_has_beneath_label(self.project, level) {
+            if !vertical && self.scene_index.level_has_beneath_label(level) {
                 continue;
             }
             let local_scale = ruler_scale(self.ctx, 1., extent);
@@ -1817,7 +1820,7 @@ pub fn draw(
         projection_origin,
         options,
         assets,
-        entity_index: fields::EntityIndex::new(project),
+        scene_index: &SceneIndex::new(project),
         file_states: Default::default(),
         next_tile_change_ms: None,
     };
@@ -1934,7 +1937,7 @@ pub fn draw(
                 projection_origin,
                 options: &neighbor_options,
                 assets: scene.assets,
-                entity_index: fields::EntityIndex::new(project),
+                scene_index: scene.scene_index,
                 file_states: Default::default(),
                 next_tile_change_ms: None,
             };
@@ -2291,17 +2294,6 @@ pub fn draw(
     count
 }
 
-pub fn entity_preview(
-    ctx: &egui::Context,
-    painter: &Painter,
-    rect: Rect,
-    project: &Project,
-    definition: &Value,
-    assets: &mut Assets,
-) {
-    entities::preview(ctx, painter, rect, project, definition, assets);
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GhostMode {
     Move,
@@ -2363,7 +2355,7 @@ pub fn draw_group_ghost(
         projection_origin: view.level_render_canvas_origin(canvas, ctx.pixels_per_point()),
         options: &options,
         assets,
-        entity_index: fields::EntityIndex::new(project),
+        scene_index: &SceneIndex::new(project),
         file_states: Default::default(),
         next_tile_change_ms: None,
     };
@@ -2542,7 +2534,7 @@ pub fn draw_group_ghost(
             };
             serde_json::json!({"cx":((dst[0]-offset[0])/grid).floor(),"cy":((dst[1]-offset[1])/grid).floor()})
         };
-        let mut moved_entities = std::collections::HashMap::new();
+        let mut points = ghost::GhostPoints::new(layer, values(&entry["points"]));
         for entity in values(&clipboard["entityInstances"]) {
             let mut e = entity.clone();
             let px = pair(&entity["px"], [0.; 2]);
@@ -2559,25 +2551,7 @@ pub fn draw_group_ghost(
                 }
             }
             e["px"] = serde_json::json!([dst[0] - offset[0], dst[1] - offset[1]]);
-            for point in values(&entry["points"])
-                .iter()
-                .filter(|p| p["entityIid"] == entity["iid"])
-            {
-                if let Some(field) = e["fieldInstances"]
-                    .as_array_mut()
-                    .and_then(|fs| fs.iter_mut().find(|f| f["defUid"] == point["fieldDefUid"]))
-                {
-                    let mapped = remap_point(&point["value"]);
-                    if field["__type"] == "Array<Point>" {
-                        let i = point["arrayIndex"].as_u64().unwrap_or(0) as usize;
-                        if let Some(value) = field["__value"].get_mut(i) {
-                            *value = mapped;
-                        }
-                    } else {
-                        field["__value"] = mapped;
-                    }
-                }
-            }
+            points.remap_entity(&mut e, remap_point);
             scene.entity(
                 &painter,
                 &e,
@@ -2591,10 +2565,7 @@ pub fn draw_group_ghost(
                 key,
             );
             if matches!(mode, GhostMode::Move | GhostMode::EntityDrag) {
-                let entity_def = values(&project.json["defs"]["entities"])
-                    .iter()
-                    .find(|d| d["uid"] == e["defUid"])
-                    .unwrap_or(&Value::Null);
+                let entity_def = scene.scene_index.definition(&e).unwrap_or(&Value::Null);
                 let (owner, link_origin) = if mode == GhostMode::EntityDrag {
                     (
                         entity,
@@ -2610,43 +2581,11 @@ pub fn draw_group_ghost(
             } else if let GhostMode::EntityHover { ui_scale } = mode {
                 scene.hovered_entity_cursor(&painter, &e, transform, ui_scale);
             }
-            if let Some(iid) = e["iid"].as_str() {
-                moved_entities.insert(iid.to_owned(), e);
+            if mode == GhostMode::Move {
+                points.remember_moved(e);
             }
         }
-        for point in values(&entry["points"]) {
-            let Some(entity) = values(&layer["entityInstances"])
-                .iter()
-                .find(|e| e["iid"] == point["entityIid"])
-            else {
-                continue;
-            };
-            let entity_def = values(&project.json["defs"]["entities"])
-                .iter()
-                .find(|d| d["uid"] == entity["defUid"])
-                .unwrap_or(&Value::Null);
-            let Some(fd) = values(&entity_def["fieldDefs"])
-                .iter()
-                .find(|f| f["uid"] == point["fieldDefUid"])
-            else {
-                continue;
-            };
-            scene.ghost_point(
-                &painter,
-                entity,
-                entity_def,
-                fd,
-                point,
-                entry,
-                entity["iid"]
-                    .as_str()
-                    .and_then(|iid| moved_entities.get(iid)),
-                transform,
-                grid,
-                mode,
-                remap_point,
-            );
-        }
+        points.draw(&scene, &painter, transform, grid, mode, remap_point);
     }
 }
 

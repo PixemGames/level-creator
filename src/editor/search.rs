@@ -140,10 +140,8 @@ type EntityNames<'a> = HashMap<&'a str, (&'a str, &'a str)>;
 
 fn entity_names(project: &Project) -> EntityNames<'_> {
     let mut names = HashMap::new();
-    for level in project
-        .iter_level_keys()
-        .filter_map(|key| project.level_summary(key))
-    {
+    let definitions = definition_names::EntityDefinitions::new(project);
+    for (_, level) in project.iter_level_summaries() {
         let level_name = definition_names::label(level, "Level");
         for entity in values(&level["layerInstances"])
             .iter()
@@ -152,20 +150,30 @@ fn entity_names(project: &Project) -> EntityNames<'_> {
             if let Some(iid) = entity["iid"].as_str() {
                 names
                     .entry(iid)
-                    .or_insert_with(|| (definition_names::entity(project, entity), level_name));
+                    .or_insert_with(|| (definitions.label(entity), level_name));
             }
         }
     }
     names
 }
 
-fn field_display<'a>(
+struct SearchValues<'a> {
     project: &'a Project,
-    references: &OnceCell<EntityNames<'a>>,
-    kind: &str,
-    value: &Value,
-    def: &Value,
-) -> String {
+    references: OnceCell<EntityNames<'a>>,
+    enums: ldtk_core::FieldEnumLookup<'a>,
+}
+
+impl<'a> SearchValues<'a> {
+    fn new(project: &'a Project) -> Self {
+        Self {
+            project,
+            references: OnceCell::new(),
+            enums: ldtk_core::FieldEnumLookup::new(project),
+        }
+    }
+}
+
+fn field_display(lookup: &SearchValues<'_>, kind: &str, value: &Value, def: &Value) -> String {
     match kind {
         "String" | "Text" | "Multilines" | "FilePath" => {
             let decoded = ldtk_core::ldtk_string::unescape(value.as_str().unwrap_or(""));
@@ -204,12 +212,17 @@ fn field_display<'a>(
         "EntityRef" => {
             let found = value["entityIid"]
                 .as_str()
-                .and_then(|iid| references.get_or_init(|| entity_names(project)).get(iid))
+                .and_then(|iid| {
+                    lookup
+                        .references
+                        .get_or_init(|| entity_names(lookup.project))
+                        .get(iid)
+                })
                 .map(|(entity, level)| format!("@({entity} in {level})"));
             found.unwrap_or_else(|| "@(Lost reference!)".into())
         }
         _ if kind.starts_with("LocalEnum.") || kind.starts_with("ExternEnum.") => {
-            project.resolve_field_enum(def, value).map_or_else(
+            lookup.enums.resolve(def, value).map_or_else(
                 || value.as_str().unwrap_or_default().to_owned(),
                 |(_, v)| definition_names::choice(v, "").into_owned(),
             )
@@ -234,8 +247,7 @@ fn searchable_fields(definitions: &Value) -> HashMap<i64, &Value> {
 }
 
 fn searchable_values<'a>(
-    project: &'a Project,
-    references: &'a OnceCell<EntityNames<'a>>,
+    lookup: &'a SearchValues<'_>,
     fields: &'a Value,
     definitions: &'a HashMap<i64, &Value>,
 ) -> impl Iterator<Item = String> + 'a {
@@ -262,7 +274,7 @@ fn searchable_values<'a>(
                 items
                     .iter()
                     .filter(|item| !item.is_null())
-                    .map(move |item| field_display(project, references, kind, item, def)),
+                    .map(move |item| field_display(lookup, kind, item, def)),
             )
         })
         .flatten()
@@ -270,7 +282,7 @@ fn searchable_values<'a>(
 
 fn search_index(project: &Project) -> Vec<Entry> {
     let mut entries = Vec::new();
-    let references = OnceCell::new();
+    let lookup = SearchValues::new(project);
     let mut add =
         |category: Category, title: String, context: &str, terms: &[&str], destination| {
             let kind = category.keywords();
@@ -415,12 +427,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
                 ],
                 Destination::Level(key),
             );
-            for display in searchable_values(
-                project,
-                &references,
-                &level["fieldInstances"],
-                &level_fields,
-            ) {
+            for display in searchable_values(&lookup, &level["fieldInstances"], &level_fields) {
                 add(
                     Category::LevelField,
                     format!("{level_name}.{display}"),
@@ -463,8 +470,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
                 let name = definition_names::display_name(entity).unwrap_or(type_name);
                 if let Some((_, fields)) = definition {
                     display_values.extend(searchable_values(
-                        project,
-                        &references,
+                        &lookup,
                         &entity["fieldInstances"],
                         fields,
                     ));
@@ -529,14 +535,25 @@ pub(super) fn enum_caption<'a>(
     entity: &Value,
     field: &'a Value,
 ) -> Option<(&'a str, &'a str)> {
+    enum_caption_from_defs(
+        || entity_field_defs(project, entity),
+        field,
+        |def, value| project.resolve_field_enum(def, value),
+    )
+}
+
+fn enum_caption_from_defs<'a>(
+    definitions: impl FnOnce() -> &'a Value,
+    field: &'a Value,
+    resolve: impl FnOnce(&Value, &Value) -> Option<(&'a Value, &'a Value)>,
+) -> Option<(&'a str, &'a str)> {
     let value = enum_value(field)?;
-    let def = values(entity_field_defs(project, entity))
+    let def = values(definitions())
         .iter()
         .find(|d| d["uid"] == field["defUid"])
         .unwrap_or(&Value::Null);
     let name = definition_names::label(def, text(field, "__identifier", ""));
-    let value = project
-        .resolve_field_enum(def, &field["__value"])
+    let value = resolve(def, &field["__value"])
         .map_or(value, |(_, v)| definition_names::value_label(v, value));
     Some((name, value))
 }
@@ -555,8 +572,9 @@ pub(super) fn related_entities(
         title.push_str(&format!(" · {name} = {value}"));
     }
     let mut entries = Vec::new();
-    let references = OnceCell::new();
-    let definitions = searchable_fields(entity_field_defs(project, entity));
+    let lookup = SearchValues::new(project);
+    let field_defs = entity_field_defs(project, entity);
+    let definitions = searchable_fields(field_defs);
     // Entity iteration groups instances by level and layer.
     let mut last_layer = None;
     let mut context = String::new();
@@ -608,7 +626,13 @@ pub(super) fn related_entities(
         }
         let caption = definition_names::display_name(e).unwrap_or(name);
         let mut label = caption.to_owned();
-        for (_, value) in fields.iter().filter_map(|f| enum_caption(project, e, f)) {
+        for (_, value) in fields.iter().filter_map(|f| {
+            enum_caption_from_defs(
+                || field_defs,
+                f,
+                |def, value| lookup.enums.resolve(def, value),
+            )
+        }) {
             if value == caption {
                 continue;
             }
@@ -624,7 +648,7 @@ pub(super) fn related_entities(
             terms.push(' ');
             terms.push_str(id);
         }
-        for value in searchable_values(project, &references, &e["fieldInstances"], &definitions) {
+        for value in searchable_values(&lookup, &e["fieldInstances"], &definitions) {
             terms.push(' ');
             terms.push_str(&value);
         }
@@ -1253,8 +1277,7 @@ mod tests {
                 .collect();
             assert_eq!(keywords(input), expected);
             let label = field_display(
-                &project,
-                &OnceCell::new(),
+                &SearchValues::new(&project),
                 "String",
                 &json!(input),
                 &Value::Null,
@@ -1334,21 +1357,74 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual search benchmark for enum arrays"]
+    fn benchmark_search_enum_arrays() {
+        let mut project = Project::new();
+        let defs = &mut project.json["defs"];
+        defs["entities"] = json!([{"uid":1,"identifier":"Actor","fieldDefs":[{
+            "uid":2,"searchable":true, "__type":"Array<LocalEnum.Role>", "type":"F_Enum(100)"
+        }]}]);
+        defs["enums"] = (3..=100)
+            .map(|uid| json!({"uid":uid,"identifier":format!("Group{uid}")}))
+            .collect();
+        defs["enums"][97]["values"] = (0..256)
+            .map(|i| {
+                json!({
+                    "id":format!("Npc_{i}"), "levelEditor":{"displayName": format!("居民{i}")}
+                })
+            })
+            .collect();
+        let count = 2000;
+        let entities: Value = (0..count)
+            .map(|i| {
+                json!({
+                    "iid":i.to_string(), "defUid":1, "__identifier":"Actor",
+                    "fieldInstances":[{"defUid":2,"__type":"Array<LocalEnum.Role>",
+                        "__value":["Npc_255", "Npc_128", "Npc_0", "Missing"]}]
+                })
+            })
+            .collect();
+        project.json["levels"][0]["layerInstances"] = json!([{"entityInstances":entities}]);
+        let mut times = [std::time::Duration::ZERO; 5];
+        for sample in &mut times {
+            let start = std::time::Instant::now();
+            let results = search_index(&project);
+            *sample = start.elapsed();
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|e| e.title
+                        == "Actor.居民255 (Npc_255).居民128 (Npc_128).居民0 (Npc_0).Missing")
+                    .count(),
+                count
+            );
+        }
+        times.sort_unstable();
+        eprintln!("Search enum arrays: median {:?}", times[2]);
+    }
+
+    #[test]
     #[ignore = "controlled large entity-reference search benchmark"]
     fn benchmark_search_entity_references() {
         let mut project = Project::new();
-        project.json["defs"]["entities"] = json!([{
-            "uid": 42, "fieldDefs": [{"uid": 43, "searchable": true}]
-        }]);
+        let types = 200;
+        project.json["defs"]["entities"] = (0..types)
+            .map(|uid| {
+                json!({
+                    "uid":uid, "identifier":format!("Actor{uid}"),
+                    "fieldDefs":[{"uid":uid + types,"searchable":true}]
+                })
+            })
+            .collect();
         let count = 8_000;
         let entities: Vec<_> = (0..count)
             .map(|index| {
                 json!({
                     "iid": format!("entity-{index}"),
-                    "__identifier": format!("Actor{index}"),
-                    "defUid": 42,
+                    "__identifier": format!("Actor{}", index % types),
+                    "defUid": index % types,
                     "fieldInstances": [{
-                        "defUid": 43,
+                        "defUid": index % types + types,
                         "__type": "EntityRef",
                         "__value": {"entityIid": format!("entity-{}", count - 1 - index)}
                     }]
@@ -1361,8 +1437,8 @@ mod tests {
             let start = std::time::Instant::now();
             let results = search_index(&project);
             *elapsed = start.elapsed();
-            assert_eq!(results.len(), count * 2 + 3);
-            assert!(results[3].title.contains("@(Actor7999 in Level_0)"));
+            assert_eq!(results.len(), count * 2 + types + 3);
+            assert!(results[types + 3].title.contains("@(Actor199 in Level_0)"));
         }
         times.sort_unstable();
         eprintln!(

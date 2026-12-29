@@ -1,5 +1,43 @@
 use ldtk_core::Project;
 use serde_json::{Value, json};
+
+#[test]
+fn refresh_normalizes_scalar_storage_without_losing_wrapper_metadata() {
+    let mut project = Project::new();
+    project
+        .add_field_definition(None, "Count", "Int", false)
+        .unwrap();
+    let wrapper = json!({"id":"V_Int","params":[7],"custom":{"key":1}});
+    let field = &mut project.json["levels"][0]["fieldInstances"][0];
+    field.as_object_mut().unwrap().remove("realEditorValues");
+    field["realEditorValue"] = wrapper.clone();
+    project.refresh_derived_data().unwrap();
+    let field = &mut project.json["levels"][0]["fieldInstances"][0];
+    assert_eq!(field["realEditorValues"], json!([wrapper]));
+    assert_eq!(field["__value"], 7);
+    field["realEditorValues"] = json!([wrapper,{"id":"V_Int","params":[8]}]);
+    project.refresh_derived_data().unwrap();
+    let field = &project.json["levels"][0]["fieldInstances"][0];
+    assert_eq!(field["realEditorValues"], json!([wrapper]));
+    assert_eq!(field["__value"], 7);
+}
+
+#[test]
+fn failed_reference_conversion_preserves_original_field() {
+    let mut project = Project::new();
+    project
+        .add_field_definition(None, "Targets", "EntityRef", true)
+        .unwrap();
+    let field = &mut project.json["levels"][0]["fieldInstances"][0];
+    field["realEditorValues"] = json!([
+        {"id":"V_String","params":["target"],"note":"retain"},
+        {"id":"V_String","params":[42]}
+    ]);
+    let before = field.clone();
+    assert!(project.refresh_derived_data().is_err());
+    assert_eq!(project.json["levels"][0]["fieldInstances"][0], before);
+}
+
 #[test]
 fn explicit_refresh_tidies_invalid_enum_wrappers_and_defaults_without_guessing_identifiers() {
     let mut p = Project::new();

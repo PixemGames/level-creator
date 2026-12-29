@@ -17,8 +17,43 @@ pub(super) fn entity_bounds(entity: &Value, def: &Value) -> Rect {
     let pos = pair(&entity["px"], [0.; 2]);
     Rect::from_min_size(Pos2::from(pos) - size * vec2(pivot[0], pivot[1]), size)
 }
+pub(super) fn point_origin(entity: &Value, def: &Value, grid: f32) -> [f32; 2] {
+    let pivot = pair(&entity["px"], [0.; 2]);
+    let bounds = entity_bounds(entity, def);
+    std::array::from_fn(|axis| {
+        let (resizable, pivot_key, center) = if axis == 0 {
+            ("resizableX", "pivotX", bounds.center().x)
+        } else {
+            ("resizableY", "pivotY", bounds.center().y)
+        };
+        if def[resizable] == true {
+            center
+        } else {
+            ((pivot[axis]
+                - if number(def, pivot_key, 0.) == 1. {
+                    1.
+                } else {
+                    0.
+                })
+                / grid)
+                .trunc()
+                * grid
+                + grid * 0.5
+        }
+    })
+}
+
 pub(crate) fn entity_smart_color(
     project: &Project,
+    entity: &Value,
+    def: &Value,
+    bright: bool,
+) -> Color32 {
+    smart_color_with(project, entity, def, bright)
+}
+
+fn smart_color_with(
+    enums: &impl super::fields::EnumAppearance,
     entity: &Value,
     def: &Value,
     bright: bool,
@@ -40,7 +75,7 @@ pub(crate) fn entity_smart_color(
             }
             let color = if color_field {
                 value
-            } else if let Some(ev) = super::fields::enum_value(project, fd, value) {
+            } else if let Some(ev) = super::fields::enum_value(enums, fd, value) {
                 &ev["color"]
             } else {
                 continue;
@@ -57,6 +92,14 @@ pub(crate) fn entity_smart_color(
     if bright { lighten(c, 0.5) } else { c }
 }
 pub(crate) fn entity_field_tile(project: &Project, entity: &Value, def: &Value) -> Option<Value> {
+    field_tile_with(project, entity, def)
+}
+
+fn field_tile_with(
+    enums: &impl super::fields::EnumAppearance,
+    entity: &Value,
+    def: &Value,
+) -> Option<Value> {
     for fd in values(&def["fieldDefs"]) {
         if fd["editorDisplayMode"] == "EntityTile" {
             let value = super::fields::field_value(entity, fd);
@@ -65,7 +108,7 @@ pub(crate) fn entity_field_tile(project: &Project, entity: &Value, def: &Value) 
             } else {
                 &value
             };
-            if let Some(tile) = super::fields::value_icon(project, fd, first) {
+            if let Some(tile) = super::fields::value_icon(enums, fd, first) {
                 return Some(tile);
             }
         }
@@ -73,9 +116,9 @@ pub(crate) fn entity_field_tile(project: &Project, entity: &Value, def: &Value) 
     None
 }
 
-impl<'a> Scene<'a> {
+impl<'a> Scene<'_, 'a> {
     pub(super) fn smart_tile(&self, entity: &Value, def: &Value) -> Option<Value> {
-        if let Some(tile) = entity_field_tile(self.project, entity, def) {
+        if let Some(tile) = field_tile_with(&self.scene_index.field_enums, entity, def) {
             return Some(tile);
         }
         if !def["tileRect"].is_null() {
@@ -90,7 +133,7 @@ impl<'a> Scene<'a> {
         self.smart_color_bright(entity, def, false)
     }
     pub(super) fn smart_color_bright(&self, entity: &Value, def: &Value, bright: bool) -> Color32 {
-        entity_smart_color(self.project, entity, def, bright)
+        smart_color_with(&self.scene_index.field_enums, entity, def, bright)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn entity(
@@ -129,10 +172,7 @@ impl<'a> Scene<'a> {
         layer_alpha: f32,
         active: bool,
     ) -> Option<(&'a Value, Color32)> {
-        let def = self.project.json["defs"]["entities"]
-            .as_array()
-            .and_then(|a| a.iter().find(|d| d["uid"] == entity["defUid"]))
-            .unwrap_or(&Value::Null);
+        let def = self.scene_index.definition(entity).unwrap_or(&Value::Null);
         let bounds = entity_bounds(entity, def);
         let rect = self.screen(transform.rect(bounds));
         let visible = rect
@@ -326,14 +366,15 @@ fn missing_tile(painter: &Painter, rect: Rect) {
     painter.line_segment([rect.left_top(), rect.right_bottom()], line);
     painter.line_segment([rect.right_top(), rect.left_bottom()], line);
 }
-pub(super) fn preview(
+pub(crate) fn preview(
     ctx: &egui::Context,
     painter: &Painter,
     rect: Rect,
-    project: &Project,
+    scene_index: &super::SceneIndex,
     def: &Value,
     assets: &mut Assets,
 ) {
+    let project = scene_index.project;
     let w = number(def, "width", 16.);
     let h = number(def, "height", 16.);
     let pivot = [number(def, "pivotX", 0.), number(def, "pivotY", 0.)];
@@ -346,10 +387,7 @@ pub(super) fn preview(
     };
     view.zoom = view.zoom.min(4.);
     let hidden = HashSet::new();
-    let key = project.level_keys().first().copied().unwrap_or(LevelKey {
-        world: None,
-        level: 0,
-    });
+    let key = project.iter_level_keys().next().unwrap_or_default();
     let options = RenderOptions {
         selected: key,
         active_layer: 0,
@@ -383,7 +421,7 @@ pub(super) fn preview(
         projection_origin: rect.min.into(),
         options: &options,
         assets,
-        entity_index: super::fields::EntityIndex::new(project),
+        scene_index,
         file_states: Default::default(),
         next_tile_change_ms: None,
     };

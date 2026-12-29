@@ -65,116 +65,9 @@ fn grid(layer: &Value) -> Result<i64> {
         .filter(|g| *g > 0)
         .ok_or_else(|| invalid("invalid selection layer grid"))
 }
-fn fields_mut<'a>(
-    p: &'a mut Project,
-    key: LevelKey,
-    index: usize,
-    owner: &str,
-    owners: Option<&HashMap<String, usize>>,
-) -> Result<&'a mut Vec<Value>> {
-    p.layer_mut(key, index)
-        .and_then(|l| l["entityInstances"].as_array_mut())
-        .and_then(|entities| match owners {
-            Some(owners) => entities.get_mut(*owners.get(owner)?),
-            None => entities.iter_mut().find(|entity| entity["iid"] == owner),
-        })
-        .and_then(|e| e["fieldInstances"].as_array_mut())
-        .ok_or_else(|| invalid("selected point owner no longer exists"))
-}
+mod points;
+use points::{ClippedPoints, PointTransform, delete_points, points_in, refresh_point, take_points};
 
-fn point_edits<'a>(
-    entry: &'a Value,
-    layer: &Value,
-) -> (Vec<&'a Value>, Option<HashMap<String, usize>>) {
-    let mut points: Vec<_> = entry["points"].as_array().into_iter().flatten().collect();
-    points.sort_by_key(|point| std::cmp::Reverse(point["arrayIndex"].as_u64().unwrap_or(0)));
-    let owners = (points.len() > 1).then(|| {
-        let mut owners = HashMap::new();
-        for (index, entity) in layer["entityInstances"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            if let Some(iid) = entity["iid"].as_str() {
-                owners.entry(iid.to_owned()).or_insert(index);
-            }
-        }
-        owners
-    });
-    (points, owners)
-}
-
-fn point_value(field: &Value, index: usize) -> Value {
-    if field["__type"] == "Array<Point>" {
-        field["__value"][index].clone()
-    } else {
-        field["__value"].clone()
-    }
-}
-fn put_point(field: &mut Value, index: usize, point: Option<[i64; 2]>, insert: bool) -> Result<()> {
-    let array = field["__type"] == "Array<Point>";
-    if insert && point.is_none() {
-        return Ok(());
-    }
-    if !field["realEditorValues"].is_array() {
-        field["realEditorValues"] = json!([]);
-    }
-    let values = field["realEditorValues"]
-        .as_array_mut()
-        .expect("created editor values");
-    if let Some([x, y]) = point {
-        let wrapper = json!({"id":"V_String","params":[format!("{x},{y}")]});
-        if array && insert {
-            if index > values.len() {
-                return Err(invalid("selected point index changed"));
-            }
-            values.insert(index, wrapper);
-        } else {
-            if index >= values.len() {
-                if array {
-                    return Err(invalid("selected point index changed"));
-                }
-                values.resize(index + 1, Value::Null);
-            }
-            values[index] = wrapper;
-        }
-    } else if index < values.len() {
-        values.remove(index);
-    }
-    Ok(())
-}
-fn points_in(layer: &Value, rect: [i64; 4], all: bool) -> Vec<Value> {
-    let mut out = vec![];
-    for entity in layer["entityInstances"].as_array().into_iter().flatten() {
-        for field in entity["fieldInstances"].as_array().into_iter().flatten() {
-            let kind = field["__type"].as_str().unwrap_or("");
-            if kind != "Point" && kind != "Array<Point>" {
-                continue;
-            }
-            let value = &field["__value"];
-            let values = if kind == "Array<Point>" {
-                value.as_array().map(Vec::as_slice).unwrap_or_default()
-            } else {
-                std::slice::from_ref(value)
-            };
-            for (index, value) in values.iter().enumerate() {
-                let (Some(x), Some(y)) = (value["cx"].as_i64(), value["cy"].as_i64()) else {
-                    continue;
-                };
-                if all
-                    || (x >= rect[0]
-                        && y >= rect[1]
-                        && x < rect[0] + rect[2]
-                        && y < rect[1] + rect[3])
-                {
-                    out.push(json!({"entityIid":entity["iid"],"fieldDefUid":field["defUid"],"arrayIndex":index,"isArray":kind=="Array<Point>","value":value}));
-                }
-            }
-        }
-    }
-    out
-}
 fn capture_layer(
     p: &Project,
     key: LevelKey,
@@ -365,27 +258,7 @@ fn delete(p: &mut Project, key: LevelKey, group: &Value, delete_objects: bool) -
                 entities.retain(|e| !e["iid"].as_str().is_some_and(|id| ids.contains(id)));
                 count += before - entities.len();
             }
-            let (points, owners) = point_edits(entry, layer);
-            for point in points {
-                let owner = point["entityIid"]
-                    .as_str()
-                    .ok_or_else(|| invalid("point owner missing"))?;
-                if ids.contains(owner) {
-                    continue;
-                }
-                let uid = &point["fieldDefUid"];
-                let f = fields_mut(p, key, index, owner, owners.as_ref())?
-                    .iter_mut()
-                    .find(|f| f["defUid"] == *uid)
-                    .ok_or_else(|| invalid("selected point field missing"))?;
-                put_point(
-                    f,
-                    point["arrayIndex"].as_u64().unwrap_or(0) as usize,
-                    None,
-                    false,
-                )?;
-                count += 1;
-            }
+            count += delete_points(entry, layer, &ids)?;
         }
     }
     Ok(count)
@@ -497,11 +370,8 @@ impl Project {
                     tiles.push(t);
                 }
             }
+            let mut points = take_points(entry);
             let selected = entry["clipboard"]["entityInstances"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let selected_points = entry["points"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
@@ -509,7 +379,7 @@ impl Project {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let indexed = (selected.len() + selected_points.len() > 1).then(|| {
+            let indexed = (selected.len() + points.len() > 1).then(|| {
                 let mut indexed = HashMap::with_capacity(live.len());
                 for entity in live {
                     indexed.entry(&entity["iid"]).or_insert(entity);
@@ -529,20 +399,9 @@ impl Project {
                     entities.push(e);
                 }
             }
-            let mut points = Vec::with_capacity(selected_points.len());
-            for point in selected_points {
-                let current = find(&point["entityIid"])
-                    .and_then(|e| e["fieldInstances"].as_array())
-                    .and_then(|fs| fs.iter().find(|f| f["defUid"] == point["fieldDefUid"]));
-                if let Some(f) = current {
-                    let value = point_value(f, point["arrayIndex"].as_u64().unwrap_or(0) as usize);
-                    if !value.is_null() {
-                        let mut point = point.clone();
-                        point["value"] = value;
-                        points.push(point);
-                    }
-                }
-            }
+            points.retain_mut(|point| {
+                find(&point["entityIid"]).is_some_and(|owner| refresh_point(point, owner))
+            });
             entry["cellMask"] = Value::Array(mask);
             entry["points"] = Value::Array(points);
             entry["clipboard"]["intGridCsv"] = Value::Array(csv);
@@ -626,90 +485,6 @@ impl Project {
         })
     }
 }
-// Only clipped array slots change the indices of later points. Keys use
-// destination IIDs, including originals retained by copy limits.
-type ClippedPoints = HashMap<String, HashMap<i64, Vec<usize>>>;
-
-#[allow(clippy::too_many_arguments)]
-fn move_entity_points(
-    entity: &mut Value,
-    owner: &str,
-    transfer: Transfer,
-    clipped: &mut ClippedPoints,
-    source_offset: [i64; 2],
-    dest_offset: [i64; 2],
-    g: i64,
-    origin: [i64; 2],
-    size: [i64; 2],
-    target: [i64; 2],
-    flips: [bool; 2],
-    bounds: [i64; 2],
-) -> Result<()> {
-    for field in entity["fieldInstances"]
-        .as_array_mut()
-        .into_iter()
-        .flatten()
-    {
-        let kind = field["__type"].as_str().unwrap_or("");
-        if kind != "Point" && kind != "Array<Point>" {
-            continue;
-        }
-        let array = kind == "Array<Point>";
-        let len = if array {
-            field["__value"].as_array().map_or(0, Vec::len)
-        } else {
-            1
-        };
-        let mut removed = Vec::new();
-        for index in 0..len {
-            let value = if array {
-                &field["__value"][index]
-            } else {
-                &field["__value"]
-            };
-            let (Some(x), Some(y)) = (value["cx"].as_i64(), value["cy"].as_i64()) else {
-                continue;
-            };
-            let px = transform(
-                [source_offset[0] + x * g, source_offset[1] + y * g],
-                origin,
-                size,
-                target,
-                [g, g],
-                flips,
-            );
-            let p = [(px[0] - dest_offset[0]) / g, (px[1] - dest_offset[1]) / g];
-            let inside = transfer.point_in_bounds(p, bounds)?;
-            if array && !inside {
-                removed.push(index);
-            } else {
-                put_point(field, index, inside.then_some(p), false)?;
-            }
-        }
-        if !removed.is_empty() {
-            // Geometry-aware paste resolves selection slots before the deferred
-            // field refresh. Keep the two arrays aligned, including null slots.
-            for name in ["realEditorValues", "__value"] {
-                if let Some(values) = field[name].as_array_mut() {
-                    let mut indices = removed.iter().copied().peekable();
-                    let mut index = 0;
-                    values.retain(|_| {
-                        let keep = indices.next_if_eq(&index).is_none();
-                        index += 1;
-                        keep
-                    });
-                }
-            }
-            if let Some(uid) = field["defUid"].as_i64() {
-                clipped
-                    .entry(owner.to_owned())
-                    .or_default()
-                    .insert(uid, removed);
-            }
-        }
-    }
-    Ok(())
-}
 #[allow(clippy::too_many_arguments)]
 fn apply_deferred(
     p: &mut Project,
@@ -788,7 +563,7 @@ fn apply_deferred(
     let mut count = 0;
     let mut out_of_bounds = vec![];
     for entry in material["layers"]
-        .as_array()
+        .as_array_mut()
         .ok_or_else(|| invalid("selection layers missing"))?
     {
         let index = layer_index(p, key, entry)?;
@@ -806,6 +581,17 @@ fn apply_deferred(
         ];
         let width = n(layer, "__cWid");
         let height = n(layer, "__cHei");
+        let point_space = PointTransform {
+            source_offset,
+            offset,
+            grid: g,
+            origin,
+            size,
+            target,
+            flips,
+            bounds: [width, height],
+        };
+        let attached_space = point_space.translated(entry);
         let cw = n(&entry["clipboard"], "width");
         let kind = entry["clipboard"]["type"].as_str().unwrap_or("");
         if kind != layer["__type"].as_str().unwrap_or("") {
@@ -960,11 +746,14 @@ fn apply_deferred(
                 let mut additions = vec![];
                 let mut moved = BTreeMap::new();
                 for entity in entry["clipboard"]["entityInstances"]
-                    .as_array()
+                    .as_array_mut()
                     .into_iter()
                     .flatten()
                 {
-                    let mut e = entity.clone();
+                    // The private clipboard is refreshed from live entities by IID
+                    // after all layers are applied. Transfer its payload directly.
+                    let mut e = entity.take();
+                    *entity = json!({"iid":e["iid"]});
                     let px = pair(&e["px"])?;
                     let w = n(&e, "width");
                     let h = n(&e, "height");
@@ -1010,25 +799,7 @@ fn apply_deferred(
                         .as_str()
                         .ok_or_else(|| invalid("entity IID missing"))?;
                     if duplicate && in_bounds {
-                        move_entity_points(
-                            &mut e,
-                            id,
-                            transfer,
-                            &mut clipped,
-                            source_offset,
-                            offset,
-                            g,
-                            origin,
-                            size,
-                            entry["pointTranslation"].as_array().map_or(target, |_| {
-                                [
-                                    origin[0] + entry["pointTranslation"][0].as_i64().unwrap_or(0),
-                                    origin[1] + entry["pointTranslation"][1].as_i64().unwrap_or(0),
-                                ]
-                            }),
-                            flips,
-                            [width, height],
-                        )?;
+                        attached_space.move_entity_points(&mut e, id, transfer, &mut clipped)?;
                     }
                     if !duplicate || move_originals.contains(id) {
                         moved.insert(id, in_bounds.then_some(e));
@@ -1069,53 +840,35 @@ fn apply_deferred(
             _ => return Err(invalid("unsupported selection layer type")),
         }
         // Entity moves may have removed slots, so index owners after applying those moves.
-        let (mut points, owners) = point_edits(entry, p.layer(key, index).expect("selected layer"));
-        // A cut already removed its slots. Restore low indices first so each
-        // subsequent insertion lands at its original position in the path.
-        if transfer == Transfer::Cut {
-            points.reverse();
+        let Some(selected) = entry["points"].as_array().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        if duplicate
+            && selected.iter().all(|point| {
+                point["entityIid"]
+                    .as_str()
+                    .is_some_and(|iid| old_ids.contains(iid))
+            })
+        {
+            // Every path was already transformed with its copied owner.
+            continue;
         }
-        for point in points {
-            let owner = point["entityIid"]
-                .as_str()
-                .ok_or_else(|| invalid("point owner missing"))?;
-            if duplicate && old_ids.contains(owner) {
-                continue;
-            }
-            let value = &point["value"];
-            let x = n(value, "cx");
-            let y = n(value, "cy");
-            let px = transform(
-                [source_offset[0] + x * g, source_offset[1] + y * g],
-                origin,
-                size,
-                target,
-                [g, g],
-                flips,
-            );
-            let pt = [(px[0] - offset[0]) / g, (px[1] - offset[1]) / g];
-            let uid = &point["fieldDefUid"];
-            let fields = match fields_mut(p, key, index, owner, owners.as_ref()) {
-                Ok(fields) => fields,
-                Err(_) if old_ids.contains(owner) => continue,
-                Err(e) => return Err(e),
-            };
-            let field = fields
-                .iter_mut()
-                .find(|f| f["defUid"] == *uid)
-                .ok_or_else(|| invalid("selected point field missing"))?;
-            let idx = point["arrayIndex"].as_u64().unwrap_or(0) as usize;
-            let insert = duplicate && field["__type"] == "Array<Point>";
-            let in_bounds = transfer.point_in_bounds(pt, [width, height])?;
-            put_point(field, idx, in_bounds.then_some(pt), insert)?;
-            if !in_bounds {
-                let fallback = field["__identifier"].as_str().map(str::to_owned);
-                let name = crate::field_edit::field_definitions(p)
+        let mut clipped_fields = Vec::new();
+        count += point_space.edit_selected(
+            selected,
+            p.layer_mut(key, index).expect("selected layer"),
+            transfer,
+            &old_ids,
+            &mut clipped_fields,
+        )?;
+        let mut names = HashMap::new();
+        for (uid, fallback) in clipped_fields {
+            let name = names.entry(uid).or_insert_with(|| {
+                crate::field_edit::field_definitions(p)
                     .find(|d| d["uid"] == *uid)
-                    .and_then(crate::display_name);
-                out_of_bounds.extend(name.map(str::to_owned).or(fallback));
-            }
-            count += 1;
+                    .and_then(crate::display_name)
+            });
+            out_of_bounds.extend(name.map(str::to_owned).or(fallback));
         }
     }
     let refresh_now = deferred_removals.is_none();
@@ -1284,36 +1037,33 @@ fn selection_result(
                 }
             ]);
         }
-        let point_target_origin = source["pointTranslation"].as_array().map_or(target, |_| {
-            [
-                origin[0] + source["pointTranslation"][0].as_i64().unwrap_or(0),
-                origin[1] + source["pointTranslation"][1].as_i64().unwrap_or(0),
-            ]
-        });
-        let point_target = |point: &Value| -> Option<[i64; 2]> {
-            let v = &point["value"];
-            let x = v["cx"].as_i64()?;
-            let y = v["cy"].as_i64()?;
-            let px = transform(
-                [source_offset[0] + x * g, source_offset[1] + y * g],
-                origin,
-                size,
-                point_target_origin,
-                [g, g],
-                flips,
-            );
-            let pt = [(px[0] - offset[0]) / g, (px[1] - offset[1]) / g];
-            (pt[0] >= 0 && pt[1] >= 0 && pt[0] < n(layer, "__cWid") && pt[1] < n(layer, "__cHei"))
-                .then_some(pt)
-        };
+        let point_space = PointTransform {
+            source_offset,
+            offset,
+            grid: g,
+            origin,
+            size,
+            target,
+            flips,
+            bounds: [n(layer, "__cWid"), n(layer, "__cHei")],
+        }
+        .translated(source);
         let source_points = source["points"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        let destinations: Vec<_> = source_points
+            .iter()
+            .map(|point| {
+                let value = &point["value"];
+                let pt = point_space.map([value["cx"].as_i64()?, value["cy"].as_i64()?]);
+                point_space.contains(pt).then_some(pt)
+            })
+            .collect();
         let changed_indices = LazyCell::new(|| {
             let mut changed = HashMap::<_, Vec<_>>::new();
-            for point in source_points {
-                if point_target(point).is_some() == duplicate {
+            for (point, destination) in source_points.iter().zip(&destinations) {
+                if destination.is_some() == duplicate {
                     changed
                         .entry((&point["entityIid"], &point["fieldDefUid"]))
                         .or_default()
@@ -1325,9 +1075,15 @@ fn selection_result(
             }
             changed
         });
-        let mut points = Vec::new();
-        for point in source_points {
-            let Some(pt) = point_target(point) else {
+        // Entity remapping has only changed the clipboard so far. The point
+        // records are still in source order and can be moved into the result.
+        let records = take_points(entry);
+        debug_assert_eq!(records.len(), source_points.len());
+        let mut points = Vec::with_capacity(records.len());
+        for ((point, destination), mut updated) in
+            source_points.iter().zip(&destinations).zip(records)
+        {
+            let Some(pt) = destination else {
                 continue;
             };
             let owner = point["entityIid"]
@@ -1366,13 +1122,12 @@ fn selection_result(
                     };
                 }
             }
-            let mut point = point.clone();
             if let Some(new) = remaps.get(owner) {
-                point["entityIid"] = new.clone();
+                updated["entityIid"] = new.clone();
             }
-            point["arrayIndex"] = json!(next_index);
-            point["value"] = json!({"cx":pt[0],"cy":pt[1]});
-            points.push(point);
+            updated["arrayIndex"] = json!(next_index);
+            updated["value"] = json!({"cx":pt[0],"cy":pt[1]});
+            points.push(updated);
         }
         entry["points"] = Value::Array(points);
     }
@@ -2269,18 +2024,6 @@ enum Transfer {
     Move,
     Copy,
     Cut,
-}
-
-impl Transfer {
-    // A cut removes even the selected entity's points outside the marquee.
-    // Reject a partial paste so the whole selection can be retried.
-    fn point_in_bounds(self, [x, y]: [i64; 2], [width, height]: [i64; 2]) -> Result<bool> {
-        let inside = x >= 0 && y >= 0 && x < width && y < height;
-        if !inside && self == Self::Cut {
-            return Err(invalid("cut points do not fit at this position"));
-        }
-        Ok(inside)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

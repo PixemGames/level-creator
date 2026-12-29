@@ -12,6 +12,84 @@ fn sample() -> Project {
     p
 }
 #[test]
+fn new_levels_keep_layer_order_partial_cells_and_field_defaults() {
+    for external in [false, true] {
+        let mut p = Project::new();
+        let ground = p.add_layer("Ground", "IntGrid", 16).unwrap();
+        let actors = p.add_layer("Actors", "Entities", 8).unwrap();
+        let cost = p.add_field_definition(None, "Cost", "Int", false).unwrap();
+        p.set_field_default(cost, json!(12)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rooms.ldtk");
+        if external {
+            p.set_external_levels(true).unwrap();
+            p.save(&path).unwrap();
+            p = Project::load(&path).unwrap();
+            assert!(p.level_revision(K).is_some());
+        }
+        let key = p.add_level(None, "Room", 33, 17).unwrap();
+        let level = p.level(key).unwrap();
+        let layers = &level["layerInstances"];
+        for (index, uid, width, height) in [(0, actors, 5, 3), (1, ground, 3, 2)] {
+            let layer = &layers[index];
+            assert_eq!(layer["levelId"], level["uid"]);
+            assert_eq!(layer["layerDefUid"], uid);
+            assert_eq!(layer["__cWid"], width);
+            assert_eq!(layer["__cHei"], height);
+            assert_ne!(layer["iid"], p.layer(K, index).unwrap()["iid"]);
+        }
+        assert_eq!(layers[0]["intGridCsv"], json!([]));
+        assert_eq!(layers[1]["intGridCsv"], json!([0, 0, 0, 0, 0, 0]));
+        assert_eq!(level["fieldInstances"][0]["__value"], 12);
+        p.paint_int_grid(key, 1, 2, 1, 1).unwrap();
+        p.save(&path).unwrap();
+        let p = Project::load(&path).unwrap();
+        assert_eq!(p.level_revision(key).is_some(), external);
+        assert_eq!(p.layer(key, 1).unwrap()["intGridCsv"][5], 1);
+    }
+}
+
+#[test]
+fn failed_level_creation_keeps_the_document_and_next_uid() {
+    let mut p = Project::new();
+    p.add_layer("Invalid", "Tiles", 16).unwrap();
+    p.add_layer("Ground", "IntGrid", 16).unwrap();
+    p.json["defs"]["layers"][1]["gridSize"] = json!(0);
+    let before = p.json.clone();
+    assert!(p.add_level(None, "BadGrid", 64, 64).is_err());
+    assert!(p.add_level(None, "TooLarge", i32::MAX, 64).is_err());
+    assert_eq!(p.json, before);
+}
+
+#[test]
+#[ignore = "manual metadata refresh benchmark for a large definition library"]
+fn benchmark_refresh_with_large_definitions() {
+    use std::time::{Duration, Instant};
+    let mut project = sample();
+    let rule = json!({"uid":1,"pattern":[0,0,0,0,1,0,0,0,0],"tileIds":[1,2,3],"size":3});
+    project.json["defs"]["layers"][0]["autoRuleGroups"] = json!([{"rules":vec![rule;4096]}]);
+    project.json["defs"]["enums"] = (0..64).map(|i| json!({
+        "uid":i+100, "identifier":format!("Type{i}"),
+        "values":(0..128).map(|j|json!({"id":format!("Value{j}"),"color":j})).collect::<Vec<_>>()
+    })).collect();
+    let definitions = project.json["defs"].clone();
+    let mut times = [Duration::ZERO; 5];
+    for (i, sample) in times.iter_mut().enumerate() {
+        project.level_mut(K).unwrap()["worldX"] = json!(i);
+        let start = Instant::now();
+        project.refresh_derived_data().unwrap();
+        *sample = start.elapsed();
+        assert_eq!(
+            project.layer(K, 0).unwrap()["entityInstances"][0]["__worldX"],
+            16 + i
+        );
+        assert_eq!(project.json["defs"], definitions);
+    }
+    times.sort_unstable();
+    eprintln!("Large definitions refresh: median {:?}", times[2]);
+}
+
+#[test]
 #[ignore = "manual project derived data performance comparison"]
 fn benchmark_many_entity_definitions_refresh() {
     exercise_entity_refresh(false);
@@ -1311,6 +1389,69 @@ fn adding_world_migrates_legacy_levels_to_source_canonical_multiworld_json() {
     );
     assert_eq!(p.json["worlds"][0]["iid"], p.json["dummyWorldIid"]);
     assert_eq!(p.level_keys().len(), 1);
+}
+
+#[test]
+fn world_conversion_rolls_back_name_conflicts_and_preserves_captions() {
+    let mut p = sample();
+    p.json["levelEditor"] = json!({"displayName":"山谷","other":"untouched"});
+    let before = p.json.clone();
+    assert!(p.add_world("World_0").is_err());
+    assert_eq!(p.json, before);
+    assert!(p.enable_multiworlds().unwrap());
+    assert!(!p.enable_multiworlds().unwrap());
+    assert_eq!(p.json["levelEditor"], json!({"other":"untouched"}));
+    assert_eq!(p.json["worlds"][0]["levelEditor"]["displayName"], "山谷");
+    assert!(p.disable_multiworlds().unwrap());
+    assert_eq!(p.json["levelEditor"], before["levelEditor"]);
+    assert_eq!(p.level(K).unwrap()["iid"], before["levels"][0]["iid"]);
+}
+
+#[test]
+fn removing_world_detaches_external_levels_and_refreshes_incoming_links() {
+    let mut p = sample();
+    let world = p.add_world("Caves").unwrap();
+    let root = LevelKey {
+        world: Some(0),
+        level: 0,
+    };
+    let link = p
+        .add_field_definition(None, "Target", "EntityRef", false)
+        .unwrap();
+    let target = p.add_level(Some(world), "Mine", 64, 64).unwrap();
+    p.add_level(Some(world), "Lake", 64, 64).unwrap();
+    let actor = p.json["defs"]["entities"][0]["uid"].as_i64().unwrap();
+    p.add_entity(target, 0, actor, 16, 16).unwrap();
+    let iid = p.layer(target, 0).unwrap()["entityInstances"][0]["iid"].clone();
+    p.set_field_value(root, None, link, iid.clone()).unwrap();
+    p.set_external_levels(true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.ldtk");
+    p.save(&path).unwrap();
+    let mut p = Project::load(&path).unwrap();
+    let mut history = History::default();
+    history.begin_project(&p);
+    assert_eq!(p.external_levels.len(), 3);
+    assert_eq!(
+        p.level(root).unwrap()["fieldInstances"][0]["__value"]["entityIid"],
+        iid
+    );
+    p.remove_world(world).unwrap();
+    assert_eq!(p.external_levels.len(), 1);
+    assert_eq!(p.level_keys(), vec![root]);
+    assert!(p.level(root).unwrap()["fieldInstances"][0]["__value"].is_null());
+    assert!(history.commit(&p));
+    assert!(history.undo(&mut p));
+    assert_eq!(p.external_levels.len(), 3);
+    assert_eq!(
+        p.level(root).unwrap()["fieldInstances"][0]["__value"]["entityIid"],
+        iid
+    );
+    assert!(history.redo(&mut p));
+    p.save(&path).unwrap();
+    let p = Project::load(&path).unwrap();
+    assert_eq!(p.external_levels.len(), 1);
+    assert!(p.level(root).unwrap()["fieldInstances"][0]["__value"].is_null());
 }
 
 #[test]

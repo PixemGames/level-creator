@@ -1,11 +1,15 @@
 //! Far-zoom previews share the cell renderer with normal world view. A
 //! uniform grid can be sampled exactly as one nearest-filtered texel per cell.
 //! Icons, labels, backgrounds, depth tint and selection remain live.
-use super::{Scene, values, world_layers::visible_cell_range};
+use super::{
+    Scene, values,
+    world_layers::{CellMask, visible_cell_range},
+};
 use eframe::egui::{self, Color32, ColorImage, Painter, Pos2, Rect, TextureHandle};
 use ldtk_core::{LevelKey, LevelRevision, WorldLayer};
 use serde_json::Value;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
 };
@@ -14,6 +18,27 @@ use std::{
 const MAX_ENTRIES: usize = 2048;
 const MAX_CELLS: usize = 4 * 1024 * 1024;
 const MAX_SIDE: usize = 1024;
+
+#[derive(Hash, Eq, PartialEq)]
+enum Palette {
+    Tileset(i64),
+    IntGrid(i64),
+}
+
+/// Shared definitions can cover hundreds of levels. Only reuse their colour
+/// fingerprints for this draw pass, so edits take effect on the next pass.
+#[derive(Default)]
+pub(super) struct PaletteHashes(RefCell<HashMap<Palette, u64>>);
+
+impl PaletteHashes {
+    fn get(&self, key: Palette, colors: &Value) -> u64 {
+        *self.0.borrow_mut().entry(key).or_insert_with(|| {
+            let mut hasher = DefaultHasher::new();
+            colors.hash(&mut hasher);
+            hasher.finish()
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Cache {
@@ -27,17 +52,22 @@ struct Entry {
     style: u64,
     used: u64,
     texture: TextureHandle,
-    occupied: Vec<bool>,
+    size: [usize; 2],
+    occupied: CellMask,
     count: usize,
 }
 
 pub(super) struct Raster {
     image: ColorImage,
-    occupied: Vec<bool>,
+    occupied: CellMask,
     overflow: bool,
 }
 
 impl Raster {
+    pub(super) fn size(&self) -> [usize; 2] {
+        self.image.size
+    }
+
     pub(super) fn paint(&mut self, x: i32, y: i32, color: Color32) {
         let [w, h] = self.image.size;
         let (x, y) = (x as usize, y as usize);
@@ -47,14 +77,20 @@ impl Raster {
             return;
         }
         self.image[(x, y)] = color;
-        self.occupied[x + y * w] = true;
+        self.occupied.insert(x + y * w);
     }
 }
 
 impl Cache {
+    fn discard(&mut self, iid: &str) {
+        if let Some(old) = self.entries.remove(iid) {
+            self.cells -= old.size[0] * old.size[1];
+        }
+    }
+
     pub(super) fn draw(
         &mut self,
-        scene: &mut Scene<'_>,
+        scene: &mut Scene<'_, '_>,
         painter: &Painter,
         key: LevelKey,
         level: &Value,
@@ -91,9 +127,20 @@ impl Cache {
                 // A new texture ID also handles external file reloads.
                 scene.texture(atlas)?.id().hash(&mut style);
                 atlas["tileGridSize"].hash(&mut style);
-                atlas["cachedPixelData"]["averageColors"].hash(&mut style);
+                scene
+                    .scene_index
+                    .palettes
+                    .get(
+                        Palette::Tileset(id),
+                        &atlas["cachedPixelData"]["averageColors"],
+                    )
+                    .hash(&mut style);
             } else {
-                def["intGridValues"].hash(&mut style);
+                scene
+                    .scene_index
+                    .palettes
+                    .get(Palette::IntGrid(uid), &def["intGridValues"])
+                    .hash(&mut style);
             }
         }
         let grid = grid?;
@@ -108,12 +155,10 @@ impl Cache {
         let cached = self
             .entries
             .get(iid)
-            .is_some_and(|e| e.revision == revision && e.style == style);
+            .is_some_and(|e| e.revision == revision && e.style == style && e.size == size);
         if !cached {
             let cells = size[0] * size[1];
-            if let Some(old) = self.entries.remove(iid) {
-                self.cells -= old.occupied.len();
-            }
+            self.discard(iid);
             while self.cells + cells > MAX_CELLS || self.entries.len() >= MAX_ENTRIES {
                 // When the visible world exceeds the budget, keep textures
                 // already drawn this frame and render the excess directly.
@@ -126,11 +171,11 @@ impl Cache {
                     return None;
                 }
                 let oldest = oldest.clone();
-                self.cells -= self.entries.remove(&oldest)?.occupied.len();
+                self.discard(&oldest);
             }
             let mut raster = Raster {
                 image: ColorImage::filled(size, Color32::TRANSPARENT),
-                occupied: vec![false; cells],
+                occupied: CellMask::new(cells),
                 overflow: false,
             };
             let count =
@@ -151,6 +196,7 @@ impl Cache {
                     style,
                     used: frame,
                     texture,
+                    size,
                     occupied: raster.occupied,
                     count,
                 },
@@ -193,12 +239,7 @@ impl Cache {
         let cols = visible(0);
         Some(
             visible(1)
-                .map(|y| {
-                    entry.occupied[y * w + cols.start..y * w + cols.end]
-                        .iter()
-                        .filter(|&&v| v)
-                        .count()
-                })
+                .map(|y| entry.occupied.count(y * w + cols.start..y * w + cols.end))
                 .sum(),
         )
     }

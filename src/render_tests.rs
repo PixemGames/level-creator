@@ -885,10 +885,18 @@ fn classic_tiles_with_an_unavailable_atlas_mark_each_occupied_cell_in_level_view
 }
 
 #[test]
+fn bundled_examples_render_without_mutating_document() {
+    check_rendered_examples("examples/original");
+}
+
+#[test]
 #[ignore = "requires original sample resources under .reference/ldtk"]
 fn official_examples_render_real_meshes_without_mutating_document() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(".reference/ldtk/app/extraFiles/samples");
+    check_rendered_examples(".reference/ldtk/app/extraFiles/samples");
+}
+
+fn check_rendered_examples(folder: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(folder);
     for name in [
         "Entities.ldtk",
         "AutoLayers_3_Mosaic.ldtk",
@@ -958,7 +966,7 @@ fn entity_preview_uses_actual_tile_mesh_opacity() {
                 ctx,
                 &ctx.layer_painter(egui::LayerId::background()),
                 rect,
-                &project,
+                &SceneIndex::new(&project),
                 &project.json["defs"]["entities"][0],
                 &mut assets,
             )
@@ -1797,6 +1805,23 @@ fn indexed_world_preserves_painted_tile_colors_and_stack_order() {
     let (_, pan) = frame(&ctx, &project, &far_view, &far, &mut far_assets);
     assert!(pan.shapes.iter().any(|s| s.shape.texture_id() == preview));
     assert!(pan.textures_delta.set.is_empty());
+    // Editing a shared palette does not change any external level revision.
+    let mut recolored = project.clone();
+    recolored.json["defs"]["tilesets"][0]["cachedPixelData"]["averageColors"] = json!("f0f0f00f");
+    let (count, refreshed) = frame(&ctx, &recolored, &far_view, &far, &mut far_assets);
+    assert_eq!(count, 2);
+    assert!(refreshed.textures_delta.set.iter().any(|(id, delta)| {
+        let egui::ImageData::Color(image) = &delta.image;
+        *id != preview && image.pixels.starts_with(&[Color32::BLUE, Color32::GREEN])
+    }));
+    // Overhanging tiles must bypass the fixed-size texture, not silently vanish.
+    let mut overhang = project.clone();
+    overhang.layer_mut(key, 0).unwrap()["gridTiles"][2]["px"] = json!([-16, 0]);
+    let (count, fallback) = frame(&ctx, &overhang, &far_view, &far, &mut far_assets);
+    assert_eq!(count, 2);
+    assert!(fallback.shapes.iter().any(|s| matches!(
+        &s.shape, egui::Shape::Rect(rect) if rect.fill == Color32::RED
+    )));
     let mut edited = project.clone();
     edited.layer_mut(key, 0).unwrap()["gridTiles"] = json!([]);
     let (count, changed) = frame(&ctx, &edited, &far_view, &far, &mut far_assets);
@@ -1810,6 +1835,144 @@ fn indexed_world_preserves_painted_tile_colors_and_stack_order() {
     project.level_mut(key).unwrap();
     assert!(project.world_layers(key).is_none());
     assert_eq!(indexed, colors(&project));
+}
+
+#[test]
+#[ignore = "manual multi-level overview style lookup benchmark"]
+fn benchmark_shared_overview_styles() {
+    use serde_json::json;
+    let mut project = Project::new();
+    let key = LevelKey::default();
+    project.json["worldLayout"] = json!("Free");
+    project.resize_level(key, 256, 256, 0, 0).unwrap();
+    project.add_layer("Ground", "IntGrid", 16).unwrap();
+    project.json["defs"]["layers"][0]["intGridValues"] = (1..=64)
+        .map(|i| json!({"value":i,"color":"#00cc33","identifier":format!("Color{i}"),"tile":null,"groupUid":0})).collect();
+    project.paint_int_grid(key, 0, 0, 0, 1).unwrap();
+    let template = project.level(key).unwrap().clone();
+    project.json["levels"] = (0..128)
+        .map(|i| {
+            let mut level = template.clone();
+            level["uid"] = json!(i + 200);
+            level["iid"] = json!(format!("level-{i}"));
+            level["identifier"] = json!(format!("Level_{i}"));
+            level["worldX"] = json!(i % 16 * 256);
+            level["worldY"] = json!(i / 16 * 256);
+            level["layerInstances"][0]["iid"] = json!(format!("layer-{i}"));
+            level["layerInstances"][0]["levelId"] = level["uid"].clone();
+            level
+        })
+        .collect();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("overview.ldtk");
+    project.set_external_levels(true).unwrap();
+    project.save(&path).unwrap();
+    let project = Project::load(&path).unwrap();
+    let hidden = HashSet::new();
+    let ctx = egui::Context::default();
+    let mut assets = Assets::default();
+    let mut options = options(&hidden, key);
+    options.world = true;
+    options.details = false;
+    options.grid = false;
+    let groups = tile_groups::TileGroups::default();
+    options.tile_groups = Some(&groups);
+    let view = Viewport {
+        center: [2048., 1024.],
+        zoom: 0.125,
+    };
+    assert_eq!(frame(&ctx, &project, &view, &options, &mut assets).0, 128);
+    let mut samples = [Duration::ZERO; 7];
+    for sample in &mut samples {
+        let start = Instant::now();
+        let (count, out) = frame(&ctx, &project, &view, &options, &mut assets);
+        *sample = start.elapsed();
+        assert_eq!(count, 128);
+        assert!(out.textures_delta.set.is_empty());
+    }
+    samples.sort_unstable();
+    eprintln!("128 overview levels: median {:?}", samples[3]);
+}
+
+#[test]
+#[ignore = "manual external tileset overview cache benchmark"]
+fn benchmark_overview_cache_build_and_clip() {
+    use serde_json::json;
+    let mut project = Project::new();
+    let key = LevelKey::default();
+    let side = 256;
+    project
+        .resize_level(key, side * 16, side * 16, 0, 0)
+        .unwrap();
+    project.json["worldLayout"] = json!("Free");
+    project.add_layer("Floor", "Tiles", 16).unwrap();
+    project.json["defs"]["tilesets"] = json!([{
+        "uid":100, "identifier":"Icons", "tileGridSize":16, "embedAtlas":"LdtkIcons",
+        "cachedPixelData":{"averageColors":"fabc"}
+    }]);
+    project.json["defs"]["layers"][0]["tilesetDefUid"] = json!(100);
+    project.json["defs"]["layers"][0]["renderInWorldView"] = json!(true);
+    let layer = project.layer_mut(key, 0).unwrap();
+    layer["__tilesetDefUid"] = json!(100);
+    layer["gridTiles"] = (0..side * side)
+        .filter(|i| i % 7 != 0)
+        .map(|i| {
+            json!({
+                "px":[i%side * 16,i/side * 16],"src":[0,0],"f":0,"t":0,"d":[i],"a":1.
+            })
+        })
+        .collect();
+    project.set_external_levels(true).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("overview.ldtk");
+    project.save(&path).unwrap();
+    let project = Project::load(&path).unwrap();
+    assert!(project.world_layers(key).is_some());
+    let ctx = egui::Context::default();
+    let hidden = HashSet::new();
+    let mut options = options(&hidden, key);
+    options.world = true;
+    options.details = false;
+    options.grid = false;
+    let mut assets = Assets::default();
+    let view = Viewport {
+        center: [2048., 2048.],
+        zoom: 0.125,
+    };
+    let edge = Viewport {
+        center: [3400., 2400.],
+        zoom: 0.25,
+    };
+    let expected = frame(&ctx, &project, &view, &options, &mut assets).0;
+    let clipped = frame(&ctx, &project, &edge, &options, &mut assets).0;
+    assert!(expected > 50000 && clipped > 0 && clipped < expected);
+    let mut cold = [Duration::ZERO; 5];
+    let mut warm = cold;
+    for (build, hit) in cold.iter_mut().zip(&mut warm) {
+        let groups = tile_groups::TileGroups::default();
+        let mut cached = options.clone();
+        cached.tile_groups = Some(&groups);
+        let start = Instant::now();
+        let (count, output) = frame(&ctx, &project, &view, &cached, &mut assets);
+        *build = start.elapsed();
+        assert_eq!(count, expected);
+        assert!(output.shapes.len() < 32);
+        let start = Instant::now();
+        for _ in 0..50 {
+            assert_eq!(
+                frame(&ctx, &project, &edge, &cached, &mut assets).0,
+                clipped
+            );
+        }
+        *hit = start.elapsed();
+    }
+    cold.sort_unstable();
+    warm.sort_unstable();
+    eprintln!("Overview build: median {:?}, {expected} cells", cold[2]);
+    eprintln!(
+        "50 clipped overview frames: median {:?}, {clipped} cells",
+        warm[2]
+    );
 }
 
 #[test]
@@ -2401,6 +2564,82 @@ fn preview_154_point_path_loop_counts_null_slots_when_returning_to_the_entity() 
 }
 
 #[test]
+#[ignore = "manual drag preview benchmark for long point paths"]
+fn benchmark_point_path_ghost() {
+    use serde_json::{Value, json};
+    let mut project = Project::new();
+    project.add_layer("Actors", "Entities", 16).unwrap();
+    let uid = project.add_entity_def("Actor", 16, 16).unwrap();
+    let key = project.level_keys()[0];
+    project.add_entity(key, 0, uid, 16, 16).unwrap();
+    project.json["defs"]["entities"][0]["fieldDefs"] = json!([
+        {"uid":99,"type":"F_Point","isArray":true,"editorDisplayMode":"PointPath"}
+    ]);
+    let layer = project.layer_mut(key, 0).unwrap();
+    let actor = &mut layer["entityInstances"][0];
+    let path: Vec<_> = (0..1024)
+        .map(|i| json!({"cx": i % 16, "cy": i / 16}))
+        .collect();
+    actor["fieldInstances"] = json!([{"defUid":99,"__type":"Array<Point>","__value":path}]);
+    let points: Value = path
+        .iter()
+        .enumerate()
+        .map(|(i, value)| {
+            json!({
+                "entityIid":actor["iid"], "fieldDefUid":99, "arrayIndex":i, "value":value
+            })
+        })
+        .collect();
+    let group = json!({"origin":[0,0],"size":[256,1024],"layers":[{
+        "layerDefUid":layer["layerDefUid"], "clipboard":{"gridSize":16}, "points":points
+    }]});
+    let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(320., 1088.));
+    let view = Viewport {
+        center: [160., 544.],
+        zoom: 1.,
+    };
+    let ctx = egui::Context::default();
+    let mut assets = Assets::default();
+    let mut times = [Duration::ZERO; 5];
+    for elapsed in &mut times {
+        let start = Instant::now();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                draw_group_ghost(
+                    ctx,
+                    &ctx.layer_painter(egui::LayerId::background()),
+                    rect,
+                    &project,
+                    &view,
+                    key,
+                    &group,
+                    [16., 16.],
+                    [false; 2],
+                    GhostMode::Move,
+                    &mut assets,
+                );
+            },
+        );
+        *elapsed = start.elapsed();
+        let lines = out
+            .shapes
+            .iter()
+            .filter(|item| matches!(item.shape, egui::Shape::LineSegment { .. }))
+            .count();
+        assert_eq!(lines, path.len() * 2 - 1);
+    }
+    times.sort_unstable();
+    eprintln!(
+        "Path drag preview: median {:?}, samples {times:?}",
+        times[2]
+    );
+}
+
+#[test]
 fn point_ghosts_draw_selected_circles_and_move_links_but_copy_has_no_links() {
     let mut project = Project::new();
     project.add_layer("Entities", "Entities", 16).unwrap();
@@ -2528,6 +2767,64 @@ fn source_ruler_hides_only_the_bottom_label_for_a_displayed_beneath_field() {
     assert!(bottom_label(
         frame(&ctx, &project, &view, &opts, &mut assets).1
     ));
+}
+
+#[test]
+#[ignore = "manual entity field rendering benchmark"]
+fn benchmark_entity_field_frame() {
+    use serde_json::json;
+    let mut project = Project::new();
+    let key = project.level_keys()[0];
+    project.add_layer("Actors", "Entities", 16).unwrap();
+    let uid = project.add_entity_def("Beacon", 16, 16).unwrap();
+    project.add_entity(key, 0, uid, 16, 16).unwrap();
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let hidden = HashSet::new();
+    let opts = options(&hidden, key);
+    let view = Viewport {
+        center: [128., 128.],
+        zoom: 1.,
+    };
+    let mut assets = Assets::default();
+    let mut template = project.layer(key, 0).unwrap()["entityInstances"][0].clone();
+    for count in [1, 12, 48] {
+        project.json["defs"]["entities"][0]["fieldDefs"] = (0..count)
+            .map(|n| {
+                json!({
+                    "uid":n, "__type":"Int", "editorAlwaysShow":true,
+                    "editorDisplayMode":match n % 4 {0=>"RadiusPx",1=>"ValueOnly",_=>"Hidden"},
+                    "editorDisplayPos":(["Above","Center","Beneath"][n%3])
+                })
+            })
+            .collect();
+        template["fieldInstances"] = (0..count)
+            .rev()
+            .map(|n| json!({"defUid":n,"__value":n+1}))
+            .collect();
+        project.layer_mut(key, 0).unwrap()["entityInstances"] = (0..96)
+            .map(|i| {
+                let mut entity = template.clone();
+                entity["iid"] = json!(format!("beacon-{i}"));
+                entity["px"] = json!([16 * (i % 12), 16 * (i / 12)]);
+                entity
+            })
+            .collect();
+        let (_, warm) = frame(&ctx, &project, &view, &opts, &mut assets);
+        let mut times = [Duration::ZERO; 5];
+        for sample in &mut times {
+            let start = Instant::now();
+            let (_, output) = frame(&ctx, &project, &view, &opts, &mut assets);
+            *sample = start.elapsed();
+            assert_eq!(output.shapes.len(), warm.shapes.len());
+        }
+        times.sort_unstable();
+        eprintln!(
+            "{count} fields, {} shapes: median {:?}",
+            warm.shapes.len(),
+            times[2]
+        );
+    }
 }
 
 #[test]

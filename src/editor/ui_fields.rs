@@ -660,10 +660,7 @@ impl<'a> EntityMenu<'a> {
     fn new(project: &'a Project) -> Self {
         let mut spans = Vec::new();
         let mut count = 1;
-        for key in project.iter_level_keys() {
-            let Some(level) = project.level_summary(key) else {
-                continue;
-            };
+        for (key, level) in project.iter_level_summaries() {
             for layer in canvas::values(&level["layerInstances"]) {
                 let entities = canvas::values(&layer["entityInstances"]);
                 if !entities.is_empty() {

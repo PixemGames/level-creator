@@ -223,6 +223,155 @@ fn point_and_tile_fields_keep_editor_values_when_converted_to_arrays() {
 }
 
 #[test]
+#[ignore = "manual bulk enum patch benchmark"]
+fn benchmark_bulk_enum_patch() {
+    use std::time::{Duration, Instant};
+    let mut project = Project::new();
+    let names: Vec<_> = (0..64).map(|i| format!("Item_{i}")).collect();
+    let ids: Vec<_> = names.iter().map(String::as_str).collect();
+    let uid = project.add_enum_definition("Item", &ids).unwrap();
+    let field = project
+        .add_field_definition(None, "Inventory", "LocalEnum.Item", true)
+        .unwrap();
+    let contents = (0..512).map(|i| json!(ids[i % 64])).collect();
+    project
+        .set_field_value(K, None, field, serde_json::Value::Array(contents))
+        .unwrap();
+    let patch = json!({"values":[{"id":"Item_0"}, {"id":"Item_63"}]});
+    let mut times = [Duration::ZERO; 5];
+    for time in &mut times {
+        let mut edited = project.clone();
+        let start = Instant::now();
+        edited.update_enum_definition(uid, &patch).unwrap();
+        *time = start.elapsed();
+        let values = edited.level(K).unwrap()["fieldInstances"][0]["__value"]
+            .as_array()
+            .unwrap();
+        assert_eq!(values.len(), 512);
+        for (i, item) in values.iter().enumerate() {
+            if matches!(i % 64, 0 | 63) {
+                assert_eq!(item, ids[i % 64]);
+            } else {
+                assert!(item.is_null());
+            }
+        }
+    }
+    times.sort_unstable();
+    eprintln!("Bulk enum patch: median {:?}", times[2]);
+}
+
+#[test]
+#[ignore = "manual enum definition editing benchmark"]
+fn benchmark_many_enum_fields() {
+    use std::time::{Duration, Instant};
+    let mut project = Project::new();
+    let enum_id = project
+        .add_enum_definition("State", &["Idle", "Walk"])
+        .unwrap();
+    let uid = project
+        .add_field_definition(None, "State", "LocalEnum.State", false)
+        .unwrap();
+    project.set_field_default(uid, json!("Idle")).unwrap();
+    project
+        .set_field_value(K, None, uid, json!("Walk"))
+        .unwrap();
+    let def = project.json["defs"]["levelFields"][0].clone();
+    let instance = project.level(K).unwrap()["fieldInstances"][0].clone();
+    let mut defs = Vec::new();
+    let mut instances = Vec::new();
+    for i in 0..512 {
+        let mut field = def.clone();
+        field["identifier"] = json!(format!("State{i}"));
+        field["uid"] = json!(uid + i);
+        defs.push(field);
+        let mut value = instance.clone();
+        value["defUid"] = json!(uid + i);
+        instances.push(value);
+    }
+    project.json["defs"]["levelFields"] = defs.into();
+    project.level_mut(K).unwrap()["fieldInstances"] = instances.into();
+    project.refresh_derived_data().unwrap();
+    for action in ["rename", "panel", "remove"] {
+        let mut times = [Duration::ZERO; 5];
+        for time in &mut times {
+            let mut edited = project.clone();
+            let start = Instant::now();
+            match action {
+                "rename" => edited.rename_enum_value(enum_id, "Idle", "Stop").unwrap(),
+                "panel" => {
+                    edited
+                        .rename_enum_value_from_editor(enum_id, "Walk", "Run")
+                        .unwrap();
+                }
+                _ => edited.remove_enum_value(enum_id, "Walk").unwrap(),
+            }
+            *time = start.elapsed();
+            let (default, explicit) = match action {
+                "rename" => ("Stop", "Walk"),
+                "panel" => ("Idle", "Run"),
+                _ => ("Idle", "Idle"),
+            };
+            for index in 0..512 {
+                assert_eq!(
+                    edited.json["defs"]["levelFields"][index]["defaultOverride"]["params"][0],
+                    default
+                );
+                assert_eq!(
+                    edited.level(K).unwrap()["fieldInstances"][index]["__value"],
+                    explicit
+                );
+            }
+        }
+        times.sort_unstable();
+        eprintln!("512 enum fields {action}: median {:?}", times[2]);
+    }
+}
+
+#[test]
+#[ignore = "manual large enum array conversion benchmark"]
+fn benchmark_refresh_enum_array() {
+    use std::time::{Duration, Instant};
+    let mut p = Project::new();
+    p.add_enum_definition("State", &["Idle"]).unwrap();
+    let uid = p
+        .add_field_definition(None, "States", "LocalEnum.State", true)
+        .unwrap();
+    p.set_field_default(uid, json!("Idle")).unwrap();
+    let values = &mut p.json["defs"]["enums"][0]["values"];
+    for i in 1..256 {
+        values
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":format!("State_{i}")}));
+    }
+    p.level_mut(K).unwrap()["fieldInstances"][0]["realEditorValues"] = (0..8192)
+        .map(|i| match i % 4 {
+            0 => json!({"id":"V_String","params":["State_255"],"note":"keep"}),
+            1 => json!({"id":"V_String","params":["State 128"]}),
+            2 => json!({"id":"V_String","params":["Missing"]}),
+            _ => serde_json::Value::Null,
+        })
+        .collect();
+    let mut times = [Duration::ZERO; 5];
+    for sample in &mut times {
+        let mut refreshed = p.clone();
+        let start = Instant::now();
+        refreshed.refresh_derived_data().unwrap();
+        *sample = start.elapsed();
+        let field = &refreshed.level(K).unwrap()["fieldInstances"][0];
+        let wrappers = field["realEditorValues"].as_array().unwrap();
+        let values = field["__value"].as_array().unwrap();
+        assert_eq!((wrappers.len(), values.len()), (8192, 8192));
+        assert_eq!(wrappers[0]["note"], "keep");
+        assert_eq!(wrappers[1]["params"][0], "State 128");
+        assert!(wrappers[2].is_null());
+        assert_eq!(&values[8188..], &["State_255", "State 128", "Idle", "Idle"]);
+    }
+    times.sort_unstable();
+    eprintln!("Refresh enum array: median {:?}", times[2]);
+}
+
+#[test]
 fn tile_and_enum_defaults_preserve_original_formats() {
     let mut p = Project::new();
     let ts = p
@@ -856,6 +1005,66 @@ fn removing_enum_definition_clears_tileset_tag_source_and_values() {
     assert!(p.tileset(ts).unwrap()["tagsSourceEnumUid"].is_null());
     assert_eq!(p.tileset(ts).unwrap()["enumTags"], json!([]));
 }
+#[test]
+fn bulk_enum_removal_matches_sequential_defaults_rules_tags_and_instance_updates() {
+    let mut project = Project::new();
+    let uid = project
+        .add_enum_definition("Biome", &["Grass", "Snow", "Rain"])
+        .unwrap();
+    let scalar = project
+        .add_field_definition(None, "Biome", "LocalEnum.Biome", false)
+        .unwrap();
+    project.set_field_default(scalar, json!("Snow")).unwrap();
+    let actor = project.add_entity_def("Actor", 16, 16).unwrap();
+    let array = project
+        .add_field_definition(Some(actor), "Habitat", "LocalEnum.Biome", true)
+        .unwrap();
+    project.add_layer("Objects", "Entities", 16).unwrap();
+    project.add_entity(K, 0, actor, 8, 8).unwrap();
+    let iid = project.layer(K, 0).unwrap()["entityInstances"][0]["iid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    project
+        .set_field_value(K, Some(&iid), array, json!(["Snow", "Grass", "Rain"]))
+        .unwrap();
+    project.add_layer("Terrain", "IntGrid", 16).unwrap();
+    project
+        .add_tileset(std::path::Path::new("atlas.png"), 16, 32, 32)
+        .unwrap();
+    let defs = &mut project.json["defs"];
+    let layer = defs["layers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["identifier"] == "Terrain")
+        .unwrap();
+    layer["biomeFieldUid"] = json!(scalar);
+    layer["autoRuleGroups"] = json!([{"uid":100,"active":true,"requiredBiomeValues":["Grass","Snow","Rain"],"biomeRequirementMode":1,"rules":[]}]);
+    let tiles = &mut defs["tilesets"][0];
+    tiles["tagsSourceEnumUid"] = json!(uid);
+    tiles["enumTags"] = json!([{"enumValueId":"Snow","tileIds":[0]}, {"enumValueId":"Grass","tileIds":[1]}, {"enumValueId":"Rain","tileIds":[2]}]);
+    let keep = defs["enums"][0]["values"][0].clone();
+    let before = project.json.clone();
+    assert!(
+        project
+            .update_enum_definition(uid, &json!({"values":[keep,keep]}))
+            .is_err()
+    );
+    assert_eq!(project.json, before);
+    let mut sequential = project.clone();
+    sequential.remove_enum_value(uid, "Snow").unwrap();
+    sequential.remove_enum_value(uid, "Rain").unwrap();
+    project
+        .update_enum_definition(uid, &json!({"values":[keep]}))
+        .unwrap();
+    assert_eq!(project.json, sequential.json);
+    assert_eq!(
+        project.json["defs"]["tilesets"][0]["enumTags"],
+        json!([{"enumValueId":"Grass","tileIds":[1]}])
+    );
+}
+
 #[test]
 fn enum_values_patch_tidies_removed_and_truly_unknown_values() {
     let mut p = Project::new();

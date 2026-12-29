@@ -102,10 +102,20 @@ impl BitmapFont {
             png,
         }
     }
+    fn layout(&self, text: &str, max_width: f32) -> (Vec2, Vec<(Vec2, Glyph)>) {
+        let mut placed = Vec::with_capacity(text.chars().count());
+        let size = self.flow(text, max_width, |pos, glyph| placed.push((pos, glyph)));
+        (size, placed)
+    }
+
+    fn measure(&self, text: &str, max_width: f32) -> Vec2 {
+        self.flow(text, max_width, |_, _| {})
+    }
+
     // Heaps Text.splitRawText: break at spaces/CJK, never in a Latin word.
     // The break space is discarded; CJK punctuation stays with the prior glyph.
-    fn layout(&self, text: &str, max_width: f32) -> (Vec2, Vec<(Vec2, Glyph)>) {
-        let chars = text.chars().filter(|c| *c != '\r').collect::<Vec<_>>();
+    fn flow(&self, text: &str, max_width: f32, mut place: impl FnMut(Vec2, Glyph)) -> Vec2 {
+        let mut chars = text.chars().filter(|c| *c != '\r');
         let glyph = |c| {
             self.glyphs
                 .get(&c)
@@ -127,22 +137,24 @@ impl BitmapFont {
         };
         let mut pen = Vec2::ZERO;
         let mut width = 0f32;
-        let mut placed = Vec::with_capacity(chars.len());
-        for (i, &ch) in chars.iter().enumerate() {
+        while let Some(ch) = chars.next() {
             let mut newline = ch == '\n';
             let mut skip = newline;
-            if breaker(ch) && chars.get(i + 1).is_none_or(|c| !complement(*c)) {
+            if max_width != f32::INFINITY
+                && breaker(ch)
+                && !chars.clone().next().is_some_and(complement)
+            {
                 let mut size = pen.x + advance(ch);
-                let mut k = i + 1;
-                while size <= max_width && k < chars.len() {
-                    let next = chars[k];
-                    k += 1;
+                let mut lookahead = chars.clone();
+                while size <= max_width
+                    && let Some(next) = lookahead.next()
+                {
                     if space(next) || next == '\n' {
                         break;
                     }
                     size += advance(next);
                     // The upstream look-ahead uses k+1 after advancing k.
-                    if breaker(next) && chars.get(k + 1).is_none_or(|c| !complement(*c)) {
+                    if breaker(next) && !lookahead.clone().nth(1).is_some_and(complement) {
                         break;
                     }
                 }
@@ -153,7 +165,7 @@ impl BitmapFont {
             }
             if !skip && let Some(g) = glyph(ch) {
                 if g.source.is_positive() {
-                    placed.push((pen + g.offset, g));
+                    place(pen + g.offset, g);
                 }
                 pen.x += g.advance;
             }
@@ -163,16 +175,13 @@ impl BitmapFont {
                 pen.y += self.height;
             }
         }
-        (
-            vec2(
-                width.max(pen.x),
-                if text.is_empty() {
-                    0.
-                } else {
-                    pen.y + self.height
-                },
-            ),
-            placed,
+        vec2(
+            width.max(pen.x),
+            if text.is_empty() {
+                0.
+            } else {
+                pen.y + self.height
+            },
         )
     }
 }
@@ -242,7 +251,7 @@ pub(super) fn measure(ctx: &egui::Context, text: &str, scale: f32, max_width: f3
     let scale = scale * dpi_scale;
     let width = max_width / scale.max(0.001);
     font.fallback(ctx, text, width)
-        .map_or_else(|| font.layout(text, width).0, |g| g.size())
+        .map_or_else(|| font.measure(text, width), |g| g.size())
         * scale
 }
 // h2d.Text.getBoundsRec(forSize=true) uses the baseline for its last line.
@@ -252,7 +261,7 @@ pub(crate) fn measure_flow(ctx: &egui::Context, text: &str, scale: f32, max_widt
     if let Some(galley) = font.fallback(ctx, text, max_width / scale.max(0.001)) {
         return galley.size() * scale;
     }
-    let mut size = font.layout(text, max_width / scale.max(0.001)).0;
+    let mut size = font.measure(text, max_width / scale.max(0.001));
     if !text.is_empty() {
         size.y += font.baseline - font.height;
     }
@@ -331,7 +340,7 @@ fn title_font() -> &'static BitmapFont {
 pub(super) fn title_measure(ctx: &egui::Context, text: &str) -> Vec2 {
     title_font()
         .fallback(ctx, text, f32::INFINITY)
-        .map_or_else(|| title_font().layout(text, f32::INFINITY).0, |g| g.size())
+        .map_or_else(|| title_font().measure(text, f32::INFINITY), |g| g.size())
 }
 pub(super) fn title_paint(
     ctx: &egui::Context,
@@ -451,6 +460,73 @@ fn paint_font(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "manual field label measurement benchmark"]
+    fn benchmark_field_label_measurement() {
+        use std::{
+            hint::black_box,
+            time::{Duration, Instant},
+        };
+        let ctx = egui::Context::default();
+        let labels = [
+            "",
+            "128",
+            "EditorName",
+            "Actor 1, Actor 2, Actor 3",
+            "The long name of a field with spaces and\na second line",
+        ];
+        let mut times = [Duration::ZERO; 5];
+        regular(&ctx);
+        for sample in &mut times {
+            let start = Instant::now();
+            for _ in 0..1000 {
+                for label in labels {
+                    black_box(measure_flow(&ctx, black_box(label), 1., 72.));
+                }
+            }
+            *sample = start.elapsed();
+        }
+        times.sort_unstable();
+        eprintln!("5000 field label measurements: median {:?}", times[2]);
+    }
+
+    #[test]
+    fn flow_wrap_preserves_breaks_and_glyph_positions() {
+        let ctx = egui::Context::default();
+        let (font, _) = regular(&ctx);
+        for (s, width, expected, origins) in [
+            (
+                "A A\r\nBB A",
+                16.,
+                [14., 52.],
+                &[[0., 4.], [0., 17.], [0., 30.], [7., 30.], [0., 43.]][..],
+            ),
+            (" A  A ", 10., [10., 39.], &[[3., 4.], [3., 17.]]),
+            (
+                "甲乙，丙",
+                10.,
+                [20., 26.],
+                &[[-1., 4.], [4., 4.], [9., 4.], [14., 4.]],
+            ),
+            ("A\u{3000}A", 7., [7., 26.], &[[0., 4.], [0., 17.]]),
+            ("A\n\nA", 7., [7., 39.], &[[0., 4.], [0., 30.]]),
+            ("\r", 1., [0., 13.], &[]),
+            ("", 1., [0., 0.], &[]),
+        ] {
+            let (size, positions) = font.layout(s, width);
+            assert_eq!(size, Vec2::from(expected), "{s:?}");
+            assert_eq!(font.measure(s, width), size);
+            assert_eq!(
+                positions
+                    .iter()
+                    .map(|(p, _)| [p.x, p.y])
+                    .collect::<Vec<_>>(),
+                origins,
+                "{s:?}"
+            );
+        }
+    }
+
     #[test]
     fn original_xml_metrics_and_entities_are_preserved() {
         let f = BitmapFont::parse(
