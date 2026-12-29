@@ -173,7 +173,7 @@ fn wizard_group_name(values: &[Value], id: i64) -> String {
     values
         .iter()
         .find(|value| value["value"] == id)
-        .and_then(|value| value["identifier"].as_str())
+        .map(|value| definition_names::label(value, ""))
         .filter(|name| !name.is_empty())
         .map_or_else(|| format!("Rules for #{id}"), str::to_owned)
 }
@@ -232,7 +232,7 @@ fn wizard_value(ui: &mut egui::Ui, values: &[Value], value: &mut i64, outer: boo
     );
     let unnamed = locale::tr(ui, "Unnamed");
     let label_for =
-        |option: &Value, id| format!("#{id}    {}", text(option, "identifier", unnamed));
+        |option: &Value, id| format!("#{id}    {}", definition_names::choice(option, unnamed));
     let option = values.iter().find(|option| option["value"] == *value);
     let selected = option.map_or_else(|| empty.to_owned(), |option| label_for(option, *value));
     let color = option.map(|option| theme::color(text(option, "color", "#000000")));
@@ -850,8 +850,8 @@ impl EditorApp {
 
 fn remap_value_row(ui: &mut egui::Ui, values: &[Value], old: i64, new: &mut i64, width: f32) {
     let label_for = |entry: &Value, id| {
-        entry["identifier"]
-            .as_str()
+        definition_names::display_name(entry)
+            .or_else(|| entry["identifier"].as_str())
             .map_or_else(|| format!("#{id}"), |name| format!("{name} ({id})"))
     };
     let describe = |id| {

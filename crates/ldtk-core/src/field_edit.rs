@@ -1,6 +1,9 @@
 //! LDtk public field values and the original ValueWrapper editor representation.
 use crate::ldtk_string::{escape, unescape};
-use crate::workflow::{EntityReferences, alloc_uid, invalid, valid_identifier, visit_fields_mut};
+use crate::workflow::{
+    EntityReferences, alloc_uid, invalid, invalid_enum_identifier, valid_identifier,
+    visit_fields_mut,
+};
 use crate::{Error, LevelKey, Project, Result};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -348,6 +351,13 @@ impl<'a> FieldEnums<'a> {
     }
 
     fn item(self, definition: &'a Value, value: &str) -> Option<&'a Value> {
+        if let Some(exact) = definition["values"]
+            .as_array()?
+            .iter()
+            .find(|v| v["id"] == value)
+        {
+            return Some(exact);
+        }
         let normalized;
         let value = if definition["externalRelPath"].is_string() {
             value
@@ -717,6 +727,7 @@ impl Project {
                             base
                         )?);
                     }
+                    p.check_field_input(&d, &value)?;
                     let value = normalize_input(&d, value, true)?;
                     if base(&d) == "EntityRef" {
                         validate_refs(p, key, entity, &d, std::slice::from_ref(&value))?;
@@ -756,6 +767,45 @@ impl Project {
             }
             p.commit_field_wrappers(key, entity, &d, values)
         })
+    }
+
+    // A legacy wrapper may resolve by spelling, but new writes must match a real ID.
+    fn check_field_input(&self, d: &Value, value: &Value) -> Result<()> {
+        if value.is_null() {
+            return Ok(());
+        }
+        if base(d).contains("Enum.") {
+            let id = value.as_str().unwrap_or_default();
+            if !valid_identifier(id) {
+                return Err(invalid_enum_identifier());
+            }
+            if !self
+                .field_enum_definition(d, base(d))
+                .and_then(|def| def["values"].as_array())
+                .is_some_and(|items| items.iter().any(|item| item["id"] == id))
+            {
+                return Err(invalid(&format!(
+                    "unknown enum value for {}: {id}",
+                    d["identifier"]
+                )));
+            }
+        }
+        if base(d) == "String"
+            && d["levelEditor"]["identifierOnly"] == true
+            && let Some(text) = value.as_str()
+            && !text.is_empty()
+        {
+            crate::check_identifier(text)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_pasted_field(&self, d: &Value) -> Result<()> {
+        crate::check_identifier(d["identifier"].as_str().unwrap_or_default())?;
+        if !d["defaultOverride"].is_null() {
+            self.check_field_input(d, &wrapper_value(&d["defaultOverride"], 1))?;
+        }
+        Ok(())
     }
 
     fn set_field_input(
@@ -829,19 +879,6 @@ impl Project {
             let wrappers = if value.is_null() {
                 Vec::new()
             } else {
-                // Refresh drops stale enum selections when definitions change.
-                // Catch typos here before that can silently select a default.
-                if base(&d).contains("Enum.") {
-                    let enums = FieldEnums::from_project(self);
-                    let values = value
-                        .as_array()
-                        .map_or(std::slice::from_ref(value), Vec::as_slice);
-                    for v in values.iter().filter(|v| !v.is_null()) {
-                        if enums.field_value(&d, v).is_none_or(|item| item["id"] != *v) {
-                            return Err(invalid(&format!("unknown enum value for {name}: {v}")));
-                        }
-                    }
-                }
                 self.field_wrappers(key, entity, &d, value.clone(), true)
                     .map_err(|err| invalid(&format!("field {name}: {err}")))?
             };
@@ -887,6 +924,7 @@ impl Project {
                     base
                 )?);
             }
+            self.check_field_input(d, v)?;
             *v = normalize_input(d, v.clone(), true)?;
         }
         if base(d) == "EntityRef" {
@@ -1084,6 +1122,13 @@ impl Project {
                     } else {
                         None
                     }
+                } else if kind == "String"
+                    && d["levelEditor"]["identifierOnly"] == true
+                    && value
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && !valid_identifier(s))
+                {
+                    Some("Invalid English identifier".to_owned())
                 } else if kind == "FilePath" {
                     let exists = self
                         .make_absolute_file_path(value.as_str().unwrap_or(""))
@@ -1194,6 +1239,7 @@ impl Project {
     pub fn set_field_default(&mut self, uid: i64, value: Value) -> Result<()> {
         self.edit_document(|p| {
             let d = field_def(p, uid)?;
+            p.check_field_input(&d, &value)?;
             let value = normalize_input(&d, value, false)?;
             let w = wrapper(&d, &value, 1)?;
             let optional_tile = base(&d) == "Tile" && !w.is_null();
@@ -1217,8 +1263,9 @@ impl Project {
             {
                 return Err(invalid("field type requires explicit conversion"));
             }
-            if let Some(name) = patch.get("identifier").and_then(Value::as_str)
-                && !valid_identifier(name)
+            if patch
+                .get("identifier")
+                .is_some_and(|v| !v.as_str().is_some_and(valid_identifier))
             {
                 return Err(invalid("invalid field identifier"));
             }
@@ -1242,6 +1289,9 @@ impl Project {
                 }) {
                     return Err(invalid("field identifier already exists"));
                 }
+            }
+            if let Some(default) = patch.get("defaultOverride").filter(|v| !v.is_null()) {
+                p.check_field_input(&field_def(p, uid)?, &wrapper_value(default, 1))?;
             }
             if let Some(pattern) = patch.get("regex").and_then(Value::as_str) {
                 compile_regex(pattern)?;
@@ -1413,7 +1463,7 @@ impl Project {
     pub fn add_enum_definition(&mut self, name: &str, values: &[&str]) -> Result<i64> {
         self.edit_document(|p| {
             if !valid_identifier(name) || values.iter().any(|s| !valid_identifier(s)) {
-                return Err(invalid("invalid enum identifier"));
+                return Err(invalid_enum_identifier());
             }
             let mut sorted = values.to_vec();
             sorted.sort_unstable();
@@ -1447,8 +1497,9 @@ impl Project {
         old: &str,
         input: &str,
     ) -> Result<String> {
-        if input.is_empty() {
-            return Err(invalid("invalid enum value identifier"));
+        // Reject invalid input before styling can silently replace it with "Unnamed".
+        if !valid_identifier(input) {
+            return Err(invalid_enum_identifier());
         }
         let values = self.json["defs"]["enums"]
             .as_array()
@@ -1486,7 +1537,7 @@ impl Project {
     ) -> Result<()> {
         self.edit_document(|p| {
             if !valid_identifier(new) {
-                return Err(invalid("invalid enum value identifier"));
+                return Err(invalid_enum_identifier());
             }
             let e = p.json["defs"]["enums"]
                 .as_array_mut()
@@ -1714,7 +1765,8 @@ impl Project {
                     p.remove_enum_value(uid, &value)?;
                 }
             }
-            if let Some(name) = patch["identifier"].as_str() {
+            if let Some(identifier) = patch.get("identifier") {
+                let name = identifier.as_str().ok_or_else(invalid_enum_identifier)?;
                 p.rename_definition("enums", uid, name)?;
             }
             let d = p.json["defs"]["enums"]
@@ -1732,7 +1784,7 @@ impl Project {
                 let id = value["id"]
                     .as_str()
                     .filter(|s| valid_identifier(s))
-                    .ok_or_else(|| invalid("invalid enum value identifier"))?;
+                    .ok_or_else(invalid_enum_identifier)?;
                 if !names.insert(id) {
                     return Err(invalid("duplicate enum value identifier"));
                 }
@@ -1960,7 +2012,9 @@ fn normalize_input(d: &Value, mut value: Value, parse: bool) -> Result<Value> {
                 return Ok(Value::Null);
             }
             let mut raw = raw.to_owned();
-            if parse
+            if d["levelEditor"]["identifierOnly"] == true && base(d) == "String" {
+                crate::check_identifier(&raw)?;
+            } else if parse
                 && base(d) == "String"
                 && let Some(pattern) = d["regex"].as_str()
             {

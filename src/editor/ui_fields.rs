@@ -754,7 +754,7 @@ fn entity_reference_select(ui: &mut egui::Ui, project: &Project, value: &Value) 
             };
             format!(
                 "{} / {} ({}, {})",
-                text(span.level, "identifier", "Level"),
+                definition_names::label(span.level, "Level"),
                 definition_names::entity(project, entity),
                 entity["px"][0],
                 entity["px"][1]
@@ -881,7 +881,7 @@ fn scalar_editor_inner(
                 ui,
                 "field-text",
                 &decoded,
-                text(definition, "identifier", "Text"),
+                definition_names::label(definition, "Text"),
                 text(definition, "textLanguageMode", ""),
                 false,
             ) {

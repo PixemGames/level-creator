@@ -203,6 +203,7 @@ mod tests {
 
     fn build(mode: StartMode, frames: &[(i64, u64)]) -> Timeline {
         Timeline::new(&TileAnimation {
+            display_name: None,
             tileset_uid: 7,
             base_tile_id: 32,
             start_mode: mode,

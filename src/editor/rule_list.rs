@@ -492,7 +492,7 @@ impl EditorApp {
                 } else {
                     ""
                 };
-                format!("{}{suffix}", text(d, "identifier", fallback))
+                format!("{}{suffix}", definition_names::choice(d, fallback))
             };
             let compatible = |d: &Value| {
                 current.is_some_and(|reference| {
@@ -1108,7 +1108,7 @@ impl EditorApp {
                         .map(|value| {
                             fonts
                                 .layout_no_wrap(
-                                    text(value, "id", "").to_uppercase(),
+                                    definition_names::choice(value, "").to_uppercase(),
                                     theme::TextRole::FormValue.font(),
                                     theme::TEXT,
                                 )
@@ -1127,7 +1127,7 @@ impl EditorApp {
                         ui.weak(locale::format(
                             ui,
                             "Enum {name} has no value",
-                            &[("name", text(def, "identifier", ""))],
+                            &[("name", definition_names::label(def, ""))],
                         ));
                         ui.add_space(7.);
                     }
@@ -1162,8 +1162,13 @@ impl EditorApp {
                         let name = text(value, "id", "");
                         let enabled = required.contains(&name);
                         let tile = &value["tileRect"];
-                        let response =
-                            rule_menu_row(ui, name, "", check(enabled), tile.is_object());
+                        let response = rule_menu_row(
+                            ui,
+                            &definition_names::choice(value, name),
+                            "",
+                            check(enabled),
+                            tile.is_object(),
+                        );
                         if tile.is_object() {
                             let rect =
                                 rule_menu_icon_rect(response.rect).translate(egui::vec2(20., 0.));
@@ -1490,6 +1495,9 @@ impl EditorApp {
                 })
             })
             .response;
+        if let Some(note) = definition_names::display_name(rule) {
+            row.clone().detail_tooltip(note);
+        }
         if !managed {
             let hovered = ui.rect_contains_pointer(row.rect);
             if hovered && ui.input(|input| input.pointer.any_pressed()) {

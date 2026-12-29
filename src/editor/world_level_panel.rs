@@ -502,18 +502,15 @@ impl EditorApp {
             .is_some_and(|flags| flags.contains(&json!("MultiWorlds")));
         let current_world = self.active_world;
         if multi {
-            let name = text(
-                world_context::container(project, current_world),
-                "identifier",
-                "World",
-            )
-            .to_owned();
+            let name =
+                definition_names::choice(world_context::container(project, current_world), "World")
+                    .into_owned();
             let worlds = project.json["worlds"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .map(|(i, w)| (i, text(w, "identifier", "World").to_owned()))
+                .map(|(i, w)| (i, definition_names::choice(w, "World").into_owned()))
                 .collect::<Vec<_>>();
             ui.add_space(2.);
             ui.horizontal(|ui| {
@@ -627,10 +624,15 @@ impl EditorApp {
         );
         let default_grid = number(&project.json, "defaultGridSize", 16.) as i64;
         let mut patch = json!({});
+        let mut display = None;
         let world_open = group(
             ui,
             "worldPanel_world",
-            properties_title(ui, "WORLD SETTINGS: \"{name}\"", name),
+            properties_title(
+                ui,
+                "WORLD SETTINGS: \"{name}\"",
+                definition_names::label(world, name),
+            ),
             |ui| {
                 iid_row(ui, iid, WORLD_LABEL_WIDTH, "worldIid", "Copy world IID");
                 property_row(ui, "World identifier", WORLD_LABEL_WIDTH, |ui| {
@@ -641,6 +643,10 @@ impl EditorApp {
                             patch["identifier"] = json!(next);
                         }
                     });
+                });
+                property_row(ui, "Display name", WORLD_LABEL_WIDTH, |ui| {
+                    display =
+                        definition_names::input(ui, ("world", iid), world, ui.available_width());
                 });
                 source_controls::form_grid_row(
                     ui,
@@ -703,6 +709,15 @@ impl EditorApp {
                 ui.expand_to_include_rect(bounds);
             },
         );
+        if let Some(name) = display {
+            self.edit("World properties changed", |p| {
+                let world = match current_world {
+                    Some(i) => &mut p.json["worlds"][i],
+                    None => &mut p.json,
+                };
+                definition_names::set_name(world, &name)
+            });
+        }
         if changed(&patch) {
             self.queue_world_form_action(
                 ui.ctx(),
@@ -781,10 +796,15 @@ impl EditorApp {
         let name = text(&level, "identifier", "Level");
         let mut patch = json!({});
         let mut depth_move = 0;
+        let mut display = None;
         let level_open = group(
             ui,
             "levelPanel_level",
-            properties_title(ui, "LEVEL PROPERTIES: \"{name}\"", name),
+            properties_title(
+                ui,
+                "LEVEL PROPERTIES: \"{name}\"",
+                definition_names::label(&level, name),
+            ),
             |ui| {
                 if !enabled {
                     lock_level_inputs(ui);
@@ -808,6 +828,10 @@ impl EditorApp {
                     if source_checkbox(ui, &mut auto, "auto").changed() {
                         patch["useAutoIdentifier"] = json!(auto);
                     }
+                });
+                property_row(ui, "Display name", LEVEL_LABEL_WIDTH, |ui| {
+                    display =
+                        definition_names::input(ui, ("level", key), &level, ui.available_width());
                 });
                 property_row(ui, "World depth", LEVEL_LABEL_WIDTH, |ui| {
                     ui.spacing_mut().item_spacing.x = 1.;
@@ -948,6 +972,14 @@ impl EditorApp {
                 ui.add_space(0.);
             },
         );
+        if enabled && let Some(name) = display {
+            self.edit("Level properties changed", |p| {
+                let level = p
+                    .level_mut(key)
+                    .ok_or_else(|| ldtk_core::Error::Invalid("Missing level".into()))?;
+                definition_names::set_name(level, &name)
+            });
+        }
         if enabled && changed(&patch) {
             let resizing = patch.get("pxWid").is_some() || patch.get("pxHei").is_some();
             let operation = |p: &mut Project| {
@@ -956,10 +988,8 @@ impl EditorApp {
                 relative_path_patch(p, &mut patch, "bgRelPath")?;
                 normalize_background_patch(&level, &mut patch);
                 if let Some(identifier) = patch["identifier"].as_str() {
-                    let mut name = p.cleanup_identifier(identifier);
-                    if name.is_empty() || name == "_" {
-                        name = p.cleanup_identifier("Unnamed");
-                    }
+                    ldtk_core::check_identifier(identifier.trim())?;
+                    let name = p.cleanup_identifier(identifier);
                     patch["identifier"] = json!(unique_name(
                         &name,
                         p.level_keys()
@@ -1615,7 +1645,7 @@ mod tests {
             }
             offsets
         };
-        assert_eq!(group_offsets(&mut app, 2.), expected_offsets(466.));
+        assert_eq!(group_offsets(&mut app, 2.), expected_offsets(510.));
 
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("Wide.png");
@@ -1632,7 +1662,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             app.assets.poll(&ctx);
         }
-        assert_eq!(group_offsets(&mut app, 3.), expected_offsets(516.));
+        assert_eq!(group_offsets(&mut app, 3.), expected_offsets(560.));
     }
 
     #[test]
@@ -2305,7 +2335,7 @@ mod tests {
             &mut app,
             &ctx,
             Panel::Level,
-            vec![egui::Event::Text("Draft level".into())],
+            vec![egui::Event::Text("Draft_level".into())],
         );
         assert!(ui_commit::has_pending_ui_edit(&ctx));
         assert_eq!(

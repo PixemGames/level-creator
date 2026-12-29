@@ -125,9 +125,8 @@ impl EditorApp {
                 .project
                 .as_ref()
                 .and_then(|p| p.tileset(edit.uid))
-                .and_then(|a| a["identifier"].as_str())
-                .unwrap_or("")
-                .to_owned(),
+                .map(|a| crate::app::definition_names::choice(a, "").into_owned())
+                .unwrap_or_default(),
             RemapAction::Relocate { new, .. } => new.display().to_string(),
         };
         let modal = project_dialogs::show_dialog(

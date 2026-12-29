@@ -1,5 +1,5 @@
-//! Original LDtk bitmap glyphs; XML advances/bearings are used without a system
-//! font substitution, so labels retain their original metrics at each DPI.
+//! Keep the original bitmap metrics when possible. For missing glyphs, shape
+//! the whole label with the editor's font chain so mixed scripts share a baseline.
 use crate::assets::Assets;
 use eframe::egui::{self, Color32, Mesh, Painter, Pos2, Rect, Vec2, vec2};
 use std::{collections::HashMap, sync::OnceLock};
@@ -212,15 +212,46 @@ pub(super) fn regular(ctx: &egui::Context) -> (&'static BitmapFont, f32) {
         )
     }
 }
+impl BitmapFont {
+    fn fallback(
+        &self,
+        ctx: &egui::Context,
+        text: &str,
+        max_width: f32,
+    ) -> Option<std::sync::Arc<egui::Galley>> {
+        if text.is_ascii()
+            || text
+                .chars()
+                .all(|c| c.is_control() || self.glyphs.contains_key(&c))
+        {
+            return None;
+        }
+        Some(ctx.fonts_mut(|fonts| {
+            fonts.layout(
+                text.to_owned(),
+                egui::FontId::proportional(self.height),
+                Color32::WHITE,
+                max_width,
+            )
+        }))
+    }
+}
+
 pub(super) fn measure(ctx: &egui::Context, text: &str, scale: f32, max_width: f32) -> Vec2 {
     let (font, dpi_scale) = regular(ctx);
     let scale = scale * dpi_scale;
-    font.layout(text, max_width / scale.max(0.001)).0 * scale
+    let width = max_width / scale.max(0.001);
+    font.fallback(ctx, text, width)
+        .map_or_else(|| font.layout(text, width).0, |g| g.size())
+        * scale
 }
 // h2d.Text.getBoundsRec(forSize=true) uses the baseline for its last line.
 pub(crate) fn measure_flow(ctx: &egui::Context, text: &str, scale: f32, max_width: f32) -> Vec2 {
     let (font, dpi_scale) = regular(ctx);
     let scale = scale * dpi_scale;
+    if let Some(galley) = font.fallback(ctx, text, max_width / scale.max(0.001)) {
+        return galley.size() * scale;
+    }
     let mut size = font.layout(text, max_width / scale.max(0.001)).0;
     if !text.is_empty() {
         size.y += font.baseline - font.height;
@@ -297,8 +328,10 @@ fn title_font() -> &'static BitmapFont {
         )
     })
 }
-pub(super) fn title_measure(text: &str) -> Vec2 {
-    title_font().layout(text, f32::INFINITY).0
+pub(super) fn title_measure(ctx: &egui::Context, text: &str) -> Vec2 {
+    title_font()
+        .fallback(ctx, text, f32::INFINITY)
+        .map_or_else(|| title_font().layout(text, f32::INFINITY).0, |g| g.size())
 }
 pub(super) fn title_paint(
     ctx: &egui::Context,
@@ -337,6 +370,20 @@ fn paint_font(
     angle: f32,
     font: &BitmapFont,
 ) -> Vec2 {
+    if let Some(galley) = font.fallback(ctx, text, max_width / scale.max(0.001)) {
+        let size = galley.size() * scale;
+        let mut shape = egui::epaint::TextShape::new(Pos2::ZERO, galley, color).with_angle(angle);
+        shape.transform(egui::emath::TSTransform::new(pos.to_vec2(), scale));
+        if let Some(edge) = outline {
+            for offset in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+                let mut border = shape.clone().with_override_text_color(edge);
+                border.pos += offset;
+                painter.add(border);
+            }
+        }
+        painter.add(shape.with_override_text_color(color));
+        return size;
+    }
     let (size, glyphs) = font.layout(text, max_width / scale.max(0.001));
     let Some(texture) = assets.builtin(ctx, font.name, font.png) else {
         return size * scale;

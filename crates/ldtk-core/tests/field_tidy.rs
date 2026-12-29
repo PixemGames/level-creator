@@ -68,7 +68,7 @@ fn original_entities_fixture_legacy_spaced_value_stays_valid_through_source_look
     assert_eq!(fixed["realEditorValues"][0], raw["realEditorValues"][0]);
     assert_eq!(fixed["realEditorValues"][2], raw["realEditorValues"][2]);
 
-    p.rename_enum_value_from_editor(5, "Heavy_sword", "long blade")
+    p.rename_enum_value_from_editor(5, "Heavy_sword", "long_blade")
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("renamed.ldtk");
@@ -93,11 +93,20 @@ fn local_enum_usage_and_rename_match_legacy_spellings_only_for_the_selected_enum
         .add_field_definition(None, "Other", "LocalEnum.Other", false)
         .unwrap();
     for field in [item, other] {
-        p.set_field_editor_value(key, None, field, json!("heavy sword"))
+        p.set_field_editor_value(key, None, field, json!("Heavy_sword"))
             .unwrap();
     }
+    // Simulate a legacy file without allowing new non-identifier writes.
+    for f in p.level_mut(key).unwrap()["fieldInstances"]
+        .as_array_mut()
+        .unwrap()
+    {
+        f["realEditorValues"][0]["params"][0] = json!("heavy sword");
+    }
+    p.json["defs"]["levelFields"][0]["defaultOverride"] =
+        json!({"id":"V_String","params":["Heavy sword"]});
+    p.refresh_derived_data().unwrap();
     assert!(p.is_enum_value_used(items, "Heavy_sword"));
-    p.set_field_default(item, json!("Heavy sword")).unwrap();
     p.rename_enum_value(items, "Heavy_sword", "Blade").unwrap();
     let fields = &p.level(key).unwrap()["fieldInstances"];
     assert_eq!(fields[0]["realEditorValues"][0]["params"][0], "Blade");
@@ -141,8 +150,13 @@ fn normalized_local_default_and_smart_caches_use_canonical_lookup_but_external_i
         .as_str()
         .unwrap()
         .to_owned();
-    p.set_field_editor_value(key, Some(&iid), f, json!("Heavy sword"))
-        .unwrap();
+    assert!(
+        p.set_field_editor_value(key, Some(&iid), f, json!("Heavy sword"))
+            .is_err()
+    );
+    p.layer_mut(key, 0).unwrap()["entityInstances"][0]["fieldInstances"][0]["realEditorValues"] =
+        json!([{"id":"V_String","params":["Heavy sword"]}]);
+    p.refresh_derived_data().unwrap();
     let instance = &p.layer(key, 0).unwrap()["entityInstances"][0];
     assert_eq!(instance["fieldInstances"][0]["__value"], "Heavy sword");
     assert_eq!(instance["__tile"]["x"], 80);

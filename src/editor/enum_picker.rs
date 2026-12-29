@@ -72,6 +72,9 @@ pub(super) fn show(
     let uid = enumeration["uid"].as_i64().unwrap_or(-1);
     let current_value = project.enum_value(uid, stored_id);
     let current_id = current_value.map_or(stored_id, |value| text(value, "id", stored_id));
+    let current_label = current_value.map_or(std::borrow::Cow::Borrowed(current_id), |v| {
+        definition_names::choice(v, current_id)
+    });
     let null_label = locale::tr(
         ui,
         if field["canBeNull"] == true {
@@ -83,11 +86,15 @@ pub(super) fn show(
     let has_default = !field["defaultOverride"].is_null();
     let default_selected = using_default && has_default;
     let label = if default_selected {
-        locale::format(ui, "{value} (default)", &[("value", current_id)])
+        locale::format(
+            ui,
+            "{value} (default)",
+            &[("value", current_label.as_ref())],
+        )
     } else if current_id.is_empty() {
         null_label.to_owned()
     } else {
-        current_id.to_owned()
+        current_label.into_owned()
     };
     let width = ui.available_width().max(20.);
     let icon = current_value.and_then(|value| enum_icon(project, enumeration, value));
@@ -121,8 +128,13 @@ pub(super) fn show(
             project.enum_value(uid, instance["__value"].as_str()?)
         })
         .flatten();
-    let default_label = default_value
-        .map(|value| locale::format(ui, "{value} (default)", &[("value", text(value, "id", ""))]));
+    let default_label = default_value.map(|value| {
+        locale::format(
+            ui,
+            "{value} (default)",
+            &[("value", definition_names::choice(value, "").as_ref())],
+        )
+    });
     let selected = if default_selected && default_value.is_some() {
         Some(Choice::Default)
     } else if current_value.is_none() {
@@ -135,7 +147,11 @@ pub(super) fn show(
     };
     let has_icons = enumeration["iconTilesetUid"].is_number()
         && values.iter().any(|value| value["tileRect"].is_object());
-    let labels: Vec<_> = values.iter().map(|value| text(value, "id", "")).collect();
+    let captions: Vec<_> = values
+        .iter()
+        .map(|value| definition_names::choice(value, ""))
+        .collect();
+    let labels: Vec<_> = captions.iter().map(|s| s.as_ref()).collect();
     let picked = show_popup(
         ui,
         &button,

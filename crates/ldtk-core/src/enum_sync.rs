@@ -94,9 +94,9 @@ pub fn parse_external_enums(extension: &str, source: &str) -> Result<Vec<ParsedE
         }
         "hx" => {
             let cleaned = strip_comments(source);
-            let blocks = regex::Regex::new(r"(?im)^\s*enum\s+([a-z0-9_]+)\s*\{")
+            let blocks = regex::Regex::new(r"(?im)^\s*enum\s+(\w+)\s*\{")
                 .expect("constant Haxe enum expression");
-            let values = regex::Regex::new(r"([A-Z][A-Za-z0-9_]*)[ \t]*;")
+            let values = regex::Regex::new(r"((?:[A-Z]|[^\x00-\x7F])\w*)[ \t]*;")
                 .expect("constant Haxe value expression");
             for captures in blocks.captures_iter(&cleaned) {
                 let start = captures.get(0).expect("complete capture").end();
@@ -190,6 +190,14 @@ pub fn parse_external_enums(extension: &str, source: &str) -> Result<Vec<ParsedE
                 "external enum extension {extension}"
             )));
         }
+    }
+    // Check the source IDs before ASCII cleanup can turn distinct names into
+    // the same placeholder. Keep the usual ASCII import conventions.
+    if out
+        .iter()
+        .any(|def| !def.identifier.is_ascii() || def.values.iter().any(|v| !s(v, "id").is_ascii()))
+    {
+        return Err(crate::workflow::invalid_enum_identifier());
     }
     Ok(out)
 }
@@ -735,6 +743,9 @@ impl Project {
                         let id = v["id"].clone();
                         *v = old.clone();
                         v["id"] = id;
+                    } else if let Some(meta) = old.get("levelEditor") {
+                        // CastleDB owns the icon and color, but not local captions.
+                        v["levelEditor"] = meta.clone();
                     }
                 } else {
                     if v["color"].is_null() {

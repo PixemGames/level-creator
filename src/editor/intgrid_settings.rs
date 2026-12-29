@@ -251,7 +251,7 @@ impl EditorApp {
                                             remove = Some(IntGridRemoval::Value(value, anchor));
                                         }
                                         if let Some(name) = name {
-                                            let cleaned = Project::cleanup_int_grid_identifier(&name);
+                                            let cleaned = ldtk_core::valid_identifier(&name).then_some(name.clone());
                                             if name.trim().is_empty() {
                                                 values[index]["identifier"] = Value::Null;
                                             } else if let Some(name) = cleaned.filter(|name| !values.iter().enumerate().any(|(i, v)| i != index && v["identifier"] == *name)) {
@@ -411,7 +411,7 @@ impl EditorApp {
         let fallback = locale::format(ui, "Group {uid}", &[("uid", &uid.to_string())]);
         let current = group["identifier"].as_str().unwrap_or("");
         let name_state = ui.make_persistent_id("editing-group-name");
-        let size = egui::vec2((ui.available_width() - 51.).max(30.), 32.);
+        let size = egui::vec2(((ui.available_width() - 55.) * 0.5).max(30.), 32.);
         let mut remove = false;
         let mut set_color = false;
         let mut reset = false;
@@ -433,7 +433,14 @@ impl EditorApp {
                 response
             });
             if let Some(name) = draft {
-                group["identifier"] = json!(Project::cleanup_int_grid_identifier(&name));
+                if name.trim().is_empty() {
+                    group["identifier"] = Value::Null;
+                } else if let Err(error) = ldtk_core::check_identifier(&name) {
+                    self.status = error.to_string();
+                    self.status_error = true;
+                } else {
+                    group["identifier"] = json!(name);
+                }
             }
             ui.data_mut(|data| {
                 if close {
@@ -470,6 +477,7 @@ impl EditorApp {
                 .show(|ui| group_actions(ui, colored, &mut remove, &mut set_color, &mut reset))
                 .is_some();
         }
+        definition_names::inline_input(ui, group, size.x);
         let menu = ui.allocate_response(egui::vec2(47., 32.), Sense::click());
         let mut actions =
             |ui: &mut egui::Ui| group_actions(ui, colored, &mut remove, &mut set_color, &mut reset);
@@ -554,7 +562,7 @@ impl EditorApp {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
             source_controls::disabled_hatch(ui, rect);
         }
-        let width = (ui.available_width() - 32.).max(20.);
+        let width = ((ui.available_width() - 36.) * 0.5).max(20.);
         let name = edit_text(
             ui,
             "value-name",
@@ -576,6 +584,7 @@ impl EditorApp {
                 )
             },
         );
+        definition_names::inline_input(ui, value, width);
         let delete = icon_button(
             ui,
             egui::include_image!("../../assets/icons/delete.svg"),

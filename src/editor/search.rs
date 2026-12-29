@@ -10,6 +10,7 @@ pub(super) enum Destination {
     Layer(LevelKey, usize),
     Entity(String),
     Definition(Panel, i64),
+    Field(Option<i64>, i64),
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +144,7 @@ fn entity_names(project: &Project) -> EntityNames<'_> {
         .iter_level_keys()
         .filter_map(|key| project.level_summary(key))
     {
-        let level_name = text(level, "identifier", "Level");
+        let level_name = definition_names::label(level, "Level");
         for entity in values(&level["layerInstances"])
             .iter()
             .flat_map(|layer| values(&layer["entityInstances"]))
@@ -151,7 +152,7 @@ fn entity_names(project: &Project) -> EntityNames<'_> {
             if let Some(iid) = entity["iid"].as_str() {
                 names
                     .entry(iid)
-                    .or_insert_with(|| (text(entity, "__identifier", "Entity"), level_name));
+                    .or_insert_with(|| (definition_names::entity(project, entity), level_name));
             }
         }
     }
@@ -206,6 +207,12 @@ fn field_display<'a>(
                 .and_then(|iid| references.get_or_init(|| entity_names(project)).get(iid))
                 .map(|(entity, level)| format!("@({entity} in {level})"));
             found.unwrap_or_else(|| "@(Lost reference!)".into())
+        }
+        _ if kind.starts_with("LocalEnum.") || kind.starts_with("ExternEnum.") => {
+            project.resolve_field_enum(def, value).map_or_else(
+                || value.as_str().unwrap_or_default().to_owned(),
+                |(_, v)| definition_names::choice(v, "").into_owned(),
+            )
         }
         _ => value
             .as_str()
@@ -310,11 +317,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
     ] {
         for def in values(&defs[kind]) {
             if let (Some(name), Some(uid)) = (def["identifier"].as_str(), def["uid"].as_i64()) {
-                let display = if matches!(panel, Panel::Layers | Panel::Entities) {
-                    definition_names::display_name(def)
-                } else {
-                    None
-                };
+                let display = definition_names::display_name(def);
                 if panel == Panel::Layers {
                     layer_defs.entry(uid).or_insert(display.unwrap_or(name));
                 }
@@ -325,10 +328,49 @@ fn search_index(project: &Project) -> Vec<Entry> {
                     &[name, display.unwrap_or_default()],
                     Destination::Definition(panel, uid),
                 );
+                for key in ["values", "intGridValues", "intGridValuesGroups"] {
+                    for item in values(&def[key]) {
+                        let id = text(item, "identifier", text(item, "id", ""));
+                        let title = definition_names::display_name(item).unwrap_or(id);
+                        if !title.is_empty() {
+                            add(
+                                Category::Definition,
+                                definition_names::choice(item, id).into_owned(),
+                                display.unwrap_or(name),
+                                &[title, id],
+                                Destination::Definition(panel, uid),
+                            );
+                        }
+                    }
+                }
             }
         }
     }
 
+    for (owner, fields) in std::iter::once((None, &defs["levelFields"])).chain(
+        values(&defs["entities"])
+            .iter()
+            .map(|d| (Some(d), &d["fieldDefs"])),
+    ) {
+        for field in values(fields) {
+            let Some(uid) = field["uid"].as_i64() else {
+                continue;
+            };
+            let id = text(field, "identifier", "");
+            let title = definition_names::label(field, id);
+            if title.is_empty() {
+                continue;
+            }
+            let context = owner.map_or("", |o| definition_names::label(o, ""));
+            add(
+                Category::Definition,
+                title.into(),
+                context,
+                &[title, id],
+                Destination::Field(owner.and_then(|o| o["uid"].as_i64()), uid),
+            );
+        }
+    }
     let explicit_worlds = values(&project.json["worlds"]);
     let worlds = if explicit_worlds.is_empty() {
         vec![(None, "World", text(&project.json, "dummyWorldIid", ""))]
@@ -346,21 +388,31 @@ fn search_index(project: &Project) -> Vec<Entry> {
             .collect()
     };
     let mut display_values = Vec::new();
-    for (world, name, world_iid) in worlds {
+    for (world, world_id, world_iid) in worlds {
+        let name = world.map_or_else(
+            || definition_names::display_name(&project.json).unwrap_or(world_id),
+            |i| definition_names::label(&explicit_worlds[i], world_id),
+        );
         add(
             Category::World,
             name.into(),
             "",
-            &[name, world_iid],
+            &[name, world_id, world_iid],
             Destination::World(world),
         );
         for (key, level) in project.level_summaries_in_world(world) {
-            let level_name = text(level, "identifier", "Level");
+            let level_name = definition_names::label(level, "Level");
             add(
                 Category::Level,
                 level_name.into(),
                 name,
-                &[level_name, name, text(level, "iid", "")],
+                &[
+                    level_name,
+                    text(level, "identifier", ""),
+                    name,
+                    world_id,
+                    text(level, "iid", ""),
+                ],
                 Destination::Level(key),
             );
             for display in searchable_values(
@@ -405,9 +457,10 @@ fn search_index(project: &Project) -> Vec<Entry> {
                 let identifier = text(entity, "__identifier", "Entity");
                 let uid = entity["defUid"].as_i64();
                 let definition = uid.and_then(|uid| entity_fields.get(&uid));
-                let name = definition
+                let type_name = definition
                     .and_then(|(display, _)| *display)
                     .unwrap_or(identifier);
+                let name = definition_names::display_name(entity).unwrap_or(type_name);
                 if let Some((_, fields)) = definition {
                     display_values.extend(searchable_values(
                         project,
@@ -430,7 +483,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
                     Category::Entity(uid),
                     title,
                     level_name,
-                    &[name, identifier, iid],
+                    &[name, type_name, identifier, iid],
                     Destination::Entity(iid.into()),
                 );
                 for display in display_values.drain(..) {
@@ -471,19 +524,35 @@ pub(super) fn entity_field_defs<'a>(project: &'a Project, entity: &Value) -> &'a
     definition_names::entity_def(project, entity).map_or(&Value::Null, |def| &def["fieldDefs"])
 }
 
+pub(super) fn enum_caption<'a>(
+    project: &'a Project,
+    entity: &Value,
+    field: &'a Value,
+) -> Option<(&'a str, &'a str)> {
+    let value = enum_value(field)?;
+    let def = values(entity_field_defs(project, entity))
+        .iter()
+        .find(|d| d["uid"] == field["defUid"])
+        .unwrap_or(&Value::Null);
+    let name = definition_names::label(def, text(field, "__identifier", ""));
+    let value = project
+        .resolve_field_enum(def, &field["__value"])
+        .map_or(value, |(_, v)| definition_names::value_label(v, value));
+    Some((name, value))
+}
+
 pub(super) fn related_entities(
     project: &Project,
     entity: &Value,
     field: Option<&Value>,
 ) -> SearchIndex {
-    let name = definition_names::entity(project, entity);
+    let name = definition_names::entity_def(project, entity).map_or_else(
+        || definition_names::entity(project, entity),
+        |d| definition_names::label(d, "Entity"),
+    );
     let mut title = name.to_owned();
-    if let Some(field) = field {
-        title.push_str(&format!(
-            " · {} = {}",
-            text(field, "__identifier", ""),
-            enum_value(field).unwrap_or_default()
-        ));
+    if let Some((name, value)) = field.and_then(|f| enum_caption(project, entity, f)) {
+        title.push_str(&format!(" · {name} = {value}"));
     }
     let mut entries = Vec::new();
     let references = OnceCell::new();
@@ -516,7 +585,7 @@ pub(super) fn related_entities(
                 continue;
             };
             let layer = &level["layerInstances"][found.layer_index];
-            let level_name = text(level, "identifier", "");
+            let level_name = definition_names::label(level, "");
             context = if project.json["worlds"]
                 .as_array()
                 .is_some_and(|ws| ws.len() > 1)
@@ -524,28 +593,37 @@ pub(super) fn related_entities(
             {
                 format!(
                     "{} / {level_name}",
-                    text(&project.json["worlds"][world], "identifier", "")
+                    definition_names::label(&project.json["worlds"][world], "")
                 )
             } else {
                 level_name.to_owned()
             };
             layer_terms = format!(
-                "{} {}",
+                "{} {} {}",
+                text(level, "identifier", ""),
                 text(layer, "__identifier", ""),
                 definition_names::layer(project, layer)
             );
             last_layer = Some(key);
         }
-        let mut label = name.to_owned();
-        for value in fields.iter().filter_map(enum_value) {
+        let caption = definition_names::display_name(e).unwrap_or(name);
+        let mut label = caption.to_owned();
+        for (_, value) in fields.iter().filter_map(|f| enum_caption(project, e, f)) {
+            if value == caption {
+                continue;
+            }
             label.push_str(" · ");
             label.push_str(value);
         }
         label.push_str(&format!("  ({}, {})", e["__grid"][0], e["__grid"][1]));
         let mut terms = format!(
-            "{context} {label} {iid} {} {layer_terms}",
+            "{context} {label} {name} {iid} {} {layer_terms}",
             text(e, "__identifier", "")
         );
+        for id in fields.iter().filter_map(enum_value) {
+            terms.push(' ');
+            terms.push_str(id);
+        }
         for value in searchable_values(project, &references, &e["fieldInstances"], &definitions) {
             terms.push(' ');
             terms.push_str(&value);
@@ -636,7 +714,9 @@ fn result_labels(
     width: f32,
 ) -> (Arc<egui::Galley>, Arc<egui::Galley>) {
     let context = match entry.destination {
-        Destination::Definition(..) => locale::tr(ui, "Definition"),
+        Destination::Definition(..) | Destination::Field(..) if entry.context.is_empty() => {
+            locale::tr(ui, "Definition")
+        }
         Destination::Level(LevelKey { world: None, .. }) => locale::tr(ui, "World"),
         _ => entry.context.as_str(),
     };
@@ -687,7 +767,24 @@ fn result_labels(
 }
 
 fn definition_hint(project: &Project, entry: &Entry) -> Option<definition_names::Caption> {
+    if matches!(entry.destination, Destination::Definition(..)) && !entry.context.is_empty() {
+        return None;
+    }
     let def = match &entry.destination {
+        Destination::World(Some(i)) => project.json["worlds"].get(*i)?,
+        Destination::Level(key) => project.level_summary(*key)?,
+        Destination::Field(owner, uid) => {
+            let fields = match owner {
+                Some(id) => &definition_names::entity_by_uid(project, *id)?["fieldDefs"],
+                None => &project.json["defs"]["levelFields"],
+            };
+            values(fields).iter().find(|d| d["uid"] == *uid)?
+        }
+        Destination::Definition(Panel::Enums, uid) => values(&project.json["defs"]["enums"])
+            .iter()
+            .chain(values(&project.json["defs"]["externalEnums"]))
+            .find(|d| d["uid"] == *uid)?,
+        Destination::Definition(Panel::Tilesets, uid) => project.tileset(*uid)?,
         Destination::Definition(Panel::Layers, uid) => project.layer_def(*uid)?,
         Destination::Layer(key, index) => {
             let layer = project
@@ -825,6 +922,15 @@ impl EditorApp {
             Destination::Definition(panel, uid) => {
                 self.definition_uid = Some(uid);
                 self.show_panel(Some(panel));
+            }
+            Destination::Field(owner, uid) => {
+                if let Some(owner) = owner {
+                    self.definition_uid = Some(owner);
+                    self.show_panel(Some(Panel::Entities));
+                } else {
+                    self.show_panel(Some(Panel::Fields));
+                }
+                self.select_field_definition(&ctx, owner, uid);
             }
             Destination::Level(key) => self.focus_search_level(key),
             Destination::LevelField(key) => {
@@ -1540,6 +1646,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_names_match_each_spelling_and_keep_their_owner() {
+        let mut project = Project::new();
+        let uid = project.add_entity_def("Cloud", 16, 16).unwrap();
+        let field = project
+            .add_field_definition(Some(uid), "Speed", "Float", false)
+            .unwrap();
+        let en = project.add_enum_definition("Weather", &["RAIN"]).unwrap();
+        let layer = project.add_layer("Ground", "IntGrid", 16).unwrap();
+        let defs = &mut project.json["defs"];
+        definition_names::set_name(&mut defs["entities"][0]["fieldDefs"][0], "速度").unwrap();
+        definition_names::set_name(&mut defs["enums"][0]["values"][0], "下雨").unwrap();
+        defs["layers"][0]["intGridValuesGroups"] =
+            json!([{"uid":1,"identifier":"Liquid","levelEditor":{"displayName":"液体"}}]);
+        defs["layers"][0]["intGridValues"][0]["identifier"] = json!("Water");
+        definition_names::set_name(&mut defs["layers"][0]["intGridValues"][0], "清水").unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        for term in ["速度", "speed"] {
+            assert!(app.search_results(term).iter().any(|item|matches!(item.destination,Destination::Field(Some(owner),id) if owner==uid && id==field)));
+        }
+        for (term, expected) in [
+            ("rain", en),
+            ("下雨", en),
+            ("液体", layer),
+            ("liquid", layer),
+            ("water", layer),
+            ("清水", layer),
+        ] {
+            assert!(
+                app.search_results(term).iter().any(
+                    |item| matches!(item.destination,Destination::Definition(_,id) if id==expected)
+                ),
+                "{term}"
+            );
+        }
+    }
+
+    #[test]
     fn layer_names_match_both_spellings_and_keep_distinct_destinations() {
         let mut project = Project::new();
         let a = project.add_layer("Trees", "Tiles", 16).unwrap();
@@ -1571,6 +1715,35 @@ mod tests {
                     Some(id)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn instance_note_keeps_the_type_searchable_and_clears_to_the_definition() {
+        let mut project = Project::new();
+        let key = project.level_keys()[0];
+        project.add_layer("Actors", "Entities", 16).unwrap();
+        let uid = project.add_entity_def("Lantern", 16, 16).unwrap();
+        definition_names::set_display_name(&mut project, "entities", uid, "灯笼").unwrap();
+        project.add_entity(key, 0, uid, 16, 16).unwrap();
+        for (note, expected) in [("入口照明", "入口照明"), ("  ", "灯笼")] {
+            let instance = &mut project.layer_mut(key, 0).unwrap()["entityInstances"][0];
+            ldtk_core::set_display_name(instance, note).unwrap();
+            let mut app = EditorApp::empty();
+            app.set_project(project.clone());
+            for term in ["lantern", "灯笼"] {
+                let hits: Vec<_> = app
+                    .search_results(term)
+                    .into_iter()
+                    .filter(|row| matches!(row.destination, Destination::Entity(_)))
+                    .collect();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].title, expected);
+            }
+            assert_eq!(
+                app.search_results("入口").len(),
+                usize::from(expected == "入口照明")
+            );
         }
     }
 

@@ -30,25 +30,30 @@ pub(in crate::app) fn definition_list_frame() -> egui::Frame {
         .inner_margin(4)
 }
 
-pub(super) fn enum_definition_row(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
+pub(super) fn enum_definition_row(
+    ui: &mut egui::Ui,
+    caption: &definition_names::Caption,
+    selected: bool,
+) -> egui::Response {
     let width = ui.available_width() - MENU_BUTTON_WIDTH - ui.spacing().item_spacing.x;
     let (rect, row) = ui.allocate_exact_size(egui::vec2(width.max(20.), 33.), Sense::click());
-    if source_controls::single_line_text(
+    let cut = caption.paint(
         ui,
         rect.with_min_x(rect.left() + 4.),
-        Align2::LEFT_CENTER,
-        name,
         FontId::proportional(14.),
         if selected {
             Color32::BLACK
         } else {
             Color32::WHITE
         },
-    ) {
-        row.detail_tooltip(name)
-    } else {
-        row
-    }
+        if selected {
+            theme::ACCENT
+        } else {
+            theme::MEDIUM
+        },
+    );
+    caption.tooltip(&row, cut);
+    row
 }
 
 pub(in crate::app) fn compact_definition_grip(
@@ -91,9 +96,7 @@ impl DefinitionRow {
         let identifier = text(def, "identifier", "Definition");
         let caption = if kind == "entities" {
             definition_names::Caption::entity(def, identifier)
-        } else if kind == "layers"
-            && let Some(display) = definition_names::display_name(def)
-        {
+        } else if let Some(display) = definition_names::display_name(def) {
             definition_names::Caption::new(identifier, Some(display), text(def, "doc", ""))
         } else {
             definition_names::Caption::new(identifier, None, "")
@@ -184,11 +187,11 @@ impl EditorApp {
             let filtering = !filter.is_empty();
             let matches_filter = |def: &Value| {
                 !filtering
-                    || if matches!(kind, "layers" | "entities") {
-                        definition_names::matches(def, &filter)
-                    } else {
-                        text(def, "identifier", "").to_lowercase().contains(&filter)
-                    }
+                    || definition_names::matches(def, &filter)
+                    || kind == "enums"
+                        && canvas::values(&def["values"])
+                            .iter()
+                            .any(|value| definition_names::matches(value, &filter))
             };
             let definitions = self
                 .project
@@ -331,8 +334,9 @@ impl EditorApp {
                         p.level_keys()
                             .into_iter()
                             .filter_map(|key| {
-                                p.level_summary(key)
-                                    .map(|l| (key, text(l, "identifier", "Level").to_owned()))
+                                p.level_summary(key).map(|l| {
+                                    (key, definition_names::choice(l, "Level").into_owned())
+                                })
                             })
                             .collect::<Vec<_>>()
                     })
@@ -529,7 +533,7 @@ impl EditorApp {
                                             });
                                             response
                                         } else if enums {
-                                            enum_definition_row(ui, label, selected)
+                                            enum_definition_row(ui, &def.caption, selected)
                                         } else {
                                             let (rect, _) = ui.allocate_exact_size(
                                                 Vec2::splat(32.),

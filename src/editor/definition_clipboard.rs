@@ -117,7 +117,10 @@ fn clipboard_preview_id() -> egui::Id {
 
 fn clipboard_object_name(ctx: &egui::Context, data: &ClipboardData) -> String {
     let (kind, name) = match data.kind {
-        ClipboardKind::Rule => ("Rule", data.value["uid"].to_string()),
+        ClipboardKind::Rule => (
+            "Rule",
+            definition_names::choice(&data.value, &data.value["uid"].to_string()).into_owned(),
+        ),
         ClipboardKind::RuleGroup => ("Rule group", text(&data.value, "name", "").to_owned()),
         kind => {
             let label = match kind {
@@ -127,7 +130,10 @@ fn clipboard_object_name(ctx: &egui::Context, data: &ClipboardData) -> String {
                 ClipboardKind::TilesetDef => "Tileset definition",
                 _ => "Field definition",
             };
-            (label, text(&data.value, "identifier", "").to_owned())
+            (
+                label,
+                definition_names::choice(&data.value, "").into_owned(),
+            )
         }
     };
     format!("{} {}", locale::tr_ctx(ctx, kind), name.replace('"', ""))
@@ -185,7 +191,7 @@ impl EditorApp {
     pub(super) fn clipboard_focus(&self, ctx: &egui::Context, target: ClipTarget) {
         ctx.data_mut(|d| d.insert_temp(focus_id(), target));
     }
-    pub(super) fn select_field_definition(
+    pub(in crate::app) fn select_field_definition(
         &mut self,
         ctx: &egui::Context,
         owner: Option<i64>,

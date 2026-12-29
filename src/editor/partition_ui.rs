@@ -33,10 +33,13 @@ impl Partition {
             form_text_box,
         };
 
-        let a = name(project, self.key);
+        let caption = |key| definition_names::choice(project.level_summary(key).unwrap(), "Level");
+        let first = caption(self.key);
+        let a = first.as_ref();
         let mut allowed = true;
         let (name_label, note) = if let Some(other) = self.other {
-            let b = name(project, other);
+            let second = caption(other);
+            let b = second.as_ref();
             source_controls::truncated_label(
                 ui,
                 RichText::new(format!("{a}  +  {b}")).font(theme::TextRole::StrongBody.font()),
@@ -89,7 +92,7 @@ impl Partition {
                 ) && index != current
                 {
                     self.second = index == 1;
-                    self.name = levels[index].0.into();
+                    self.name = name(project, if self.second { other } else { self.key }).into();
                     self.error.clear();
                 }
             });

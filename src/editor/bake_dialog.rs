@@ -60,7 +60,7 @@ impl EditorApp {
             .map(|key| {
                 project
                     .level(key)
-                    .map_or("", |level| text(level, "identifier", ""))
+                    .map_or("", |level| crate::app::definition_names::label(level, ""))
                     .to_owned()
             })
             .collect();

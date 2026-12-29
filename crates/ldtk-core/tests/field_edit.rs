@@ -752,8 +752,14 @@ fn enum_panel_rename_normalizes_input_and_updates_explicit_uses() {
         "OldCrown"
     );
 
-    assert_eq!(
+    let before = p.json.clone();
+    assert!(
         p.rename_enum_value_from_editor(loot, "Coin2", "storm chest")
+            .is_err()
+    );
+    assert_eq!(p.json, before);
+    assert_eq!(
+        p.rename_enum_value_from_editor(loot, "Coin2", "storm_chest")
             .unwrap(),
         "Storm_chest"
     );
@@ -857,8 +863,14 @@ fn enum_values_patch_tidies_removed_and_truly_unknown_values() {
     let f = p
         .add_field_definition(None, "Kind", "LocalEnum.Kind", true)
         .unwrap();
-    p.set_field_value(K, None, f, json!(["A", "B", "LegacyUnknown"]))
+    assert!(
+        p.set_field_value(K, None, f, json!(["A", "B", "LegacyUnknown"]))
+            .is_err()
+    );
+    p.set_field_value(K, None, f, json!(["A", "B", "A"]))
         .unwrap();
+    p.level_mut(K).unwrap()["fieldInstances"][0]["realEditorValues"][2]["params"][0] =
+        json!("LegacyUnknown");
     p.update_enum_definition(
         en,
         &json!({"values":[{"id":"B","color":null,"tileRect":null}]}),
@@ -1096,4 +1108,116 @@ fn batched_reference_diagnostics_follow_an_external_target_through_undo() {
     assert!(has_errors(&p));
     assert!(history.undo(&mut p));
     assert!(!has_errors(&p));
+}
+
+#[test]
+fn enum_identifiers_are_ascii_while_display_names_are_free_text() {
+    let mut p = Project::new();
+    let uid = p
+        .add_enum_definition("Weather_2", &["_Rain1", "Sunny"])
+        .unwrap();
+    let field = p
+        .add_field_definition(None, "Sky", "LocalEnum.Weather_2", false)
+        .unwrap();
+    p.set_field_value(K, None, field, json!("_Rain1")).unwrap();
+    let def = &mut p.json["defs"]["enums"][0];
+    def["levelEditor"]["displayName"] = json!("天气");
+    def["values"][0]["levelEditor"]["displayName"] = json!("小雨 🌧");
+    let before = p.json.clone();
+    for name in [
+        "天气",
+        "ABC中",
+        "été",
+        "雨_RAIN",
+        "1Rain",
+        "a-b",
+        "a b",
+        "ＲＡＩＮ",
+        "_☀",
+    ] {
+        assert!(p.add_enum_definition(name, &[]).is_err());
+        assert!(p.add_enum_definition("Other", &[name]).is_err());
+        assert!(
+            p.update_enum_definition(uid, &json!({"identifier":name}))
+                .is_err()
+        );
+        assert!(
+            p.rename_enum_value_from_editor(uid, "_Rain1", name)
+                .is_err()
+        );
+        assert!(p.rename_enum_value(uid, "_Rain1", name).is_err());
+        let mut data = p.copy_definition("enums", uid).unwrap();
+        data.value["values"][0]["id"] = json!(name);
+        assert!(p.paste_definition(&data, None).is_err());
+        assert!(
+            p.update_enum_definition(uid, &json!({"values":data.value["values"]}))
+                .is_err()
+        );
+        assert_eq!(p.json, before);
+    }
+    let data = p.copy_definition("enums", uid).unwrap();
+    p.paste_definition(&data, None).unwrap();
+    p.rename_enum_value_from_editor(uid, "_Rain1", "Rain_2")
+        .unwrap();
+    assert_eq!(
+        p.level(K).unwrap()["fieldInstances"][0]["__value"],
+        "Rain_2"
+    );
+    assert_eq!(
+        p.json["defs"]["enums"][0]["values"][0]["levelEditor"]["displayName"],
+        "小雨 🌧"
+    );
+}
+
+#[test]
+fn checked_names_cover_nested_paste_palette_and_field_writes() {
+    let mut p = Project::new();
+    let l = p.add_layer("Grid", "IntGrid", 16).unwrap();
+    let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+    p.add_field_definition(Some(actor), "Key", "String", false)
+        .unwrap();
+    let mut clip = p.copy_definition("entities", actor).unwrap();
+    clip.value["fieldDefs"][0]["identifier"] = json!("任务");
+    let checked = p
+        .add_field_definition(None, "Lookup", "String", false)
+        .unwrap();
+    let free = p
+        .add_field_definition(None, "Note", "String", false)
+        .unwrap();
+    p.update_field_definition(checked, &json!({"levelEditor":{"identifierOnly":true}}))
+        .unwrap();
+    p.set_field_value(K, None, checked, json!("_Key2")).unwrap();
+    p.set_field_value(K, None, free, json!("普通中文")).unwrap();
+    p.add_enum_definition("Weather", &["Light_Rain", "Clear"])
+        .unwrap();
+    let sky = p
+        .add_field_definition(None, "Sky", "LocalEnum.Weather", false)
+        .unwrap();
+    p.set_field_value(K, None, sky, json!("Clear")).unwrap();
+    let original = p.json.clone();
+    for v in ["Light雨Rain", "晴朗", "Light Rain", "123", "A-B"] {
+        assert!(
+            p.set_field_editor_value(K, None, checked, json!(v))
+                .is_err()
+        );
+        assert!(p.set_field_editor_value(K, None, sky, json!(v)).is_err());
+        assert!(p.set_field_default(sky, json!(v)).is_err());
+        assert!(
+            p.update_layer_properties(l, &json!({"intGridValues":[{"value":1,"identifier":v}]}))
+                .is_err()
+        );
+        assert!(
+            p.update_layer_properties(
+                l,
+                &json!({"intGridValuesGroups":[{"uid":2,"identifier":v}]})
+            )
+            .is_err()
+        );
+    }
+    assert!(p.paste_definition(&clip, None).is_err());
+    assert_eq!(p.json, original);
+    p.set_field_editor_value(K, None, checked, json!(""))
+        .unwrap();
+    p.set_field_value(K, None, sky, json!("Light_Rain"))
+        .unwrap();
 }

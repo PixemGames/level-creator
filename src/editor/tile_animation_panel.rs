@@ -109,6 +109,7 @@ fn frame_count(ui: &egui::Ui, count: usize) -> String {
 
 fn new_animation(uid: i64, base: i64) -> TileAnimation {
     TileAnimation {
+        display_name: None,
         tileset_uid: uid,
         base_tile_id: base,
         frames: vec![],
@@ -162,7 +163,7 @@ impl EditorApp {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|a| Some((a["uid"].as_i64()?, text(a, "identifier", ""))))
+            .filter_map(|a| Some((a["uid"].as_i64()?, definition_names::label(a, ""))))
             .collect();
         let records = project.tile_animations();
         if atlases.is_empty() {
@@ -339,7 +340,23 @@ impl EditorApp {
         frames::show(ui, frames_area, &sheet, state, animation.as_mut(), editable);
         backdrop(ui, controls);
         let mut form = child(ui, "animation settings", controls.shrink(10.));
-        title(&mut form, "Animation settings");
+        form.horizontal(|ui| {
+            title(ui, "Animation settings");
+            if let Some(a) = &mut animation {
+                ui.add_enabled_ui(editable && !a.frames.is_empty(), |ui| {
+                    if let Some(name) = definition_names::name_input(
+                        ui,
+                        (uid, a.base_tile_id),
+                        a.display_name.as_deref().unwrap_or_default(),
+                        "Display name",
+                        ui.available_width().min(240.),
+                    ) {
+                        let name = name.trim();
+                        a.display_name = (!name.is_empty()).then(|| name.to_owned());
+                    }
+                });
+            }
+        });
         if let Some(a) = &mut animation {
             form.push_id((uid, a.base_tile_id), |ui| {
                 ui.add_enabled_ui(editable && !a.frames.is_empty(), |ui| {

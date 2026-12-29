@@ -276,10 +276,16 @@ fn entity_title(project: &Project, entity: &Value) -> String {
             fields
                 .iter()
                 .find(|f| f["defUid"] == def["uid"])
-                .and_then(search::enum_value)
+                .and_then(|field| search::enum_caption(project, entity, field))
         })
-        .or_else(|| fields.iter().find_map(search::enum_value));
-    if let Some(kind) = kind {
+        .or_else(|| {
+            fields
+                .iter()
+                .find_map(|field| search::enum_caption(project, entity, field))
+        });
+    if let Some((_, kind)) = kind
+        && title != kind
+    {
         title.push_str(&format!(" · {kind}"));
     }
     title
@@ -525,11 +531,9 @@ impl EditorApp {
                     );
                     let mut similar = vec![Row::new(all, FindSimilar(None))];
                     for (i, field) in canvas::values(&e["fieldInstances"]).iter().enumerate() {
-                        if let Some(value) = search::enum_value(field) {
-                            similar.push(Row::new(
-                                format!("{} = {value}", text(field, "__identifier", "")),
-                                FindSimilar(Some(i)),
-                            ));
+                        if let Some((name, value)) = search::enum_caption(project, e, field) {
+                            similar
+                                .push(Row::new(format!("{name} = {value}"), FindSimilar(Some(i))));
                         }
                     }
                     rows.push(

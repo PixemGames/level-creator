@@ -33,7 +33,10 @@ pub use selection_group::{SelectionDragReport, selection_group_is_entity_only};
 pub use tile_animation::{
     AnimationDiagnostic, AnimationFrame, Direction, StartMode, TileAnimation, TileAnimations,
 };
-pub use workflow::{SplitConflict, constrained_entity_size, snapped_entity_position};
+pub use workflow::{
+    SplitConflict, check_identifier, constrained_entity_size, set_display_name,
+    snapped_entity_position, valid_identifier,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

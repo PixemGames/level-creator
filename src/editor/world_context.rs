@@ -436,7 +436,7 @@ impl EditorApp {
             let name = |k| {
                 project
                     .level_summary(k)
-                    .map_or("", |level| text(level, "identifier", ""))
+                    .map_or("", |level| crate::app::definition_names::label(level, ""))
             };
             let mut duplicate = basic("Duplicate", MenuAction::Duplicate(key));
             let mut delete = basic("Delete", MenuAction::Delete(key)).danger();
@@ -476,7 +476,7 @@ impl EditorApp {
             .filter(|worlds| worlds.len() > 1)
             .map(|worlds| {
                 rows.extend(worlds.iter().enumerate().map(|(index, world)| {
-                    let name = text(world, "identifier", "World").to_uppercase();
+                    let name = crate::app::definition_names::choice(world, "World").to_uppercase();
                     let count = world["levels"].as_array().map_or(0, Vec::len);
                     let action = menu
                         .level

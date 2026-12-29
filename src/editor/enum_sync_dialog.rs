@@ -151,7 +151,11 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
         let remove_enum = removed.iter().any(|key| key == name);
         let add_enum = added.iter().any(|key| key == name);
         ui.horizontal(|ui| {
-            let title = RichText::new(name)
+            let caption = definitions
+                .iter()
+                .find(|def| def["identifier"] == name)
+                .map(|def| definition_names::choice(def, name));
+            let title = RichText::new(caption.as_deref().unwrap_or(name))
                 .color(if remove_enum {
                     REMOVED
                 } else if add_enum {
@@ -179,10 +183,20 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
                 let (_, value) = key.split_once('.').unwrap();
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(value)
-                            .color(REMOVED)
-                            .font(theme::TextRole::FormValue.font())
-                            .strikethrough(),
+                        RichText::new(
+                            definitions
+                                .iter()
+                                .find(|d| d["identifier"] == name)
+                                .and_then(|d| d["values"].as_array())
+                                .and_then(|v| v.iter().find(|item| item["id"] == value))
+                                .map_or_else(
+                                    || value.to_owned(),
+                                    |d| definition_names::choice(d, value).into_owned(),
+                                ),
+                        )
+                        .color(REMOVED)
+                        .font(theme::TextRole::FormValue.font())
+                        .strikethrough(),
                     );
                     change_badge(ui, false);
                     pending.removal_picker(ui, key);
@@ -210,10 +224,11 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
                     .take(5)
                     .enumerate();
                 for (index, value) in unchanged {
+                    let label = definition_names::choice(value, "");
                     let value = text(value, "id", "");
                     if index == 4 || !removed.iter().any(|key| key == &format!("{name}.{value}")) {
                         ui.label(
-                            RichText::new(if index == 4 { "(...)" } else { value })
+                            RichText::new(if index == 4 { "(...)" } else { label.as_ref() })
                                 .color(theme::LIGHT)
                                 .font(theme::TextRole::FormValue.font())
                                 .italics(),
@@ -228,7 +243,10 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
         let name = text(def, "identifier", "");
         if !changed_enums.contains(&name) {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(name).color(theme::TEXT.gamma_multiply(0.62)));
+                ui.label(
+                    RichText::new(definition_names::choice(def, name).as_ref())
+                        .color(theme::TEXT.gamma_multiply(0.62)),
+                );
                 ui.label(
                     RichText::new(locale::tr(ui, "UNCHANGED"))
                         .color(theme::TEXT.gamma_multiply(0.55))

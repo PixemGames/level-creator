@@ -756,7 +756,7 @@ impl EditorApp {
                 let name = name.trim_end_matches('>');
                 Some((
                     Some(field["uid"].as_i64()?),
-                    format!("{} ({name})", text(field, "identifier", "Biome")),
+                    format!("{} ({name})", definition_names::label(field, "Biome")),
                 ))
             }));
             let old = def["biomeFieldUid"].as_i64();

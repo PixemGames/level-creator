@@ -159,7 +159,7 @@ fn tileset_tag_enum_picker(
         let Some(uid) = def["uid"].as_i64() else {
             continue;
         };
-        let name = text(def, "identifier", "");
+        let name = definition_names::label(def, "");
         if Some(uid) == current {
             selected = name;
         }
@@ -186,7 +186,7 @@ fn tileset_tag_enum_picker(
         .flatten()
     {
         let uid = def["uid"].as_i64();
-        let name = text(def, "identifier", "");
+        let name = definition_names::label(def, "");
         if current.is_some() && current == uid {
             selected = name;
         }
@@ -649,8 +649,7 @@ impl EditorApp {
                         |i| {
                             worlds
                                 .get(i)
-                                .map_or(fallback, |w| text(w, "identifier", fallback))
-                                .into()
+                                .map_or(fallback.into(), |w| definition_names::choice(w, fallback))
                         },
                     )
                 });
@@ -842,7 +841,7 @@ impl EditorApp {
                 fallback,
                 |i| match i.checked_sub(root) {
                     None => fallback.into(),
-                    Some(w) => text(&worlds[w], "identifier", "World").into(),
+                    Some(w) => definition_names::choice(&worlds[w], "World"),
                 },
             ) && index.checked_sub(root) != key.world
             {
@@ -1345,7 +1344,10 @@ impl EditorApp {
                             },
                         );
                         value_rect = value.response.rect;
-                        let name = text(field, "__identifier", "Field");
+                        let name = definition_names::label(
+                            &definition,
+                            text(field, "__identifier", "Field"),
+                        );
                         let label = if array {
                             if let Some(max) =
                                 definition["arrayMaxLength"].as_u64().filter(|max| *max > 0)
@@ -1365,6 +1367,11 @@ impl EditorApp {
                             using_default,
                             row_error,
                         );
+                        if definition_names::display_name(&definition).is_some() {
+                            label.clone().detail_tooltip(
+                                definition_names::choice(&definition, name).as_ref(),
+                            );
+                        }
                         egui::Popup::context_menu(&label)
                             .frame(source_controls::context_menu_frame(ui.style()))
                             .show(|ui| {
@@ -1476,7 +1483,7 @@ impl EditorApp {
                     if ui
                         .selectable_label(
                             self.field_uid == Some(uid),
-                            text(field, "identifier", "Field"),
+                            definition_names::choice(field, "Field").as_ref(),
                         )
                         .clicked()
                     {
@@ -1706,6 +1713,13 @@ impl EditorApp {
                     p.update_enum_definition(uid, &json!({"identifier":name}))
                 });
             }
+            if let Some(name) = enum_property_row(ui, "Display name", "displayName", |ui| {
+                definition_names::input(ui, uid, &def, ui.available_width())
+            }) {
+                self.edit("Enum display name changed", |p| {
+                    definition_names::set_display_name(p, "enums", uid, &name)
+                });
+            }
             let atlas = self.enum_icon_tileset(ui, &mut def, false, true);
             let tag_change = enum_property_row(ui, "Tags", "tags", |ui| {
                 tag_editor::show(
@@ -1766,9 +1780,11 @@ impl EditorApp {
                                 edited = true;
                             }
                             edited |= enum_value_color(ui, value, true);
-                            let name_width =
-                                (ui.available_width() - ENUM_VALUE_SIZE - ENUM_VALUE_SPACING)
-                                    .max(20.);
+                            let name_width = ((ui.available_width()
+                                - ENUM_VALUE_SIZE
+                                - 2. * ENUM_VALUE_SPACING)
+                                * 0.5)
+                                .max(20.);
                             let focus = focus_value.as_deref() == Some(old.as_str());
                             if let Some(input) =
                                 enum_value_name(ui, value, &old, name_width, true, focus)
@@ -1778,6 +1794,7 @@ impl EditorApp {
                             {
                                 value["id"] = json!(id);
                             }
+                            self.enum_value_display_name(ui, uid, value, name_width, "enums");
                             let delete = ui
                                 .scope(|ui| {
                                     ui.spacing_mut().button_padding = Vec2::splat(4.);
@@ -1912,12 +1929,12 @@ impl EditorApp {
                 }
                 ui.label(format!(
                     "{}: {}",
-                    text(d, "identifier", "Enum"),
+                    definition_names::choice(d, "Enum"),
                     d["values"]
                         .as_array()
                         .map(|a| a
                             .iter()
-                            .map(|v| text(v, "id", ""))
+                            .map(|v| definition_names::value_label(v, ""))
                             .collect::<Vec<_>>()
                             .join(", "))
                         .unwrap_or_default()
@@ -2060,6 +2077,29 @@ impl EditorApp {
         }
     }
 
+    // Imported IDs and colors may be read-only. The caption is always local to this project.
+    fn enum_value_display_name(
+        &mut self,
+        ui: &mut egui::Ui,
+        uid: i64,
+        value: &mut Value,
+        width: f32,
+        kind: &str,
+    ) {
+        if definition_names::inline_input(ui, value, width) {
+            let name = definition_names::display_name(value).unwrap_or_default();
+            self.edit("Enum values changed", |p| {
+                let entry = p.json["defs"][kind]
+                    .as_array_mut()
+                    .and_then(|defs| defs.iter_mut().find(|d| d["uid"] == uid))
+                    .and_then(|d| d["values"].as_array_mut())
+                    .and_then(|list| list.iter_mut().find(|v| v["id"] == value["id"]))
+                    .ok_or_else(|| ldtk_core::Error::Invalid("Missing enum value".into()))?;
+                definition_names::set_name(entry, name)
+            });
+        }
+    }
+
     pub(super) fn source_external_enum_values(&mut self, ui: &mut egui::Ui, mut def: Value) {
         let editable = !std::path::Path::new(text(&def, "externalRelPath", ""))
             .extension()
@@ -2086,7 +2126,9 @@ impl EditorApp {
                             edited = true;
                         }
                         edited |= enum_value_color(ui, value, editable);
-                        enum_value_name(ui, value, &id, ui.available_width(), false, false);
+                        let width = ((ui.available_width() - ENUM_VALUE_SPACING) * 0.5).max(20.);
+                        enum_value_name(ui, value, &id, width, false, false);
+                        self.enum_value_display_name(ui, uid, value, width, "externalEnums");
                     });
                 });
             }
@@ -2348,6 +2390,17 @@ impl EditorApp {
             {
                 patch["identifier"] = json!(identifier);
             }
+        }
+        if let Some(name) =
+            source_controls::form_row(ui, "Display name", "displayName", label_width, |ui| {
+                definition_names::input(ui, uid, &def, ui.available_width())
+            })
+        {
+            self.edit("Tileset display name changed", |p| {
+                definition_names::set_display_name(p, "tilesets", uid, &name)
+            });
+        }
+        if !embedded {
             source_controls::form_row(ui, "Tiles layout", "tileGridSize", label_width, |ui| {
                 let max = if def["relPath"].is_string() {
                     def["pxWid"]
@@ -2558,6 +2611,7 @@ impl EditorApp {
             let mut remove = None;
             for (index, selection) in selections.iter_mut().enumerate() {
                 ui.push_id(("saved-selection", uid, index), |ui| {
+                    edited |= definition_names::inline_input(ui, selection, ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(locale::format(
                             ui,
@@ -2664,7 +2718,13 @@ impl EditorApp {
                                     .is_some_and(|ids| ids.contains(&json!(self.tile_id)))
                         })
                     });
-                    if source_controls::literal_checkbox(ui, &mut enabled, id).changed() {
+                    if source_controls::literal_checkbox(
+                        ui,
+                        &mut enabled,
+                        &definition_names::choice(value, id),
+                    )
+                    .changed()
+                    {
                         self.mark_tileset_tiles(uid, id, &[self.tile_id], enabled);
                     }
                 }
@@ -2855,7 +2915,7 @@ impl EditorApp {
             .map(|d| {
                 (
                     d["uid"].as_i64().unwrap_or(-1),
-                    text(d, "identifier", "Definition").to_owned(),
+                    definition_names::choice(d, "Definition").into_owned(),
                 )
             })
             .collect::<Vec<_>>();
@@ -3014,7 +3074,16 @@ fn field_type_select(ui: &mut egui::Ui, project: &Project, kind: &str) -> Option
             if i < start {
                 language.translate(BUILTINS[i]).into()
             } else {
-                key(i)
+                let def = if i < external_start {
+                    &local[i - start]
+                } else {
+                    &external[i - external_start]
+                };
+                if definition_names::display_name(def).is_some() {
+                    definition_names::choice(def, "Enum").into_owned().into()
+                } else {
+                    key(i)
+                }
             }
         },
     )
@@ -4116,7 +4185,7 @@ mod tests {
             })
             .expect("the notice has a dashed border");
         assert!(
-            (notice_border.x - 336.5).abs() < 0.5 && (notice_border.y - 153.5).abs() <= 3.,
+            (notice_border.x - 336.5).abs() < 0.5 && (notice_border.y - 190.5).abs() <= 3.,
             "notice starts at {notice_border:?}"
         );
         let expected_notice = if MAC_APP_STORE {
@@ -5013,6 +5082,8 @@ mod tests {
                             },
                         ],
                     );
+                    // The hover outline expands text fields by one pixel. Measure resting bounds.
+                    frame(app, vec![egui::Event::PointerGone]);
                     for _ in 0..4 {
                         frame(app, vec![]);
                     }
@@ -5085,7 +5156,10 @@ mod tests {
                 if uid == local {
                     let remove = remove.expect("remove button is rendered").rect;
                     assert_eq!(remove.size(), Vec2::splat(32.));
-                    assert_eq!(remove.left() - name.right(), 3.);
+                    let alias = control_rect("Display name", values);
+                    assert_eq!(alias.left() - name.right(), ENUM_VALUE_SPACING);
+                    assert!((alias.width() - name.width()).abs() <= 1.);
+                    assert_eq!(remove.left() - alias.right(), ENUM_VALUE_SPACING);
 
                     let header = Rect::from_min_max(
                         egui::pos2(300. - offset, 90.),
@@ -5113,8 +5187,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn adding_an_enum_value_selects_the_first_unused_styled_name_for_typing() {
+    fn type_new_enum_value(input: &str) -> EditorApp {
         let mut project = Project::new();
         let existing: Vec<_> = (0..24).map(|index| format!("Loot{index}")).collect();
         let ids: Vec<_> = existing.iter().map(String::as_str).collect();
@@ -5181,7 +5254,7 @@ mod tests {
             0..6
         );
 
-        frame(&mut app, vec![egui::Event::Text("replacement".into())]);
+        frame(&mut app, vec![egui::Event::Text(input.into())]);
         frame(
             &mut app,
             vec![egui::Event::Key {
@@ -5192,6 +5265,24 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
+        app
+    }
+
+    #[test]
+    fn chinese_in_an_enum_id_keeps_the_original_and_explains_display_names() {
+        let app = type_new_enum_value("萤火虫");
+        assert_eq!(
+            app.project.as_ref().unwrap().json["defs"]["enums"][0]["values"][24]["id"],
+            "loot24"
+        );
+        assert!(app.status_error);
+        let message = locale::Language::SimplifiedChinese.translate(&app.status);
+        assert!(message.contains("显示名称"), "{message}");
+    }
+
+    #[test]
+    fn adding_an_enum_value_selects_the_first_unused_styled_name_for_typing() {
+        let app = type_new_enum_value("replacement");
         assert_eq!(
             app.project.as_ref().unwrap().json["defs"]["enums"][0]["values"][24]["id"],
             "replacement"

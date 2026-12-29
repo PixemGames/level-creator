@@ -284,6 +284,22 @@ impl Project {
                 .definition_list()
                 .ok_or_else(|| invalid("clipboard does not contain a definition"))?;
             let mut copy = data.value.clone();
+            if data.kind == ClipboardKind::EnumDef {
+                use crate::workflow::{invalid_enum_identifier, valid_identifier};
+                if !copy["identifier"].as_str().is_some_and(valid_identifier)
+                    || !copy["values"].as_array().is_some_and(|values| {
+                        values
+                            .iter()
+                            .all(|value| value["id"].as_str().is_some_and(valid_identifier))
+                    })
+                {
+                    return Err(invalid_enum_identifier());
+                }
+            }
+            crate::check_identifier(copy["identifier"].as_str().unwrap_or_default())?;
+            if kind == "layers" {
+                crate::workflow::validate_grid_names(&copy)?;
+            }
             let attachment = if data.kind == ClipboardKind::TilesetDef
                 && copy[TILESET_ATTACHMENT]["type"] == TILE_ANIMATIONS_V1
             {
@@ -336,6 +352,7 @@ impl Project {
                     .ok_or_else(|| invalid("clipboard entity fields missing"))?;
                 let uids = alloc_uids(p, fields.len())?;
                 for (field, uid) in fields.iter_mut().zip(uids) {
+                    p.validate_pasted_field(field)?;
                     field["uid"] = json!(uid);
                     p.make_field_instance(field)?;
                 }
@@ -421,6 +438,7 @@ impl Project {
                 return Err(invalid("clipboard does not contain a field"));
             }
             validate_dependencies(p, &data.value)?;
+            p.validate_pasted_field(&data.value)?;
             let name = unique_name(
                 data.value["identifier"].as_str().unwrap_or("Field"),
                 field_list(p, owner)?,

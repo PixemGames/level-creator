@@ -170,6 +170,7 @@ impl PanelTest {
 fn picking_a_base_isolates_the_old_frames_until_cancel_or_selection() {
     let mut f = PanelTest::new();
     let old = TileAnimation {
+        display_name: None,
         tileset_uid: f.uid,
         base_tile_id: 7,
         frames: [0, 1, 2]
@@ -441,6 +442,7 @@ fn playing_tiling_and_changing_atlas_are_temporary() {
         .add_tileset(&f._files.path().join("Still.png"), 16, 64, 64)
         .unwrap();
     let a = TileAnimation {
+        display_name: None,
         tileset_uid: f.uid,
         base_tile_id: 3,
         frames: vec![
@@ -602,6 +604,7 @@ fn list_handle_reorders_by_base_and_menu_edits_the_clicked_definition() {
     let definitions = [(0, vec![1, 2]), (3, vec![4, 5, 6])];
     for (base, ids) in definitions {
         let a = TileAnimation {
+            display_name: None,
             tileset_uid: f.uid,
             base_tile_id: base,
             start_mode: StartMode::Sync,
@@ -689,6 +692,7 @@ fn hovering_a_frame_uses_the_localized_theme_tooltip() {
             .as_mut()
             .unwrap()
             .set_tile_animation(&TileAnimation {
+                display_name: None,
                 tileset_uid: f.uid,
                 base_tile_id: 0,
                 start_mode: StartMode::Sync,
@@ -774,6 +778,7 @@ fn both_languages_show_the_help_for_each_animation_property() {
             .as_mut()
             .unwrap()
             .set_tile_animation(&TileAnimation {
+                display_name: None,
                 tileset_uid: f.uid,
                 base_tile_id: 0,
                 start_mode: StartMode::Directional {

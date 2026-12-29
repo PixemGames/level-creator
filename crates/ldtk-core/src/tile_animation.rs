@@ -35,6 +35,8 @@ pub struct AnimationFrame {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TileAnimation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub tileset_uid: i64,
     pub base_tile_id: i64,
     #[serde(flatten)]
@@ -174,7 +176,9 @@ impl Project {
                     StartMode::Directional { .. } => 6,
                     _ => 4,
                 };
-                if raw.as_object().is_none_or(|r| r.len() != fields) {
+                if raw.as_object().is_none_or(|r| {
+                    r.len() != fields + usize::from(animation.display_name.is_some())
+                }) {
                     return Err(invalid("unrecognized tile animation fields"));
                 }
                 if raw["frames"]

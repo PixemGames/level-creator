@@ -23,10 +23,12 @@ pub(super) fn describe(ctx: &egui::Context, source: &Value, value: i64) -> Optio
         let title = rule_value_group(source, uid).map_or_else(
             || locale::tr_ctx(ctx, "Ungrouped").to_owned(),
             |group| {
-                group["identifier"].as_str().map_or_else(
-                    || locale::format_ctx(ctx, "Group {uid}", &[("uid", &uid.to_string())]),
-                    str::to_owned,
-                )
+                definition_names::display_name(group)
+                    .or_else(|| group["identifier"].as_str())
+                    .map_or_else(
+                        || locale::format_ctx(ctx, "Group {uid}", &[("uid", &uid.to_string())]),
+                        str::to_owned,
+                    )
             },
         );
         locale::format_ctx(
@@ -39,8 +41,8 @@ pub(super) fn describe(ctx: &egui::Context, source: &Value, value: i64) -> Optio
             .as_array()?
             .iter()
             .find(|entry| entry["value"] == id)?;
-        let title = entry["identifier"]
-            .as_str()
+        let title = definition_names::display_name(entry)
+            .or_else(|| entry["identifier"].as_str())
             .map_or_else(|| id.to_string(), |name| format!("{name} ({id})"));
         format!("\"{title}\"")
     };

@@ -231,6 +231,21 @@ impl Project {
             let group=group_mut(p,layer_uid,uid)?;group["name"]=json!(name);group["usesWizard"]=json!(true);group["rules"]=json!(generated);Ok(uid)
         })
     }
+    /// Change a rule caption without rebuilding the layer or changing its pattern.
+    pub fn set_rule_display_name(
+        &mut self,
+        layer: i64,
+        group: i64,
+        uid: i64,
+        name: &str,
+    ) -> Result<()> {
+        let rule = rules_mut(self, layer, group)?
+            .iter_mut()
+            .find(|r| r["uid"] == uid)
+            .ok_or_else(|| invalid("auto-rule not found"))?;
+        crate::set_display_name(rule, name)
+    }
+
     pub fn update_auto_rule(
         &mut self,
         layer_uid: i64,

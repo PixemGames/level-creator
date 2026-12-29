@@ -56,10 +56,18 @@ impl EditorApp {
                     "transfer-filter",
                     165.,
                     |ui| {
+                        let captions: Vec<_> = entities
+                            .iter()
+                            .map(|d| definition_names::choice(d, ""))
+                            .collect();
                         let filter_label = match state.filter.split_once('.') {
                             Some(("all", "*")) => locale::tr(ui, "All entities").to_owned(),
                             Some(("id", name)) => {
-                                locale::format(ui, "Entity {name}", &[("name", name)])
+                                let caption = entities
+                                    .iter()
+                                    .position(|d| d["identifier"] == name)
+                                    .map_or(name, |i| captions[i].as_ref());
+                                locale::format(ui, "Entity {name}", &[("name", caption)])
                             }
                             Some(("tag", name)) => {
                                 locale::format(ui, "Tag {name}", &[("name", name)])
@@ -73,7 +81,10 @@ impl EditorApp {
                             let name = text(definition, "identifier", "");
                             (
                                 format!("id.{name}"),
-                                (name, (index == 0).then_some(identifiers)),
+                                (
+                                    captions[index].as_ref(),
+                                    (index == 0).then_some(identifiers),
+                                ),
                             )
                         }));
                         let tags = entities

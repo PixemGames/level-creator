@@ -32,6 +32,26 @@ impl Target {
     }
 }
 
+fn labeled_links<'a>(
+    project: &'a Project,
+    owner: &'a Value,
+) -> impl Iterator<Item = EntityLink<'a>> {
+    let defs = if owner["defUid"].is_number() {
+        search::entity_field_defs(project, owner)
+    } else {
+        &project.json["defs"]["levelFields"]
+    };
+    entity_links(owner).map(move |mut link| {
+        if let Some(def) = canvas::values(defs)
+            .iter()
+            .find(|d| d["identifier"] == link.field)
+        {
+            link.field = definition_names::label(def, link.field);
+        }
+        link
+    })
+}
+
 pub(super) fn menu(
     ctx: &egui::Context,
     project: &Project,
@@ -43,12 +63,12 @@ pub(super) fn menu(
     let iid = text(entity, "iid", "");
     index.refresh(project);
     let mut items = Vec::new();
-    for link in entity_links(entity) {
+    for link in labeled_links(project, entity) {
         let found = index.find(project, link.iid);
         items.push(row(ctx, project, key, &link, found.as_ref(), false, links));
     }
     for found in index.sources(project, iid) {
-        for link in entity_links(found.entity).filter(|link| link.iid == iid) {
+        for link in labeled_links(project, found.entity).filter(|link| link.iid == iid) {
             items.push(row(ctx, project, key, &link, Some(&found), true, links));
         }
     }
@@ -61,11 +81,11 @@ pub(super) fn menu(
             .iter_level_keys()
             .filter_map(|k| project.level_summary(k))
         {
-            for link in entity_links(level).filter(|link| link.iid == iid) {
+            for link in labeled_links(project, level).filter(|link| link.iid == iid) {
                 let mut item = Row::new(link_name(ctx, &link, true), Command::Follow(links.len()));
                 item.detail = Some(format!(
                     "{} · {}",
-                    text(level, "identifier", ""),
+                    crate::app::definition_names::label(level, ""),
                     locale::tr_ctx(ctx, "Level properties")
                 ));
                 links.push(Target::Level(text(level, "iid", "").into()));
@@ -123,7 +143,7 @@ fn row(
     let e = found.entity;
     let description = format!(
         "{} · {}  ({}, {})",
-        text(level, "identifier", ""),
+        crate::app::definition_names::label(level, ""),
         entity_title(project, e),
         e["__grid"][0],
         e["__grid"][1]

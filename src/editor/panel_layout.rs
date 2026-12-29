@@ -447,7 +447,7 @@ impl EditorApp {
                 .as_ref()
                 .and_then(|p| p.layer_def(self.definition_uid?))
                 .map(|def| {
-                    let name = text(def, "identifier", "").to_uppercase();
+                    let name = definition_names::label(def, "").to_uppercase();
                     locale::format_ctx(ctx, "RULES: {name}", &[("name", &name)])
                 })
                 .unwrap_or_else(|| locale::tr_ctx(ctx, "RULES").to_owned())

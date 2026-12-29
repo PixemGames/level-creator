@@ -796,7 +796,7 @@ impl EditorApp {
                 .and_then(|l| l["entityInstances"].get(index))
                 .map(|entity| {
                     self.history.mark_entity_change(project, key, layer, entity);
-                    text(entity, "__identifier", "").to_owned()
+                    definition_names::entity(project, entity).to_owned()
                 });
             match project.finish_entity_transform(key, layer, index) {
                 Ok(true) => {

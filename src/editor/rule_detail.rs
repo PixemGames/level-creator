@@ -239,8 +239,8 @@ pub(super) fn out_of_bounds_choices(
     .into_iter()
     .chain(values.iter().filter_map(|entry| {
         let id = entry["value"].as_i64()?;
-        let label = entry["identifier"]
-            .as_str()
+        let label = definition_names::display_name(entry)
+            .or_else(|| entry["identifier"].as_str())
             .map_or_else(|| id.to_string(), |name| format!("{id} - {name}"));
         Some((Some(id), label))
     }))
@@ -579,12 +579,22 @@ impl EditorApp {
             self.rule_group_uid = None;
         } else if *current != draft.data {
             let mut patch = draft.data;
+            // A removed caption is absent from the draft, so a merge alone cannot clear it.
+            let note = definition_names::display_name(&patch).map(str::to_owned);
+            let mut previous = current.clone();
+            previous.as_object_mut().unwrap().remove("levelEditor");
             if let Some(patch) = patch.as_object_mut() {
-                patch.remove("uid");
-                patch.remove("tileIds");
+                patch.remove("levelEditor");
             }
             self.edit("Rule updated", |p| {
-                p.update_auto_rule(layer, group_id, uid, &patch)
+                if patch != previous {
+                    if let Some(patch) = patch.as_object_mut() {
+                        patch.remove("uid");
+                        patch.remove("tileIds");
+                    }
+                    p.update_auto_rule(layer, group_id, uid, &patch)?;
+                }
+                p.set_rule_display_name(layer, group_id, uid, note.as_deref().unwrap_or_default())
             });
         }
     }
@@ -672,6 +682,21 @@ impl EditorApp {
         atlas: Option<&RuleAtlas>,
         can_pick: bool,
     ) -> rule_guidance::GuideRows {
+        ui.horizontal(|ui| {
+            ui.label(locale::tr(ui, "Rule note"));
+            if let Some(note) = definition_names::name_input(
+                ui,
+                draft.rule,
+                definition_names::display_name(&draft.data).unwrap_or_default(),
+                "Optional note",
+                ui.available_width(),
+            ) {
+                if let Err(e) = definition_names::set_name(&mut draft.data, &note) {
+                    self.status = e.to_string();
+                    self.status_error = true;
+                }
+            }
+        });
         let guided = draft.help;
         let appearance = |help| {
             if guided {

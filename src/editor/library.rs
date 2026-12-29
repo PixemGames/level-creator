@@ -511,8 +511,7 @@ impl EditorApp {
                                         .map(|g| {
                                             (
                                                 g["uid"].as_i64().unwrap_or(0),
-                                                text(g, "identifier", locale::tr(ui, "Group"))
-                                                    .to_owned(),
+                                                definition_names::choice(g,locale::tr(ui,"Group")).into_owned(),
                                                 g["color"].as_str().map(theme::color),
                                             )
                                         }),
@@ -528,8 +527,9 @@ impl EditorApp {
                                         continue;
                                     };
                                     if !search.is_empty() {
+                                        let group_match=name.to_lowercase().contains(&search);
                                         group.retain(|v| {
-                                            text(v, "identifier", "").to_lowercase().contains(&search)
+                                            group_match || definition_names::matches(v,&search)
                                                 || v["value"].to_string().contains(&search)
                                         });
                                     }
@@ -614,10 +614,9 @@ impl EditorApp {
                                                         &mut self.assets,
                                                     );
                                                 }
-                                                if let Some(name) = value["identifier"].as_str()
-                                                    && palette_caption(ui, rect, columns == 1, name, text_color)
-                                                {
-                                                    response.clone().detail_tooltip(name);
+                                                let name=definition_names::label(value,"");
+                                                if !name.is_empty() && (palette_caption(ui, rect, columns == 1, name, text_color) || definition_names::display_name(value).is_some()){
+                                                    response.clone().detail_tooltip(definition_names::choice(value,name).as_ref());
                                                 }
                                                 if response.clicked() {
                                                     self.int_value = id;
@@ -954,7 +953,10 @@ impl EditorApp {
                 let values = definition["values"].as_array().into_iter().flatten();
                 for value in std::iter::once(None).chain(values.map(Some)) {
                     let name = value.and_then(|value| value["id"].as_str());
-                    let label = name.unwrap_or_else(|| locale::tr(ui, "Custom data"));
+                    let caption = value.map(|v| definition_names::choice(v, ""));
+                    let label = caption
+                        .as_deref()
+                        .unwrap_or_else(|| locale::tr(ui, "Custom data"));
                     let (row, response) = ui
                         .allocate_exact_size(egui::vec2(ui.available_width(), 27.), Sense::click());
                     let color = value.map(|value| {
@@ -1171,7 +1173,7 @@ impl EditorApp {
         let canvas = palette_popout::canvas_view(ctx);
         let fitted = canvas.is_some_and(|view| view.fit);
         if canvas.is_none() && !modal_picker && !definition_preview {
-            ui.label(text(&def, "identifier", locale::tr(ui, "Tileset")));
+            ui.label(definition_names::choice(&def, locale::tr(ui, "Tileset")).as_ref());
         }
         let texture = if let Some(path) = def["relPath"].as_str() {
             self.assets.texture(ctx, &canvas::asset_path(project, path))
@@ -1841,7 +1843,9 @@ impl EditorApp {
                         );
                         paint_palette_tile_cursor(ui, rect, grid, zoom, &ids, random, true);
                     }
-                    let label = format!("#{id}");
+                    let label = saved_selection_for(&def, id)
+                        .and_then(definition_names::display_name)
+                        .map_or_else(|| format!("#{id}"), |name| format!("{name} · #{id}"));
                     let font = FontId::proportional(11.);
                     let ink = Color32::from_white_alpha(178);
                     let text = ui.painter().layout_no_wrap(label, font, ink);

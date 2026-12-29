@@ -2015,7 +2015,7 @@ pub(in crate::app) fn tileset_uid_select(
         placeholder,
         |i| match i.checked_sub(offset) {
             None => default_label.into(),
-            Some(i) => text(&tilesets[i], "identifier", fallback).into(),
+            Some(i) => definition_names::choice(&tilesets[i], fallback),
         },
     )?;
     let next = match picked.checked_sub(offset) {
@@ -2062,7 +2062,9 @@ pub(super) fn grouped_tileset_choices<'a>(
             let uid = tileset["uid"]
                 .as_i64()
                 .expect("filtered to tilesets with a UID");
-            let label = if tileset["embedAtlas"] == "LdtkIcons" {
+            let label = if let Some(name) = definition_names::display_name(tileset) {
+                name
+            } else if tileset["embedAtlas"] == "LdtkIcons" {
                 internal_icons
             } else {
                 text(tileset, "identifier", locale::tr(ui, "Tileset"))

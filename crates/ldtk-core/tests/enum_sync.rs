@@ -90,6 +90,9 @@ fn preview_154_castledb_color_reload_preserves_unaffected_external_level() {
     let mut project = Project::new();
     project.path = Some(path.clone());
     project.sync_external_enums(&source).unwrap();
+    let items_def = &mut project.json["defs"]["externalEnums"][0];
+    items_def["levelEditor"]["displayName"] = json!("物品");
+    items_def["values"][0]["levelEditor"]["displayName"] = json!("红色");
     project.add_layer("Actors", "Entities", 16).unwrap();
     let actor = project.add_entity_def("Actor", 16, 16).unwrap();
     let items = project
@@ -131,6 +134,10 @@ fn preview_154_castledb_color_reload_preserves_unaffected_external_level() {
         original_time
     );
     let reopened = Project::load(&path).unwrap();
+    let items_def = &reopened.json["defs"]["externalEnums"][0];
+    assert_eq!(items_def["levelEditor"]["displayName"], "物品");
+    assert_eq!(items_def["values"][0]["levelEditor"]["displayName"], "红色");
+    assert_eq!(items_def["values"][0]["id"], "Red");
     for (level, color) in [(changed, "#00FF00"), (unchanged, "#0000FF")] {
         assert_eq!(
             reopened.layer(level, 0).unwrap()["entityInstances"][0]["__smartColor"],
@@ -595,4 +602,24 @@ fn external_appearance_survives_sync_without_allowing_id_or_castledb_edits() {
             .is_err()
     );
     assert_eq!(project.json, before);
+}
+
+#[test]
+fn external_enums_reject_non_ascii_ids_before_normalization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut p = Project::new();
+    p.path = Some(tmp.path().join("Map.ldtk"));
+    let before = p.json.clone();
+    for (file, source) in [
+        ("a.json", r#"{"天气":["Rain"]}"#),
+        ("a.json", r#"{"Weather":["Rain","晴天"]}"#),
+        ("a.txt", "Weather: Rain, 雪Snow"),
+        ("a.hx", "enum Weather { Rain; 雪Snow; }"),
+        ("a.hx", "enum 天气 { Rain; }"),
+    ] {
+        let path = tmp.path().join(file);
+        fs::write(&path, source).unwrap();
+        assert!(p.sync_external_enums(&path).is_err(), "{source}");
+        assert_eq!(p.json, before);
+    }
 }

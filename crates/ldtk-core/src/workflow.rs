@@ -141,12 +141,53 @@ fn reflow_int_grid(
     Ok(())
 }
 
-pub(crate) fn valid_identifier(s: &str) -> bool {
+pub fn set_display_name(def: &mut Value, name: &str) -> Result<()> {
+    if !def.is_object() || def.get("levelEditor").is_some_and(|meta| !meta.is_object()) {
+        return Err(Error::Invalid("Invalid level editor metadata".into()));
+    }
+    let name = name.trim();
+    if !name.is_empty() {
+        def["levelEditor"]["displayName"] = name.into();
+    } else if let Some(meta) = def.get_mut("levelEditor").and_then(Value::as_object_mut)
+        && meta.remove("displayName").is_some()
+        && meta.is_empty()
+    {
+        def.as_object_mut().unwrap().remove("levelEditor");
+    }
+    Ok(())
+}
+
+pub fn valid_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .enumerate()
             .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
 }
+pub fn check_identifier(input: &str) -> Result<()> {
+    if valid_identifier(input) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "Use only English letters, digits and underscores. Start with a letter or underscore. For other text, use Display name.",
+        ))
+    }
+}
+pub(crate) fn validate_grid_names(layer: &Value) -> Result<()> {
+    for key in ["intGridValues", "intGridValuesGroups"] {
+        for item in layer[key].as_array().into_iter().flatten() {
+            if !item["identifier"].is_null() {
+                check_identifier(item["identifier"].as_str().unwrap_or_default())?;
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn invalid_enum_identifier() -> Error {
+    invalid(
+        "Enum identifiers must use A-Z, a-z, 0-9 or _ and cannot start with a digit. Use Display name for other text.",
+    )
+}
+
 pub(crate) fn alloc_uid(p: &mut Project) -> Result<i64> {
     Ok(alloc_uids(p, 1)?.start)
 }
@@ -333,6 +374,19 @@ pub(crate) fn remap_field_refs(
         remap_value(&mut field["__value"]);
     }
 }
+// A single world lives at the project root. Only move its caption, leaving
+// project-level extensions (including tile animations) in place.
+fn move_world_caption(source: &mut Value, target: &mut Value) {
+    if let Some(meta) = source.get_mut("levelEditor").and_then(Value::as_object_mut)
+        && let Some(name) = meta.remove("displayName")
+    {
+        target["levelEditor"]["displayName"] = name;
+        if meta.is_empty() {
+            source.as_object_mut().unwrap().remove("levelEditor");
+        }
+    }
+}
+
 impl Project {
     // Tags are user-facing strings, independent of the project's identifier style.
     pub fn valid_tag(input: &str) -> bool {
@@ -389,6 +443,7 @@ impl Project {
         self.edit_document(|p|{
         if p.json["flags"].as_array().is_some_and(|f|f.contains(&json!("MultiWorlds"))){return Ok(false);}
         let mut world=json!({"iid":p.json["dummyWorldIid"],"identifier":"World_0","levels":p.json["levels"]});
+        move_world_caption(&mut p.json,&mut world);
         if world["iid"].is_null(){world["iid"]=iid();p.json["dummyWorldIid"]=world["iid"].clone();}
         for (field,default)in[("worldLayout",json!("Free")),("worldGridWidth",json!(256)),("worldGridHeight",json!(256)),("defaultLevelWidth",json!(256)),("defaultLevelHeight",json!(256))]{world[field]=p.json.get(field).filter(|v|!v.is_null()).cloned().unwrap_or(default);p.json[field]=Value::Null;}
         p.json["levels"]=json!([]);
@@ -422,6 +477,7 @@ impl Project {
                 ));
             }
             let mut world = worlds.pop().expect("one remaining world");
+            move_world_caption(&mut world, &mut p.json);
             if world["iid"].is_string() {
                 p.json["dummyWorldIid"] = std::mem::take(&mut world["iid"]);
             }
@@ -882,7 +938,11 @@ impl Project {
     }
     pub fn rename_definition(&mut self, kind: &str, uid: i64, name: &str) -> Result<()> {
         if !valid_identifier(name) {
-            return Err(invalid("invalid definition identifier"));
+            return Err(if matches!(kind, "enums" | "externalEnums") {
+                invalid_enum_identifier()
+            } else {
+                invalid("invalid definition identifier")
+            });
         }
         self.edit_document(|p| {
             if p.definition_name_scope(kind)
@@ -1002,7 +1062,8 @@ impl Project {
                     }
                 }
             }
-            if let Some(name) = patch["identifier"].as_str() {
+            if let Some(id) = patch.get("identifier") {
+                let name = id.as_str().unwrap_or_default();
                 p.rename_definition("layers", uid, name)?;
             }
             let defs = p.json["defs"]["layers"]
@@ -1024,6 +1085,7 @@ impl Project {
                     .all(|k| matches!(k.as_str(), "intGridValues" | "intGridValuesGroups"));
             let mut palette_invalidated = Vec::new();
             if palette_edit {
+                validate_grid_names(d)?;
                 let mut group_ids = std::collections::BTreeSet::from([0]);
                 for group in d["intGridValuesGroups"]
                     .as_array()
@@ -1722,7 +1784,8 @@ impl Project {
             {
                 return Err(invalid("UID and fields require explicit operations"));
             }
-            if let Some(name) = patch["identifier"].as_str() {
+            if let Some(id) = patch.get("identifier") {
+                let name = id.as_str().unwrap_or_default();
                 p.rename_definition("entities", uid, name)?;
             }
             let d = p.json["defs"]["entities"]

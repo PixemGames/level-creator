@@ -166,10 +166,8 @@ impl EditorApp {
         let operation = move |p: &mut Project| {
             if let Some(identifier) = patch["identifier"].as_str() {
                 if world.is_some() {
-                    let mut clean = p.cleanup_identifier(identifier);
-                    if clean.is_empty() || clean == "_" {
-                        clean = p.cleanup_identifier("Unnamed");
-                    }
+                    ldtk_core::check_identifier(identifier.trim())?;
+                    let clean = p.cleanup_identifier(identifier);
                     patch["identifier"] = serde_json::json!(panels::unique_name(
                         &clean,
                         p.json["worlds"]
@@ -608,6 +606,11 @@ mod tests {
                 ],
             );
         }
+        app.apply_world_form_settings(Some(target), serde_json::json!({"identifier":"世界"}));
+        assert_eq!(
+            app.project.as_ref().unwrap().json["worlds"][target]["identifier"],
+            "Other"
+        );
         replace_text(&mut app, &ctx, " taken ");
         assert_eq!(
             app.project.as_ref().unwrap().json["worlds"][target]["identifier"],

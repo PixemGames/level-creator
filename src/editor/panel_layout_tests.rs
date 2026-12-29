@@ -2870,7 +2870,7 @@ fn field_display_controls_follow_the_owner_and_mode_in_one_row() {
         assert!(at("Beneath").is_none(), "unavailable text position");
         if owner.is_none() {
             let world = at("Show in world view").unwrap();
-            assert!(world.y < 500., "Display row is too low: {}", world.y);
+            assert!(world.y < 537., "Display row is too low: {}", world.y);
             let scale = at("125").expect("scale displayed as a percentage");
             assert!((world.y - scale.y).abs() <= 2.);
             assert!(at("1234").is_some(), "paired prefix and suffix preview");

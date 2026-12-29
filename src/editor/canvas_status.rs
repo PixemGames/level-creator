@@ -122,8 +122,8 @@ pub(super) fn status_element(
         let entry = canvas::values(&def["intGridValues"])
             .iter()
             .find(|entry| entry["value"] == value)?;
-        let name = entry["identifier"]
-            .as_str()
+        let name = definition_names::display_name(entry)
+            .or_else(|| entry["identifier"].as_str())
             .map_or_else(|| value.to_string(), |name| format!("{name} ({value})"));
         return Some((
             locale::format_ctx(ctx, "{name} (IntGrid)", &[("name", &name)]),
@@ -139,12 +139,12 @@ pub(super) fn status_element(
     let def = canvas::values(&project.json["defs"]["entities"])
         .iter()
         .find(|def| def["uid"] == entity["defUid"])?;
-    let name = definition_names::label(def, def["identifier"].as_str()?);
+    let name = definition_names::entity(project, entity);
     let label = if let Some(field) = field {
         let field = canvas::values(&def["fieldDefs"])
             .iter()
-            .find(|def| def["uid"] == field)?["identifier"]
-            .as_str()?;
+            .find(|def| def["uid"] == field)?;
+        let field = definition_names::label(field, "Field");
         locale::format_ctx(
             ctx,
             "{name}.{field} (Entity point)",

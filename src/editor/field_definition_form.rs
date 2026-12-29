@@ -217,7 +217,9 @@ fn field_enum_menu(ui: &mut egui::Ui, defs: &Value) -> Option<FieldTypeChoice> {
                 for def in defs[group].as_array().into_iter().flatten() {
                     empty = false;
                     let name = text(def, "identifier", "Enum");
-                    if source_controls::literal_menu_item(ui, name).clicked() {
+                    if source_controls::literal_menu_item(ui, &definition_names::choice(def, name))
+                        .clicked()
+                    {
                         choice = Some(FieldTypeChoice::Type(format!("{prefix}.{name}")));
                     }
                 }
@@ -334,27 +336,22 @@ impl EditorApp {
                                             egui::vec2(name_width.max(25.), 30.),
                                             Sense::click(),
                                         );
-                                        let name = text(field, "identifier", "Field");
+                                        let name = definition_names::label(field, "Field");
                                         let ink = if selected {
                                             Color32::BLACK
                                         } else {
                                             Color32::WHITE
                                         };
-                                        let inset = 8.;
-                                        let galley =
-                                            egui::WidgetText::from(RichText::new(name).color(ink))
-                                                .into_galley(
-                                                    ui,
-                                                    Some(egui::TextWrapMode::Truncate),
-                                                    (rect.width() - inset).max(0.),
-                                                    FontId::proportional(14.),
-                                                );
-                                        ui.painter_at(rect).galley(
-                                            rect.left_center()
-                                                + egui::vec2(inset, -galley.size().y / 2.),
-                                            galley,
+                                        let caption =
+                                            definition_names::Caption::entity(field, "Field");
+                                        let elided = caption.paint(
+                                            ui,
+                                            rect.with_min_x(rect.left() + 8.),
+                                            FontId::proportional(14.),
                                             ink,
+                                            if selected { theme::ACCENT } else { theme::DARK },
                                         );
+                                        caption.tooltip(&response, elided);
                                         response.widget_info(|| {
                                             egui::WidgetInfo::selected(
                                                 egui::WidgetType::SelectableLabel,
@@ -461,7 +458,19 @@ impl EditorApp {
             painter.text(
                 rect.left_center() + egui::vec2(source_controls::FORM_TEXT_INSET.into(), 0.),
                 Align2::LEFT_CENTER,
-                field_type_caption(kind, array),
+                self.project
+                    .as_ref()
+                    .and_then(|p| p.field_enum_definition(def, kind))
+                    .filter(|d| definition_names::display_name(d).is_some())
+                    .map_or_else(
+                        || field_type_caption(kind, array),
+                        |d| {
+                            field_type_caption(
+                                &format!("LocalEnum.{}", definition_names::choice(d, kind)),
+                                array,
+                            )
+                        },
+                    ),
                 FontId::monospace(14.),
                 theme::TEXT.gamma_multiply(0.6),
             );
@@ -479,12 +488,23 @@ impl EditorApp {
         let mut patch = form_with_label_width(
             ui,
             def,
-            &[
-                P("identifier", "Field identifier", W::Text),
-                P("doc", "Documentation", W::Text),
-            ],
+            &[P("identifier", "Field identifier", W::Text)],
             FIELD_LABEL_WIDTH,
         );
+        let display =
+            source_controls::form_row(ui, "Display name", "displayName", FIELD_LABEL_WIDTH, |ui| {
+                definition_names::input(ui, uid, def, ui.available_width())
+            });
+        let docs = form_with_label_width(
+            ui,
+            def,
+            &[P("doc", "Documentation", W::Text)],
+            FIELD_LABEL_WIDTH,
+        );
+        patch
+            .as_object_mut()
+            .unwrap()
+            .extend(docs.as_object().unwrap().clone());
         if let Some(owner) = self.field_owner {
             let can_export = self.project.as_ref().is_some_and(|project| {
                 project.json["defs"]["entities"]
@@ -609,7 +629,21 @@ impl EditorApp {
             properties.push(P("acceptFileTypes", "File extensions", W::Text));
         }
         if kind == "String" {
-            properties.push(P("regex", "Regex check", W::Text));
+            let mut identifier_only = def["levelEditor"]["identifierOnly"] == true;
+            if source_controls::checkbox(ui, &mut identifier_only, "Require an English identifier")
+                .changed()
+            {
+                let mut meta = def.get("levelEditor").cloned().unwrap_or_else(|| json!({}));
+                if identifier_only {
+                    meta["identifierOnly"] = json!(true);
+                } else if let Some(obj) = meta.as_object_mut() {
+                    obj.remove("identifierOnly");
+                }
+                patch["levelEditor"] = meta;
+            }
+            if !identifier_only {
+                properties.push(P("regex", "Regex check", W::Text));
+            }
         }
         if kind == "Multilines" {
             let current = text(def, "textLanguageMode", "");
@@ -706,7 +740,7 @@ impl EditorApp {
                         .filter_map(|tileset| {
                             Some((
                                 Some(tileset["uid"].as_i64()?),
-                                tileset["identifier"].as_str()?,
+                                definition_names::label(tileset, "Tileset"),
                             ))
                         }),
                 );
@@ -952,10 +986,30 @@ impl EditorApp {
             self.source_field_display(ui, def, kind, array, &mut patch)
         });
         ui.spacing_mut().item_spacing.y = previous_spacing;
-        if changed(&patch) || tile_default_edit.is_some() {
+        let owner = self.field_owner;
+        if changed(&patch) || tile_default_edit.is_some() || display.is_some() {
             self.edit("Field definition changed", |p| {
                 if changed(&patch) {
                     p.update_field_definition(uid, &patch)?;
+                }
+                if let Some(name) = display {
+                    let defs = &mut p.json["defs"];
+                    let fields = if let Some(owner) = owner {
+                        let entity = defs["entities"]
+                            .as_array_mut()
+                            .and_then(|list| list.iter_mut().find(|d| d["uid"] == owner))
+                            .ok_or_else(|| {
+                                ldtk_core::Error::Invalid("Missing field owner".into())
+                            })?;
+                        &mut entity["fieldDefs"]
+                    } else {
+                        &mut defs["levelFields"]
+                    };
+                    let field = fields
+                        .as_array_mut()
+                        .and_then(|list| list.iter_mut().find(|d| d["uid"] == uid))
+                        .ok_or_else(|| ldtk_core::Error::Invalid("Missing field".into()))?;
+                    definition_names::set_name(field, &name)?;
                 }
                 if let Some(tile) = tile_default_edit {
                     p.set_field_default(uid, tile)?;
@@ -979,7 +1033,7 @@ impl EditorApp {
         let enumeration = kind.contains("Enum.");
         let tile = kind == "Tile" || enumeration;
         let path = kind == "FilePath";
-        let identifier = text(def, "identifier", "Field");
+        let identifier = definition_names::label(def, "Field");
         let name_and_value = if array {
             locale::format(
                 ui,

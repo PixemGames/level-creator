@@ -107,6 +107,7 @@ fn staged_edit_reorder_and_delete_preserve_other_atlases_and_extension_fields() 
     let (mut p, uid) = setup();
     let copy = p.add_tileset(Path::new("other.png"), 16, 64, 32).unwrap();
     let mut anim = TileAnimation {
+        display_name: None,
         tileset_uid: uid,
         base_tile_id: 0,
         start_mode: StartMode::RandomStart,
@@ -428,4 +429,68 @@ fn animation_remap_risk_matches_replacement_and_coordinate_loss() {
         ),
         None
     );
+}
+
+#[test]
+fn editor_captions_survive_external_level_saves_without_changing_exported_data() {
+    let (mut p, uid) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    p.set_external_levels(true).unwrap();
+    let key = p.level_keys()[0];
+    p.add_layer("Actors", "Entities", 16).unwrap();
+    let actor = p.add_entity_def("Actor", 16, 16).unwrap();
+    p.add_entity(key, 0, actor, 16, 16).unwrap();
+    let grid = p.add_layer("Terrain", "IntGrid", 16).unwrap();
+    let group = p.add_auto_rule_group(grid, "Edges").unwrap();
+    let rule = p.add_auto_rule(grid, group, 1).unwrap();
+    p.json["levelEditor"] = json!({"version":1,"tileAnimations":[water(uid,1)]});
+    p.json["defs"]["tilesets"][0]["savedSelections"] = json!([{"ids":[0],"mode":"Stamp"}]);
+    let export = |project: &Project, name: &str| {
+        let out = dir.path().join(name);
+        project.export_simplified(&out).unwrap();
+        std::fs::read(out.join("Level_0/data.json")).unwrap()
+    };
+    let before = export(&p, "before");
+    p.json["levelEditor"]["tileAnimations"][0]["displayName"] = json!("水面");
+    ldtk_core::set_display_name(
+        &mut p.json["defs"]["tilesets"][0]["savedSelections"][0],
+        "浅水",
+    )
+    .unwrap();
+    let layer = p.iter_entities().next().unwrap().layer_index;
+    ldtk_core::set_display_name(
+        &mut p.layer_mut(key, layer).unwrap()["entityInstances"][0],
+        "入口",
+    )
+    .unwrap();
+    p.set_rule_display_name(grid, group, rule, "上边缘")
+        .unwrap();
+    let path = dir.path().join("scene.ldtk");
+    p.save(&path).unwrap();
+    let loaded = Project::load(&path).unwrap();
+    assert_eq!(
+        loaded.iter_entities().next().unwrap().entity["levelEditor"]["displayName"],
+        "入口"
+    );
+    assert_eq!(
+        loaded.tile_animations().animations[0]
+            .display_name
+            .as_deref(),
+        Some("水面")
+    );
+    assert_eq!(
+        loaded.json["defs"]["tilesets"][0]["savedSelections"][0]["levelEditor"]["displayName"],
+        "浅水"
+    );
+    let terrain = loaded.json["defs"]["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["uid"] == grid)
+        .unwrap();
+    assert_eq!(
+        terrain["autoRuleGroups"][0]["rules"][0]["levelEditor"]["displayName"],
+        "上边缘"
+    );
+    assert_eq!(before, export(&loaded, "after"));
 }

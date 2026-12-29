@@ -106,6 +106,34 @@ pub(crate) fn hover_label(
     caption(painter, label, color, ui_scale, anchor, 1., true);
 }
 
+// Canvas captions are painted directly. A tooltip must not intercept editing gestures.
+fn identifier_hint(painter: &Painter, bounds: Rect, identifier: Option<&str>) {
+    let Some(id) = identifier.filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let ctx = painter.ctx();
+    if let Some(pos) = ctx.pointer_hover_pos()
+        && bounds.intersect(painter.clip_rect()).contains(pos)
+        && !ctx.input(|i| i.pointer.any_down())
+        && ctx.layer_id_at(pos) == Some(painter.layer_id())
+    {
+        egui::Tooltip::always_open(
+            ctx.clone(),
+            painter.layer_id(),
+            egui::Id::new((
+                "canvas-identifier",
+                id,
+                bounds.min.x.to_bits(),
+                bounds.min.y.to_bits(),
+            )),
+            egui::PopupAnchor::Pointer,
+        )
+        .show(|ui| {
+            ui.label(id);
+        });
+    }
+}
+
 fn caption(
     painter: &Painter,
     label: &str,
@@ -114,7 +142,7 @@ fn caption(
     anchor: Pos2,
     align_y: f32,
     keep_visible: bool,
-) -> f32 {
+) -> Rect {
     let text = painter.layout_no_wrap(
         label.to_owned(),
         egui::FontId::proportional(LABEL_SIZE * scale),
@@ -127,9 +155,10 @@ fn caption(
         let clip = painter.clip_rect();
         min = min.max(clip.min).min((clip.max - size).max(clip.min));
     }
-    painter.rect_filled(Rect::from_min_size(min, size), 2., label_backing(color));
+    let bounds = Rect::from_min_size(min, size);
+    painter.rect_filled(bounds, 2., label_backing(color));
     painter.galley(min + pad, text, Color32::WHITE);
-    size.y
+    bounds
 }
 
 pub(crate) fn entity_display_order(layer: &Value, def: &Value) -> Vec<usize> {
@@ -735,18 +764,24 @@ impl Scene<'_> {
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .unwrap_or("World");
-        let label = if multiple {
+        let identifier = if multiple {
             text(world, "identifier", file)
         } else {
             file
         };
-        let size = bitmap_font::title_measure(label);
+        let label = crate::app::definition_names::display_name(world).unwrap_or(identifier);
+        let size = bitmap_font::title_measure(self.ctx, label);
         let scale = self.view.zoom * (8f32).min((b[2] - b[0]) / size.x.max(1.) * 2.);
         let anchor = self.point([(b[0] + b[2]) * 0.5, b[1]])
             - egui::vec2(
                 size.x * scale * 0.5,
                 size.y * scale + 64. / self.ctx.pixels_per_point(),
             );
+        identifier_hint(
+            painter,
+            Rect::from_min_size(anchor, size * scale),
+            (identifier != label).then_some(identifier),
+        );
         bitmap_font::title_paint(
             self.ctx,
             painter,
@@ -880,7 +915,7 @@ impl Scene<'_> {
         if self.options.world && backing_zoom < 0.03 {
             return 0.;
         }
-        let name = text(level, "identifier", "Level");
+        let name = crate::app::definition_names::label(level, "Level");
         let modified = level["iid"].as_str().is_some_and(|iid| {
             self.options
                 .modified_levels
@@ -977,6 +1012,13 @@ impl Scene<'_> {
             }),
             Stroke::NONE,
         ));
+        identifier_hint(
+            &painter,
+            Rect::from_min_size(Pos2::ZERO, size)
+                .rotate_bb(egui::emath::Rot2::from_angle(angle))
+                .translate(min.to_vec2()),
+            level["identifier"].as_str().filter(|id| *id != name),
+        );
         painter.add(
             egui::epaint::TextShape::new(min + rotate(pad), title, foreground).with_angle(angle),
         );

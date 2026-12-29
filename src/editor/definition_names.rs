@@ -1,15 +1,21 @@
-//! Layer and entity captions belong to the definition. Instances and exports keep their identifiers.
+//! Instance notes override definition captions only in the editor. References keep their original IDs.
 use super::{chrome, panels::source_controls, theme};
 use chrome::ActionTooltip as _;
 use eframe::egui::{self, Align2, Color32, FontId, Rect};
 use ldtk_core::{Error, Project, Result};
 use serde_json::Value;
 
-pub(super) fn display_name(def: &Value) -> Option<&str> {
+pub(crate) fn display_name(def: &Value) -> Option<&str> {
     def["levelEditor"]["displayName"]
         .as_str()
         .map(str::trim)
         .filter(|name| !name.is_empty())
+}
+
+pub(crate) fn value_label<'a>(value: &'a Value, fallback: &'a str) -> &'a str {
+    display_name(value)
+        .or_else(|| value["id"].as_str())
+        .unwrap_or(fallback)
 }
 
 pub(crate) fn label<'a>(def: &'a Value, fallback: &'a str) -> &'a str {
@@ -20,7 +26,10 @@ pub(crate) fn label<'a>(def: &'a Value, fallback: &'a str) -> &'a str {
 
 // Keep destinations unambiguous even when two definitions have the same display name.
 pub(super) fn choice<'a>(def: &'a Value, fallback: &'a str) -> std::borrow::Cow<'a, str> {
-    let id = def["identifier"].as_str().unwrap_or(fallback);
+    let id = def["identifier"]
+        .as_str()
+        .or_else(|| def["id"].as_str())
+        .unwrap_or(fallback);
     match display_name(def) {
         Some(name) if name != id => format!("{name} ({id})").into(),
         _ => id.into(),
@@ -47,15 +56,16 @@ pub(super) fn entity_by_uid(project: &Project, uid: i64) -> Option<&Value> {
 }
 
 pub(crate) fn entity<'a>(project: &'a Project, instance: &'a Value) -> &'a str {
-    entity_def(project, instance)
-        .and_then(display_name)
-        .or_else(|| instance["__identifier"].as_str())
-        .unwrap_or("Entity")
+    display_name(instance).unwrap_or_else(|| {
+        let fallback = instance["__identifier"].as_str().unwrap_or("Entity");
+        entity_def(project, instance).map_or(fallback, |def| label(def, fallback))
+    })
 }
 
 pub(super) fn matches(def: &Value, query: &str) -> bool {
     def["identifier"]
         .as_str()
+        .or_else(|| def["id"].as_str())
         .is_some_and(|name| name.to_lowercase().contains(query))
         || display_name(def).is_some_and(|name| name.to_lowercase().contains(query))
 }
@@ -169,25 +179,115 @@ pub(super) fn set_display_name(
         .as_array_mut()
         .and_then(|defs| defs.iter_mut().find(|def| def["uid"] == uid))
         .ok_or_else(|| Error::Invalid(format!("Missing definition {kind}/{uid}")))?;
+    set_name(def, name)
+}
+
+pub(super) use ldtk_core::set_display_name as set_name;
+
+// Keep drafts distinct from identifier fields, including repeated palette rows.
+pub(super) fn input(
+    ui: &mut egui::Ui,
+    key: impl std::hash::Hash,
+    def: &Value,
+    width: f32,
+) -> Option<String> {
+    name_input(
+        ui,
+        key,
+        display_name(def).unwrap_or_default(),
+        "Display name",
+        width,
+    )
+}
+pub(super) fn name_input(
+    ui: &mut egui::Ui,
+    key: impl std::hash::Hash,
+    current: &str,
+    hint: &str,
+    width: f32,
+) -> Option<String> {
+    let hint = super::locale::tr(ui, hint);
+    source_controls::edit_text(ui, ("display-name", key), current, |ui, draft, id| {
+        ui.add_sized(
+            [width.max(20.), 32.],
+            source_controls::form_text_box(draft).id(id).hint_text(hint),
+        )
+    })
+}
+
+pub(super) fn inline_input(ui: &mut egui::Ui, def: &mut Value, width: f32) -> bool {
     if def.get("levelEditor").is_some_and(|meta| !meta.is_object()) {
-        return Err(Error::Invalid("Invalid level editor metadata".into()));
+        return false;
     }
-    let name = name.trim();
-    if !name.is_empty() {
-        def["levelEditor"]["displayName"] = name.into();
-    } else if let Some(meta) = def.get_mut("levelEditor").and_then(Value::as_object_mut)
-        && meta.remove("displayName").is_some()
-        && meta.is_empty()
-    {
-        def.as_object_mut().unwrap().remove("levelEditor");
+    if let Some(name) = input(ui, "inline", def, width) {
+        return set_name(def, &name).is_ok();
     }
-    Ok(())
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn captions_survive_external_level_round_trip_without_changing_field_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Example.ldtk");
+        let mut p = Project::new();
+        p.enable_multiworlds().unwrap();
+        let key = p.level_keys()[0];
+        p.add_enum_definition("Weather", &["RAIN", "SNOW"]).unwrap();
+        let field = p
+            .add_field_definition(None, "Climate", "LocalEnum.Weather", false)
+            .unwrap();
+        p.set_field_value(key, None, field, json!("RAIN")).unwrap();
+        p.set_external_levels(true).unwrap();
+        p.set_playtest_position(key, Some([12, 20])).unwrap();
+        let level = p.level_mut(key).unwrap();
+        let original = level["fieldInstances"].clone();
+        let id = level["identifier"].clone();
+        set_name(level, "  山谷 ").unwrap();
+        set_name(&mut p.json["worlds"][0], "北境").unwrap();
+        let defs = &mut p.json["defs"];
+        set_name(&mut defs["levelFields"][0], "气候").unwrap();
+        set_name(&mut defs["enums"][0], "天气").unwrap();
+        set_name(&mut defs["enums"][0]["values"][0], "雨").unwrap();
+        p.save(&path).unwrap();
+        let mut loaded = Project::load(&path).unwrap();
+        let level = loaded.level_summary(key).unwrap();
+        assert_eq!(label(level, ""), "山谷");
+        assert_eq!(level["fieldInstances"], original);
+        assert_eq!(level["identifier"], id);
+        assert_eq!(Project::playtest_position(level), Some([12, 20]));
+        assert_eq!(label(&loaded.json["worlds"][0], ""), "北境");
+        let def = &loaded.json["defs"]["levelFields"][0];
+        assert_eq!(label(def, ""), "气候");
+        let (en, v) = loaded.resolve_field_enum(def, &json!("RAIN")).unwrap();
+        assert_eq!(choice(en, ""), "天气 (Weather)");
+        assert_eq!(choice(v, ""), "雨 (RAIN)");
+        assert!(matches(v, "rain") && matches(v, "雨"));
+        assert_eq!(value_label(&en["values"][1], ""), "SNOW");
+        set_name(loaded.level_mut(key).unwrap(), "  ").unwrap();
+        loaded.save(&path).unwrap();
+        let p = Project::load(&path).unwrap();
+        let level = p.level_summary(key).unwrap();
+        assert_eq!(label(level, ""), id.as_str().unwrap());
+        assert_eq!(level["levelEditor"], json!({"playtestPosition":[12,20]}));
+    }
+
+    #[test]
+    fn single_world_keeps_its_caption_across_layout_changes() {
+        let mut p = Project::new();
+        p.json["levelEditor"] = json!({"version":1,"extra":42});
+        set_name(&mut p.json, "草原").unwrap();
+        p.enable_multiworlds().unwrap();
+        assert_eq!(p.json["levelEditor"], json!({"version":1,"extra":42}));
+        assert_eq!(label(&p.json["worlds"][0], ""), "草原");
+        p.disable_multiworlds().unwrap();
+        assert_eq!(display_name(&p.json), Some("草原"));
+        assert_eq!(p.json["levelEditor"]["extra"], 42);
+    }
 
     #[test]
     fn identifier_is_only_appended_to_a_distinct_display_name() {

@@ -2531,6 +2531,59 @@ fn source_ruler_hides_only_the_bottom_label_for_a_displayed_beneath_field() {
 }
 
 #[test]
+fn canvas_displays_chinese_world_level_field_and_enum_labels() {
+    let mut p = Project::new();
+    p.enable_multiworlds().unwrap();
+    let key = p.level_keys()[0];
+    p.add_enum_definition("Weather", &["RAIN"]).unwrap();
+    let uid = p
+        .add_field_definition(None, "Climate", "LocalEnum.Weather", false)
+        .unwrap();
+    p.update_field_definition(
+        uid,
+        &serde_json::json!({"editorDisplayMode":"NameAndValue","editorShowInWorld":true}),
+    )
+    .unwrap();
+    p.set_field_value(key, None, uid, serde_json::json!("RAIN"))
+        .unwrap();
+    p.json["worlds"][0]["levelEditor"]["displayName"] = "大世界".into();
+    p.level_mut(key).unwrap()["levelEditor"]["displayName"] = "山谷".into();
+    p.json["defs"]["levelFields"][0]["levelEditor"]["displayName"] = "气候".into();
+    p.json["defs"]["enums"][0]["values"][0]["levelEditor"]["displayName"] = "下雨".into();
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let hidden = HashSet::new();
+    let mut opts = options(&hidden, key);
+    opts.world = true;
+    opts.fields_table = true;
+    let mut assets = Assets::default();
+    let view = Viewport {
+        center: [128., 50.],
+        zoom: 1.,
+    };
+    let (_, output) = frame(&ctx, &p, &view, &opts, &mut assets);
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    for expected in ["大世界", "山谷", "气候", "下雨"] {
+        assert!(
+            labels.iter().any(|v| v.contains(expected)),
+            "{expected} missing in {labels:?}"
+        );
+    }
+    assert!(
+        !labels
+            .iter()
+            .any(|v| v.contains("RAIN") || v.contains("Climate"))
+    );
+}
+
+#[test]
 fn canvas_caption_keeps_its_size_and_backing_at_screen_edges() {
     let clip = Rect::from_min_size(Pos2::ZERO, egui::vec2(300., 200.));
     for dpi in [1., 2.] {

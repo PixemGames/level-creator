@@ -169,7 +169,7 @@ impl EditorApp {
                     .map(|d| {
                         (
                             d["uid"].as_i64().unwrap_or(-1),
-                            text(d, "identifier", "").to_owned(),
+                            definition_names::choice(d, "").into_owned(),
                             occupied && d["pxWid"] != width,
                         )
                     })

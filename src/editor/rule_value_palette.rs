@@ -154,9 +154,7 @@ impl EditorApp {
             StrokeKind::Inside,
         );
         self.rule_value_tile(ui, swatch.shrink(2.), value);
-        let label = value["identifier"]
-            .as_str()
-            .map_or_else(|| id.to_string(), str::to_owned);
+        let label = definition_names::choice(value, &id.to_string()).into_owned();
         let light = color.r() as f32 * 0.299 + color.g() as f32 * 0.587 + color.b() as f32 * 0.114;
         let foreground = if light >= 152. {
             Color32::BLACK
@@ -228,10 +226,12 @@ impl EditorApp {
                 let title = group.map_or_else(
                     || locale::tr(ui, "Ungrouped").to_owned(),
                     |g| {
-                        g["identifier"].as_str().map_or_else(
-                            || locale::format(ui, "Group {uid}", &[("uid", &uid.to_string())]),
-                            str::to_owned,
-                        )
+                        definition_names::display_name(g)
+                            .or_else(|| g["identifier"].as_str())
+                            .map_or_else(
+                                || locale::format(ui, "Group {uid}", &[("uid", &uid.to_string())]),
+                                str::to_owned,
+                            )
                     },
                 );
                 if group_heading(

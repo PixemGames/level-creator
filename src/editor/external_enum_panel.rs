@@ -205,7 +205,7 @@ impl EditorApp {
                                             ui.spacing_mut().item_spacing.x = 1.;
                                             let row = definition_sidebar::enum_definition_row(
                                                 ui,
-                                                text(def, "identifier", "Enum"),
+                                                &definition_names::Caption::entity(def, "Enum"),
                                                 selected,
                                             );
                                             if row.clicked() {
@@ -309,6 +309,15 @@ impl EditorApp {
                 source_controls::form_text_box(&mut name).text_color(GROUP_BAR),
             );
         });
+        if let Some(name) =
+            source_controls::form_row(ui, "Display name", "displayName", 110., |ui| {
+                definition_names::input(ui, uid, &def, ui.available_width())
+            })
+        {
+            self.edit("External enum appearance changed", |p| {
+                definition_names::set_display_name(p, "externalEnums", uid, &name)
+            });
+        }
         self.source_external_enum_values(ui, def);
     }
 }

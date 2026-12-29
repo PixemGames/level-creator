@@ -63,6 +63,12 @@ pub(super) fn show(
                         let base = a.base_tile_id;
                         let label =
                             locale::format(ui, "Base tile #{id}", &[("id", &base.to_string())]);
+                        let label = a
+                            .display_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map_or(label, |name| format!("{name} · #{base}"));
                         if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
                             continue;
                         }
@@ -171,7 +177,13 @@ fn row_contents(
             .x
     };
     let available = count_rect.left() - 4. - text_area.left();
-    let show_count = width(&compact) <= available;
+    // Keep distinguishing suffixes visible before spending room on frame count or tile ID.
+    let name = a
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let show_count = width(name.unwrap_or(&compact)) <= available;
     let name_rect = if show_count {
         ui.painter_at(text_area)
             .galley(count_rect.min, count_galley, ink);
@@ -182,7 +194,7 @@ fn row_contents(
     let visible = if width(label) <= name_rect.width() {
         label
     } else {
-        &compact
+        name.unwrap_or(&compact)
     };
     if source_controls::single_line_text(ui, name_rect, Align2::LEFT_CENTER, visible, font, ink)
         || visible != label

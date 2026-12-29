@@ -341,7 +341,10 @@ impl EditorApp {
                     .map(theme::color)
                     .unwrap_or(theme::ACCENT);
                 let label = definition
-                    .and_then(|entry| entry["identifier"].as_str())
+                    .and_then(|entry| {
+                        definition_names::display_name(entry)
+                            .or_else(|| entry["identifier"].as_str())
+                    })
                     .map_or_else(|| format!("#{value}"), str::to_owned);
                 paint_pick_grid(&painter, grid_rect, grid_scale, color, false);
                 let layer_name = definition_names::layer(project, layer);

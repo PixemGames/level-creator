@@ -49,6 +49,13 @@ pub(crate) fn clean_identifier(raw: &str) -> String {
     }
     out
 }
+// Reject non-ASCII source keys before conversion can collapse them into "_".
+fn source_id(raw: &str) -> Result<String> {
+    if !raw.is_ascii() {
+        crate::check_identifier(raw)?;
+    }
+    Ok(clean_identifier(raw))
+}
 fn rgb(raw: &str) -> String {
     format!(
         "#{}",
@@ -190,7 +197,7 @@ fn value_wrapper(kind: &str, value: &Value, depth: usize) -> Value {
 }
 fn field_def(p: &mut Project, e: &Value, value: &Value) -> Result<Value> {
     let id = uid(p);
-    let identifier = clean_identifier(s(value, "name"));
+    let identifier = source_id(s(value, "name"))?;
     let (internal, external) = match s(value, "definition") {
         "Integer" => (json!("F_Int"), "Int".into()),
         "Float" => (json!("F_Float"), "Float".into()),
@@ -202,7 +209,7 @@ fn field_def(p: &mut Project, e: &Value, value: &Value) -> Result<Value> {
         "Enum" => {
             let enum_uid = uid(p);
             let name = clean_identifier(&format!("{}_{}", s(e, "name"), s(value, "name")));
-            let vals:Vec<_>=arr(&value["choices"]).iter().map(|v|json!({"id":clean_identifier(v.as_str().unwrap_or("")),"tileRect":null,"color":null})).collect();
+            let vals=arr(&value["choices"]).iter().map(|v|Ok(json!({"id":source_id(v.as_str().unwrap_or(""))?,"tileRect":null,"color":null}))).collect::<Result<Vec<_>>>()?;
             p.json["defs"]["enums"].as_array_mut().unwrap().push(json!({"uid":enum_uid,"identifier":name,"externalRelPath":null,"externalFileChecksum":null,"iconTilesetUid":null,"values":vals}));
             (
                 json!(format!("F_Enum({enum_uid})")),
@@ -301,11 +308,11 @@ impl Project {
             } else {
                 (0, 0, 0, 0)
             };
-            p.json["defs"]["tilesets"].as_array_mut().unwrap().push(json!({"uid":id,"identifier":clean_identifier(s(ts,"label")),"relPath":rel_path,"embedAtlas":null,"pxWid":width,"pxHei":height,"tileGridSize":size,"spacing":spacing,"padding":padding,"__cWid":cols,"__cHei":rows,"tags":[],"enumTags":[],"customData":[],"savedSelections":[],"cachedPixelData":null,"tagsSourceEnumUid":null}));
+            p.json["defs"]["tilesets"].as_array_mut().unwrap().push(json!({"uid":id,"identifier":source_id(s(ts,"label"))?,"relPath":rel_path,"embedAtlas":null,"pxWid":width,"pxHei":height,"tileGridSize":size,"spacing":spacing,"padding":padding,"__cWid":cols,"__cHei":rows,"tags":[],"enumTags":[],"customData":[],"savedSelections":[],"cachedPixelData":null,"tagsSourceEnumUid":null}));
             tilesets.insert(s(ts, "label").to_owned(), id);
         }
         for e in arr(&source["entities"]) {
-            let name = clean_identifier(s(e, "name"));
+            let name = source_id(s(e, "name"))?;
             let width = n(&e["size"], "x").max(1);
             let height = n(&e["size"], "y").max(1);
             let id = p.add_entity_def(&name, width as i32, height as i32)?;
@@ -345,7 +352,7 @@ impl Project {
                 other => return Err(Error::Unsupported(format!("Ogmo layer type {other}"))),
             };
             let id = p.add_layer(
-                &clean_identifier(s(layer, "name")),
+                &source_id(s(layer, "name"))?,
                 kind,
                 grid(&layer["gridSize"], 16)? as i32,
             )?;
@@ -381,7 +388,7 @@ impl Project {
                         } else {
                             key.clone()
                         };
-                        let mut identifier = clean_identifier(&base);
+                        let mut identifier = source_id(&base)?;
                         let mut suffix = 2;
                         while !identifiers.insert(identifier.clone()) {
                             identifier = clean_identifier(&format!("{base}_{suffix}"));
@@ -445,9 +452,9 @@ impl Project {
             let level_uid = uid(&mut p);
             level["uid"] = json!(level_uid);
             level["iid"] = iid();
-            level["identifier"] = json!(clean_identifier(
+            level["identifier"] = json!(source_id(
                 file.file_stem().and_then(|s| s.to_str()).unwrap_or("Level")
-            ));
+            )?);
             level["useAutoIdentifier"] = json!(false);
             level["pxWid"] = input["width"].clone();
             level["pxHei"] = input["height"].clone();
@@ -593,7 +600,7 @@ impl Project {
                         let mut entities = Vec::new();
                         for e in arr(&data["entities"]) {
                             let name = s(e, "name");
-                            let identifier = clean_identifier(name);
+                            let identifier = source_id(name)?;
                             let Some(ed) = arr(&p.json["defs"]["entities"])
                                 .iter()
                                 .find(|d| d["identifier"] == identifier)
@@ -626,7 +633,9 @@ impl Project {
                                 } else if typ.starts_with("LocalEnum.") {
                                     value
                                         .as_str()
-                                        .map(|s| json!(clean_identifier(s)))
+                                        .map(source_id)
+                                        .transpose()?
+                                        .map(Value::String)
                                         .unwrap_or(Value::Null)
                                 } else if typ == "Array<Point>" {
                                     json!([])

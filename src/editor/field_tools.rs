@@ -22,10 +22,12 @@ pub(super) fn reference_card(
         .expect("level of a resolved entity");
     let entity = found.entity;
     let name = definition_names::entity(project, entity);
-    let level_name = text(level, "identifier", "");
+    let level_name = definition_names::label(level, "");
     let location = if target.world != source.world
         && let Some(world) = target.world
-        && let Some(name) = project.json["worlds"][world]["identifier"].as_str()
+        && let Some(name) = project.json["worlds"]
+            .get(world)
+            .map(|w| definition_names::label(w, "World"))
     {
         locale::format(
             ui,
@@ -75,9 +77,13 @@ pub(super) fn reference_card(
         }
         text_x += 22.;
     }
-    painter.text(
-        egui::pos2(text_x, rect.top() + 3.),
-        egui::Align2::LEFT_TOP,
+    super::panels::source_controls::single_line_text(
+        ui,
+        Rect::from_min_max(
+            egui::pos2(text_x, rect.top() + 3.),
+            egui::pos2(rect.right() - 4., rect.top() + 17.),
+        ),
+        egui::Align2::LEFT_CENTER,
         name,
         FontId::new(12., egui::FontFamily::Name("body-bold".into())),
         if highlighted {
@@ -710,7 +716,7 @@ impl FieldPick {
             entities
                 .iter()
                 .find(|def| uid.is_some() && def["uid"].as_i64() == uid)
-                .and_then(|def| def["identifier"].as_str())
+                .map(|def| definition_names::label(def, "Entity"))
         };
         let target = match definition.and_then(|def| def["allowedRefs"].as_str()) {
             Some("OnlySame") => {

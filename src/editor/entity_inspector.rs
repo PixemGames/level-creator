@@ -337,6 +337,30 @@ impl EditorApp {
             Stroke::new(1_f32, theme::LIGHT),
         );
         ui.add_space(2.);
+        ui.add_enabled_ui(!readonly, |ui| {
+            let label = locale::tr(ui, "Instance note");
+            ui.horizontal(|ui| {
+                ui.label(label);
+                if let Some(note) = definition_names::name_input(
+                    ui,
+                    iid,
+                    definition_names::display_name(&entity).unwrap_or_default(),
+                    "Optional note",
+                    ui.available_width(),
+                ) {
+                    let layer = self.layer;
+                    self.edit_level("Instance note changed", key, |p| {
+                        let instance = p
+                            .layer_mut(key, layer)
+                            .and_then(|l| l["entityInstances"].get_mut(index))
+                            .filter(|e| e["iid"] == iid)
+                            .ok_or_else(|| ldtk_core::Error::Invalid("Missing entity".into()))?;
+                        definition_names::set_name(instance, &note)
+                    });
+                }
+            });
+        });
+        ui.add_space(4.);
         let mut extra_open = self
             .settings
             .ui_state_int("extraEntityInfos", Some(&project_iid), 0)
@@ -715,7 +739,8 @@ mod tests {
         let left = rect(Color32::from_rgb(115, 127, 157), 120., None);
         let panel = f.state().rect;
         let header_height = strip.top() - panel.top();
-        assert_eq!(header_height, 38.); // 10 pt inset, 20 pt icon button, 8 pt separator area
+        assert!(label(&output, "Instance note").y < strip.top());
+        assert_eq!(header_height, 76.); // Original header plus note row and margins.
         assert_eq!(left.top() - strip.bottom(), 2.);
         assert_eq!(panel.bottom() - left.bottom(), 20.);
     }

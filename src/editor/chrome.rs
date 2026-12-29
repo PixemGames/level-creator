@@ -1670,7 +1670,7 @@ impl EditorApp {
                     ui.set_max_width(available.max(42.));
                     ui.horizontal_wrapped(|ui| {
                         for (index, world) in worlds.iter().enumerate() {
-                            let name = text(world, "identifier", "World");
+                            let name = definition_names::label(world, "World");
                             let active = self.active_world == Some(index);
                             let caption = panels::source_controls::single_line_galley(
                                 ui,
@@ -1706,8 +1706,13 @@ impl EditorApp {
                                 Stroke::new(1_f32, border),
                                 StrokeKind::Inside,
                             );
-                            if caption.elided || caption.text() != name {
-                                response.clone().detail_tooltip(name);
+                            if caption.elided
+                                || caption.text() != name
+                                || definition_names::display_name(world).is_some()
+                            {
+                                response
+                                    .clone()
+                                    .detail_tooltip(definition_names::choice(world, name).as_ref());
                             }
                             let pos = rect.center() - caption.size() * 0.5;
                             ui.painter_at(rect.shrink(1.))

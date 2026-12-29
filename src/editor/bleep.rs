@@ -205,7 +205,7 @@ fn entity_error(
         kind,
         layer_uid: layer["layerDefUid"].as_i64()?,
         iid: entity["iid"].as_str()?.into(),
-        name: def["identifier"].as_str()?.into(),
+        name: definition_names::entity(project, entity).into(),
     })
 }
 // The source's cached first error checks all layers, including hidden/offscreen ones.

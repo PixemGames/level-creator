@@ -121,6 +121,7 @@ enum Part {
     Color(Color32),
 }
 struct Row {
+    identifier: Option<String>,
     has_text: bool,
     label: String,
     parts: Vec<Part>,
@@ -154,7 +155,7 @@ fn display_value(value: &Value, fd: &Value) -> String {
         return format!(
             "{}{}",
             if value == true { "+" } else { "-" },
-            text(fd, "identifier", "")
+            crate::app::definition_names::label(fd, "")
         );
     }
     let raw = value
@@ -237,10 +238,7 @@ impl Scene<'_> {
                     .iter()
                     .find(|d| d["uid"] == target["defUid"])
                     .unwrap_or(&Value::Null);
-                let name = crate::app::definition_names::label(
-                    target_def,
-                    text(target, "__identifier", "Entity"),
-                );
+                let name = crate::app::definition_names::entity(self.project, target);
                 let wrong = match text(fd, "allowedRefs", "OnlySame") {
                     "OnlySame" => !owner["defUid"].is_null() && owner["defUid"] != target["defUid"],
                     "OnlySpecificEntity" => target["defUid"] != fd["allowedRefsEntityUid"],
@@ -293,16 +291,20 @@ impl Scene<'_> {
         let mut label = match mode {
             "NameAndValue" => format!(
                 "{}{}",
-                text(fd, "identifier", ""),
+                crate::app::definition_names::label(fd, ""),
                 if self.options.fields_table { "" } else { " =" }
             ),
-            "ArrayCountWithLabel" => format!("{}:", text(fd, "identifier", "")),
+            "ArrayCountWithLabel" => format!("{}:", crate::app::definition_names::label(fd, "")),
             _ => String::new(),
         };
         if error.is_some() && mode != "NameAndValue" {
-            label = format!("{}{}", text(fd, "identifier", ""), label);
+            label = format!("{}{}", crate::app::definition_names::label(fd, ""), label);
         }
         let kind = field_kind(fd);
+        let field_id = text(fd, "identifier", "");
+        let mut identifier = (crate::app::definition_names::label(fd, "") != field_id
+            && (!label.is_empty() || kind == "Bool"))
+            .then(|| field_id.to_owned());
         let mut parts = Vec::new();
         if mode.starts_with("ArrayCount") {
             parts.push(Part::Text(format!("{} value(s)", items.len())))
@@ -329,11 +331,20 @@ impl Scene<'_> {
                                 crate::app::definition_names::entity(self.project, entity),
                                 self.project
                                     .level_summary(key)
-                                    .map(|l| text(l, "identifier", "Level"))
+                                    .map(|l| crate::app::definition_names::label(l, "Level"))
                                     .unwrap_or("Level")
                             ),
                             None => "@(Lost reference!)".into(),
                         }
+                    } else if let Some(value) = enum_value(self.project, fd, item) {
+                        let id = item.as_str().unwrap_or_default();
+                        let name = crate::app::definition_names::value_label(value, id);
+                        if name != id {
+                            let hint = identifier.get_or_insert_with(|| field_id.to_owned());
+                            hint.push_str(if hint == field_id { " = " } else { ", " });
+                            hint.push_str(id);
+                        }
+                        name.to_owned()
                     } else {
                         display_value(item, fd)
                     };
@@ -368,6 +379,7 @@ impl Scene<'_> {
                     .iter()
                     .any(|p| matches!(p, Part::Text(s) if !s.is_empty()));
             Some(Row {
+                identifier,
                 label,
                 parts,
                 color,
@@ -543,6 +555,11 @@ impl Scene<'_> {
         for (row, (label_size, value_size)) in rows.iter().zip(sizes) {
             let content_height = label_size.y.max(value_size.y);
             let h = (content_height * row.scale * density).ceil() / density;
+            super::identifier_hint(
+                painter,
+                Rect::from_min_size(egui::pos2(min.x, y), vec2(size.x, h)),
+                row.identifier.as_deref(),
+            );
             // Flow centers its children in local font pixels before the
             // parent rounds the scaled row's occupied height.
             let center_y = |height: f32| {
@@ -719,12 +736,11 @@ impl Scene<'_> {
         text_painter.multiply_opacity(alpha);
         let mut name_height = 0.;
         if def["showName"] == true && rect.expand(60.).intersects(self.canvas) {
-            let name =
-                crate::app::definition_names::label(def, text(entity, "__identifier", "Entity"))
-                    .chars()
-                    .take(16)
-                    .collect::<String>();
-            name_height = super::caption(
+            let name = crate::app::definition_names::entity(self.project, entity)
+                .chars()
+                .take(16)
+                .collect::<String>();
+            let bounds = super::caption(
                 &text_painter,
                 &name,
                 self.smart_color_bright(entity, def, true),
@@ -732,6 +748,12 @@ impl Scene<'_> {
                 rect.center_top() - vec2(0., 2. * self.options.ui_scale),
                 1.,
                 false,
+            );
+            name_height = bounds.height();
+            super::identifier_hint(
+                &text_painter,
+                bounds,
+                def["identifier"].as_str().filter(|id| *id != name),
             );
         }
         let fields = values(&def["fieldDefs"]);
@@ -773,7 +795,7 @@ impl Scene<'_> {
                     && !value.contains('\n')
                     && value.chars().count() <= 24
                 {
-                    super::caption(
+                    let bounds = super::caption(
                         &text_painter,
                         value,
                         full_brightness(row.color),
@@ -782,6 +804,7 @@ impl Scene<'_> {
                         align,
                         false,
                     );
+                    super::identifier_hint(&text_painter, bounds, row.identifier.as_deref());
                     continue;
                 }
                 for row in &mut rows {

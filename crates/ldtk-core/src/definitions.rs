@@ -14,13 +14,7 @@ fn list<'a>(project: &'a Project, kind: &str) -> Result<&'a Vec<Value>> {
         .and_then(Value::as_array)
         .ok_or_else(|| invalid(&format!("defs.{kind} must be an array")))
 }
-fn valid_identifier(identifier: &str) -> bool {
-    !identifier.is_empty()
-        && identifier
-            .chars()
-            .enumerate()
-            .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
-}
+use crate::workflow::valid_identifier;
 fn check_identifier(project: &Project, kind: &str, identifier: &str) -> Result<()> {
     if !valid_identifier(identifier) {
         return Err(invalid(
@@ -920,7 +914,8 @@ impl Project {
             }
             let animations =
                 animation_geometry_changed(&old_def, fields, mode).then(|| p.tile_animations());
-            if let Some(name) = patch["identifier"].as_str() {
+            if let Some(id) = patch.get("identifier") {
+                let name = id.as_str().unwrap_or_default();
                 p.rename_definition("tilesets", uid, name)?;
             }
             let d = p.json["defs"]["tilesets"]
