@@ -240,15 +240,12 @@ fn wizard_value(ui: &mut egui::Ui, values: &[Value], value: &mut i64, outer: boo
     let (rect, button) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.), Sense::click());
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        0.,
-        if button.hovered() {
-            theme::ACCENT
-        } else {
-            fill
-        },
-    );
+    let fill = if button.hovered() {
+        theme::ACCENT
+    } else {
+        fill
+    };
+    painter.rect_filled(rect, 0., fill);
     let mut x = rect.left() + 8.;
     if let Some(color) = color {
         painter.rect_filled(
@@ -265,7 +262,7 @@ fn wizard_value(ui: &mut egui::Ui, values: &[Value], value: &mut i64, outer: boo
             StrokeKind::Inside,
         );
     }
-    let elided = source_controls::single_line_text(
+    let elided = definition_names::paint_choice(
         ui,
         rect.with_min_x(x).with_max_x(rect.right() - 8.),
         Align2::LEFT_CENTER,
@@ -276,9 +273,10 @@ fn wizard_value(ui: &mut egui::Ui, values: &[Value], value: &mut i64, outer: boo
         } else {
             Color32::WHITE
         },
+        fill,
     );
     if elided {
-        button.clone().detail_tooltip(&selected);
+        button.clone().choice_tooltip(&selected);
     }
     button.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, button.enabled(), &selected)
@@ -1004,6 +1002,35 @@ const FRAGMENT_ICONS: [(u16, u16); 47] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wizard_keeps_the_intgrid_number_with_the_name_and_preserves_identifier_case() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let values = [json!({
+            "value": 7, "identifier": "Lava_shore", "levelEditor": {"displayName": "熔岩岸"}
+        })];
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(320.);
+                wizard_value(ui, &values, &mut 7, false);
+            });
+        });
+        let label = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "#7    熔岩岸 ·\u{2009}Lava_shore" => {
+                    Some(&t.galley)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let sections = &label.job.sections;
+        assert_eq!(sections.len(), 2);
+        assert!(sections[0].format.font_id.size > sections[1].format.font_id.size);
+        assert_ne!(sections[0].format.color, sections[1].format.color);
+    }
 
     #[test]
     fn long_intgrid_names_stay_inside_the_wizard_and_remap_cells() {

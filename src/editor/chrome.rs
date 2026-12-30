@@ -382,7 +382,8 @@ pub(super) fn pointer_detail_tooltip(
     ctx: &egui::Context,
     pointer: egui::Pos2,
     heading: String,
-    details: &[String],
+    tags: &str,
+    data: &str,
 ) {
     let screen = ctx.content_rect();
     let frame = source_tooltip_frame();
@@ -393,9 +394,19 @@ pub(super) fn pointer_detail_tooltip(
         Color32::WHITE,
         tooltip_text_width(ctx, 0.),
     );
-    for line in details.iter().filter(|line| !line.is_empty()) {
+    if !tags.is_empty() {
+        definition_names::append_choice(
+            &mut job,
+            ctx,
+            &format!("\n{tags}"),
+            theme::TextRole::TooltipBody.font(),
+            theme::HELP_TEXT,
+            theme::DARK,
+        );
+    }
+    if !data.is_empty() {
         job.append(
-            &format!("\n{line}"),
+            &format!("\n{data}"),
             0.,
             egui::TextFormat::simple(theme::TextRole::TooltipBody.font(), theme::HELP_TEXT),
         );
@@ -431,6 +442,7 @@ pub(super) trait ActionTooltip {
     fn action_tooltip(self, text: impl AsRef<str>) -> Self;
     fn disabled_action_tooltip(self, text: impl AsRef<str>) -> Self;
     fn detail_tooltip(self, text: impl AsRef<str>) -> Self;
+    fn choice_tooltip(self, text: impl AsRef<str>) -> Self;
 }
 
 impl ActionTooltip for egui::Response {
@@ -449,22 +461,37 @@ impl ActionTooltip for egui::Response {
     }
 
     fn detail_tooltip(self, text: impl AsRef<str>) -> Self {
-        let text = text.as_ref();
-        if !text.is_empty() && self.enabled() && egui::Tooltip::should_show_tooltip(&self, false) {
-            source_tooltip_popup(&self, None).show(|ui| {
-                ui.set_max_width(tooltip_text_width(ui.ctx(), 0.));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(text)
-                            .font(theme::TextRole::TooltipBody.font())
-                            .color(theme::HELP_TEXT),
-                    )
-                    .wrap(),
-                );
-            });
-        }
-        self
+        detail_popup(self, text.as_ref(), false)
     }
+
+    fn choice_tooltip(self, text: impl AsRef<str>) -> Self {
+        detail_popup(self, text.as_ref(), true)
+    }
+}
+
+fn detail_popup(response: egui::Response, text: &str, choice: bool) -> egui::Response {
+    if !text.is_empty()
+        && response.enabled()
+        && egui::Tooltip::should_show_tooltip(&response, false)
+    {
+        source_tooltip_popup(&response, None).show(|ui| {
+            ui.set_max_width(tooltip_text_width(ui.ctx(), 0.));
+            let font = theme::TextRole::TooltipBody.font();
+            let label = if choice {
+                egui::Label::new(definition_names::choice_job(
+                    ui,
+                    text,
+                    font,
+                    theme::HELP_TEXT,
+                    theme::DARK,
+                ))
+            } else {
+                egui::Label::new(RichText::new(text).font(font).color(theme::HELP_TEXT))
+            };
+            ui.add(label.wrap());
+        });
+    }
+    response
 }
 
 fn show_source_tooltip(response: &egui::Response, text: &str, keys: &[&str], right: bool) {
@@ -1712,7 +1739,7 @@ impl EditorApp {
                             {
                                 response
                                     .clone()
-                                    .detail_tooltip(definition_names::choice(world, name).as_ref());
+                                    .choice_tooltip(definition_names::choice(world, name).as_ref());
                             }
                             let pos = rect.center() - caption.size() * 0.5;
                             ui.painter_at(rect.shrink(1.))
@@ -3908,10 +3935,13 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+                    egui::Shape::Text(t) if t.galley.text() == format!(" ·\u{2009}{name}") => {
+                        Some(t)
+                    }
                     _ => None,
                 })
                 .expect("inline identifier");
+            assert_eq!(id.galley.job.sections.len(), 1);
             let style = &id.galley.job.sections[0].format;
             assert!(style.font_id.size < caption.galley.job.sections[0].format.font_id.size);
             assert_eq!(style.color, Color32::from_gray(style.color.r()));
@@ -3926,7 +3956,7 @@ mod tests {
         app_frame(&mut app, &ctx, vec![]);
         let hovered = app_frame(&mut app, &ctx, vec![]);
         let full = match display {
-            Some(display) => format!("{display}  {name}\n{doc}"),
+            Some(display) => format!("{display} ·\u{2009}{name}\n{doc}"),
             None => format!("{name}\n{doc}"),
         };
         let hint = hovered
@@ -3940,6 +3970,10 @@ mod tests {
         assert!(!hint.elided);
         if display.is_some() {
             let parts = &hint.job.sections;
+            assert_eq!(
+                &hint.text()[parts[1].byte_range.clone()],
+                format!(" ·\u{2009}{name}")
+            );
             assert_ne!(parts[0].format.color, parts[1].format.color);
             assert_eq!(parts[2].format.color, theme::HELP_TEXT);
         }

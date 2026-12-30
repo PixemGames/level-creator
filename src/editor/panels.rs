@@ -1368,7 +1368,7 @@ impl EditorApp {
                             row_error,
                         );
                         if definition_names::display_name(&definition).is_some() {
-                            label.clone().detail_tooltip(
+                            label.clone().choice_tooltip(
                                 definition_names::choice(&definition, name).as_ref(),
                             );
                         }
@@ -1483,7 +1483,10 @@ impl EditorApp {
                     if ui
                         .selectable_label(
                             self.field_uid == Some(uid),
-                            definition_names::choice(field, "Field").as_ref(),
+                            definition_names::choice_text(
+                                ui,
+                                &definition_names::choice(field, "Field"),
+                            ),
                         )
                         .clicked()
                     {
@@ -1927,18 +1930,22 @@ impl EditorApp {
                         }
                     });
                 }
-                ui.label(format!(
-                    "{}: {}",
-                    definition_names::choice(d, "Enum"),
-                    d["values"]
-                        .as_array()
-                        .map(|a| a
-                            .iter()
-                            .map(|v| definition_names::value_label(v, ""))
-                            .collect::<Vec<_>>()
-                            .join(", "))
-                        .unwrap_or_default()
-                ));
+                let mut title =
+                    definition_names::choice_text(ui, &definition_names::choice(d, "Enum"));
+                let values = canvas::values(&d["values"])
+                    .iter()
+                    .map(|v| definition_names::value_label(v, ""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                title.append(
+                    &format!(": {values}"),
+                    0.,
+                    egui::TextFormat::simple(
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    ),
+                );
+                ui.label(title);
             }
         });
     }
@@ -2923,7 +2930,10 @@ impl EditorApp {
             ui.horizontal_wrapped(|ui| {
                 for (uid, name) in options {
                     if ui
-                        .selectable_label(self.definition_uid == Some(uid), name)
+                        .selectable_label(
+                            self.definition_uid == Some(uid),
+                            definition_names::choice_text(ui, &name),
+                        )
                         .clicked()
                     {
                         self.definition_uid = Some(uid);

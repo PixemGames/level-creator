@@ -344,7 +344,10 @@ impl EditorApp {
                 ui.separator();
                 for (key, name) in levels {
                     if ui
-                        .selectable_label(self.selected == Some(key), name)
+                        .selectable_label(
+                            self.selected == Some(key),
+                            definition_names::choice_text(ui, &name),
+                        )
                         .clicked()
                     {
                         self.navigate_level(key, true);

@@ -14,6 +14,16 @@ pub(in crate::app) fn single_line_text(
     color: Color32,
 ) -> bool {
     let galley = single_line_galley(ui, rect.width(), text, font, color);
+    paint_line(ui, rect, align, galley, color)
+}
+
+pub(in crate::app) fn paint_line(
+    ui: &egui::Ui,
+    rect: Rect,
+    align: Align2,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+) -> bool {
     let elided = galley.elided;
     let pos = align.align_size_within_rect(galley.size(), rect).min;
     ui.painter_at(rect).galley(pos, galley, color);
@@ -51,7 +61,7 @@ pub(in crate::app) fn truncated_label(
     let galley = truncated_galley(ui, ui.available_width(), text);
     let response = ui.add(egui::Label::new(galley.clone()).show_tooltip_when_elided(false));
     if galley.elided {
-        response.detail_tooltip(galley.text())
+        response.choice_tooltip(galley.text())
     } else {
         response
     }
@@ -562,17 +572,33 @@ impl ListGroup {
             settings.set_ui_state_int(key, None, i64::from(open));
         }
         // Tag identity is case sensitive. Match the spelling used by the palette and tag editor.
-        if single_line_text(
-            ui,
-            rect.with_min_x(rect.left() + 24.),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::new(font, egui::FontFamily::Name("panel-title".into())),
-            if hovered { Color32::BLACK } else { color },
-        ) {
-            response.detail_tooltip(title);
+        let rect = rect.with_min_x(rect.left() + 24.);
+        let font = FontId::new(font, egui::FontFamily::Name("panel-title".into()));
+        let ink = if hovered { Color32::BLACK } else { color };
+        let galley = if matches!(self, Self::Palette(_)) {
+            let fill = disclosure_fill(hovered, open);
+            truncated_galley(
+                ui,
+                rect.width(),
+                definition_names::choice_job(ui, title, font, ink, fill),
+            )
+        } else {
+            single_line_galley(ui, rect.width(), title, font, ink)
+        };
+        if paint_line(ui, rect, Align2::LEFT_CENTER, galley, ink) {
+            response.choice_tooltip(title);
         }
         (open, hovered)
+    }
+}
+
+fn disclosure_fill(hovered: bool, open: bool) -> Color32 {
+    if hovered {
+        theme::ACCENT
+    } else if open {
+        theme::GROUP_BAR
+    } else {
+        theme::LIGHT
     }
 }
 
@@ -590,17 +616,8 @@ pub(super) fn disclosure_bar(
     } else {
         egui::CursorIcon::Cell
     });
-    ui.painter().rect_filled(
-        rect,
-        0.,
-        if response.hovered() {
-            theme::ACCENT
-        } else if open {
-            theme::GROUP_BAR
-        } else {
-            theme::LIGHT
-        },
-    );
+    ui.painter()
+        .rect_filled(rect, 0., disclosure_fill(response.hovered(), open));
     disclosure_icon(open).paint_at(
         ui,
         Rect::from_center_size(
@@ -1805,13 +1822,19 @@ fn show_form_select(
     let anchor = ui.next_widget_position().y;
     let available = (anchor - screen.top()).max(screen.bottom() - anchor - height) - 2.;
     let popup_height = (row_count as f32 * ROW_HEIGHT).clamp(ROW_HEIGHT, available.max(ROW_HEIGHT));
+    let ink = ui
+        .visuals()
+        .override_text_color
+        .unwrap_or(Color32::PLACEHOLDER);
+    let title =
+        |ui: &egui::Ui| definition_names::choice_job(ui, name, font.clone(), ink, theme::LIGHT);
     let menu = form_combo(salt)
         .width(field_width)
         .height(popup_height)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .truncate()
         .icon(|ui, rect, visuals, _| select_chevron(ui, rect.center(), visuals.text_color()))
-        .selected_text(RichText::new(name).font(font.clone()))
+        .selected_text(title(ui))
         .show_ui(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             if !highlighted.is_some_and(|i| rows.enabled(i)) {
@@ -1846,14 +1869,8 @@ fn show_form_select(
             let first = (((clip.top() - start.y) / ROW_HEIGHT).floor() as usize).min(row_count);
             let last = (((clip.bottom() - start.y) / ROW_HEIGHT).ceil() as usize).min(row_count);
             let mut width = ui.available_width();
-            let mut caption = |text: &str, left: f32, font: FontId| {
-                let galley = single_line_galley(
-                    ui,
-                    max_menu_width - left - 9.,
-                    text,
-                    font,
-                    Color32::PLACEHOLDER,
-                );
+            let mut caption = |text: egui::WidgetText, left: f32| {
+                let galley = truncated_galley(ui, max_menu_width - left - 9., text);
                 width = width.max(left + galley.size().x + 9.);
                 galley
             };
@@ -1865,18 +1882,24 @@ fn show_form_select(
                         && heading.row == row
                     {
                         group += 1;
-                        return (
-                            None,
-                            11.,
-                            caption(heading.title, 11., theme::TextRole::OptionTitle.font()),
-                        );
+                        let title =
+                            RichText::new(heading.title).font(theme::TextRole::OptionTitle.font());
+                        return (None, 11., caption(title.into(), 11.));
                     }
                     let indent = if group == 0 { 9. } else { 30. };
-                    (
-                        Some(index),
-                        indent,
-                        caption(&(rows.label)(index), indent, font.clone()),
-                    )
+                    let fill = if Some(index) == highlighted {
+                        FORM_OPTION_HIGHLIGHT
+                    } else {
+                        theme::LIGHT
+                    };
+                    let job = definition_names::choice_job(
+                        ui,
+                        &(rows.label)(index),
+                        font.clone(),
+                        Color32::PLACEHOLDER,
+                        fill,
+                    );
+                    (Some(index), indent, caption(job.into(), indent))
                 })
                 .collect();
             // A scrolled popup must not change width as differently sized rows appear.
@@ -1917,7 +1940,7 @@ fn show_form_select(
                     selected = index;
                     ui.close();
                 } else if label.elided {
-                    response.detail_tooltip(label.text());
+                    response.choice_tooltip(label.text());
                 }
                 let color = if index.is_none() || active {
                     Color32::WHITE
@@ -1958,19 +1981,17 @@ fn show_form_select(
             - 2. * spacing.button_padding.x
             - spacing.icon_width
             - spacing.icon_spacing;
-        let title = ui
-            .painter()
-            .layout_no_wrap(name.to_owned(), font, Color32::PLACEHOLDER);
+        let title = ui.painter().layout_job(title(ui));
         let clipped = title.size().x > text_width;
         if let FormSelectAppearance::Guided(help) = appearance {
             let help = locale::tr(ui, help);
             if clipped {
-                menu.response.detail_tooltip(format!("{name}\n{help}"));
+                menu.response.choice_tooltip(format!("{name}\n{help}"));
             } else {
                 menu.response.action_tooltip(help);
             }
         } else if clipped {
-            menu.response.detail_tooltip(name);
+            menu.response.choice_tooltip(name);
         }
     }
     ui.set_style(previous_style);
@@ -2201,13 +2222,14 @@ pub(in crate::app) fn paint_select_button(
         .with_max_x(rect.right() - 18.);
     let color = ui.visuals().text_color();
     let caption = |text| {
-        single_line_galley(
+        let job = definition_names::choice_job(
             ui,
-            text_rect.width(),
             text,
             theme::TextRole::FormValue.font(),
             color,
-        )
+            theme::LIGHT,
+        );
+        truncated_galley(ui, text_rect.width(), job)
     };
     let mut galley = caption(title);
     if galley.elided {
@@ -2215,13 +2237,10 @@ pub(in crate::app) fn paint_select_button(
             galley = caption(short);
         }
         if !open && !response.clicked() {
-            response.clone().detail_tooltip(title);
+            response.clone().choice_tooltip(title);
         }
     }
-    let pos = Align2::LEFT_CENTER
-        .align_size_within_rect(galley.size(), text_rect)
-        .min;
-    ui.painter_at(text_rect).galley(pos, galley, color);
+    paint_line(ui, text_rect, Align2::LEFT_CENTER, galley, color);
     let arrow = rect.right_center() - egui::vec2(8., 0.);
     select_chevron(ui, arrow, color);
 }
@@ -2342,12 +2361,15 @@ pub(super) fn select_popup_contents<T>(
         } else {
             (FontId::proportional(14.667), theme::ACCENT, Color32::BLACK)
         };
+        let caption = |ui: &egui::Ui, label: &str, color, fill| {
+            definition_names::choice_job(ui, label, font.clone(), color, fill)
+        };
         let width = options
             .iter()
             .map(&row)
-            .map(|(label, _, _)| {
+            .map(|(label, color, _)| {
                 ui.painter()
-                    .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE)
+                    .layout_job(caption(ui, label, color, theme::LIGHT))
                     .size()
                     .x
                     + 16.
@@ -2469,19 +2491,18 @@ pub(super) fn select_popup_contents<T>(
                         cursor = index;
                     }
                     let highlighted = index == cursor;
-                    if highlighted {
+                    let (color, fill) = if highlighted {
                         ui.painter().rect_filled(rect, 0., highlight);
-                    }
-                    let elided = single_line_text(
-                        ui,
-                        rect.shrink2(egui::vec2(8., 0.)),
-                        Align2::LEFT_CENTER,
-                        label,
-                        font.clone(),
-                        if highlighted { ink } else { color },
-                    );
+                        (ink, highlight)
+                    } else {
+                        (color, theme::LIGHT)
+                    };
+                    let rect = rect.shrink2(egui::vec2(8., 0.));
+                    let galley =
+                        truncated_galley(ui, rect.width(), caption(ui, label, color, fill));
+                    let elided = paint_line(ui, rect, Align2::LEFT_CENTER, galley, color);
                     if let Some(text) = detail.or(elided.then_some(label)) {
-                        option.clone().detail_tooltip(text);
+                        option.clone().choice_tooltip(text);
                     }
                     if option.clicked() {
                         choice = Some((index, false));
@@ -2781,7 +2802,12 @@ pub(in crate::app) fn literal_checkbox(
 ) -> egui::Response {
     let size = Vec2::splat(CHECKBOX_WIDTH);
     let icon = egui::Id::new("check-box");
-    let layout = egui::AtomLayout::new((egui::Atom::custom(icon, size), label))
+    let caption = if label.contains(definition_names::ID_SEPARATOR) {
+        definition_names::choice_text(ui, label).into()
+    } else {
+        egui::WidgetText::from(label)
+    };
+    let layout = egui::AtomLayout::new((egui::Atom::custom(icon, size), caption))
         .sense(Sense::click())
         .min_size(Vec2::splat(ui.spacing().interact_size.y))
         .fallback_text_color(ui.visuals().strong_text_color())
@@ -2841,10 +2867,16 @@ mod tests {
             {"uid":2, "identifier":"West", "levelEditor":{"displayName":"矿井"}},
             {"uid":3, "identifier":"Sky", "levelEditor":{"displayName":"  "}}
         ]);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        theme::configure(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let choices = grouped_tileset_choices(ui, tilesets.as_array().unwrap());
-                for (id, expected) in [(1, "矿井 (East)"), (2, "矿井 (West)"), (3, "Sky")] {
+                let tilesets = tilesets.as_array().unwrap();
+                let choices = grouped_tileset_choices(ui, tilesets);
+                for (id, expected) in [
+                    (1, "矿井 ·\u{2009}East"),
+                    (2, "矿井 ·\u{2009}West"),
+                    (3, "Sky"),
+                ] {
                     assert!(choices.iter().any(|(choice, (label, _))| *choice
                         == TilesetChoice::Existing(id)
                         && label == expected));
@@ -2854,8 +2886,23 @@ mod tests {
                         .iter()
                         .any(|(choice, _)| *choice == TilesetChoice::EmbeddedIcons)
                 );
+                tileset_picker(ui, 210., tilesets, Some(1), "Choose tileset", false);
             });
         });
+        let caption = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "矿井 ·\u{2009}East" => {
+                    Some(&t.galley.job)
+                }
+                _ => None,
+            })
+            .expect("selected tileset");
+        let name = &caption.sections[0].format;
+        let id = &caption.sections.last().unwrap().format;
+        assert!(id.font_id.size < name.font_id.size);
+        assert_ne!(id.color, name.color);
     }
 
     #[test]

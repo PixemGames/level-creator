@@ -130,10 +130,13 @@ impl EditorApp {
             title,
             480.,
             |ui| {
-                ui.label(
-                    RichText::new(definition_names::choice(def, ""))
-                        .font(theme::TextRole::StrongBody.font()),
-                );
+                ui.label(definition_names::choice_job(
+                    ui,
+                    &definition_names::choice(def, ""),
+                    theme::TextRole::StrongBody.font(),
+                    ui.visuals().text_color(),
+                    theme::MEDIUM,
+                ));
                 match &mut dialog {
                     LayerDialog::Assign { options, .. } => options.show(ui, true),
                     LayerDialog::Recut { options, .. } => options.show(ui, false),

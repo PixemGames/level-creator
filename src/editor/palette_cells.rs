@@ -149,7 +149,7 @@ impl Cell {
         {
             self.response
                 .clone()
-                .detail_tooltip(definition_names::choice(value, name).as_ref());
+                .choice_tooltip(definition_names::choice(value, name).as_ref());
         }
     }
 }

@@ -1653,6 +1653,81 @@ mod tests {
         );
     }
     #[test]
+    fn enum_picker_styles_the_identifier_and_commits_only_its_value() {
+        let mut project = Project::new();
+        project.json["defs"]["enums"] = json!([{
+            "uid":1, "identifier":"MapId", "values":[
+                {"id":"main_world", "levelEditor":{"displayName":"主世界"}},
+                {"id":"test_rooms", "levelEditor":{"displayName":"体验区（层 4）"}},
+                {"id":"preview"}
+            ]
+        }]);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let draw = |events| {
+            let mut picked = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        picked = enum_picker::show(
+                            ui,
+                            &project,
+                            &project.json["defs"]["enums"][0],
+                            &json!({"canBeNull":false}),
+                            &json!("main_world"),
+                            false,
+                        );
+                    });
+                },
+            );
+            (output, picked)
+        };
+        let caption = |output: &egui::FullOutput, title: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == title => Some(t.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {title}"))
+        };
+        let button = caption(&draw(vec![]).0, "主世界 ·\u{2009}main_world");
+        let pos = button.pos + button.galley.size() * 0.5;
+        draw(vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+        draw(vec![click(pos, false)]);
+        let menu = draw(vec![]).0;
+        let title = "体验区（层 4） ·\u{2009}test_rooms";
+        let row = caption(&menu, title);
+        assert_eq!(caption(&menu, "preview").galley.job.sections.len(), 1);
+        let filtered = draw(vec![egui::Event::Text("体验".into())]).0;
+        let focused = caption(&filtered, title);
+        for (text, suffix) in [
+            (&button, " ·\u{2009}main_world"),
+            (&row, " ·\u{2009}test_rooms"),
+            (&focused, " ·\u{2009}test_rooms"),
+        ] {
+            let job = &text.galley.job;
+            let [name, id] = job.sections.as_slice() else {
+                panic!("expected two styles")
+            };
+            assert_eq!(&job.text[id.byte_range.clone()], suffix);
+            assert!(name.format.font_id.size > id.format.font_id.size);
+            assert_eq!(id.format.color, Color32::from_gray(id.format.color.r()));
+            assert_ne!(name.format.color, id.format.color);
+        }
+        assert_ne!(
+            row.galley.job.sections[1].format.color,
+            focused.galley.job.sections[1].format.color
+        );
+        draw(vec![egui::Event::Text("rooms".into())]);
+        assert_eq!(draw(vec![key(Key::Enter)]).1, Some(json!("test_rooms")));
+    }
+    #[test]
     fn enum_picker_uses_the_linked_enum_after_its_old_name_is_reused() {
         let mut project = Project::new();
         project.json["identifierStyle"] = json!("Capitalize");

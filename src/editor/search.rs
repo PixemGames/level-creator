@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::chrome::ActionTooltip as _;
-use std::{cell::OnceCell, collections::HashMap};
+use std::{cell::OnceCell, collections::HashMap, ops::Range};
 
 #[derive(Clone)]
 pub(super) enum Destination {
@@ -82,9 +82,64 @@ impl Category {
 struct Entry {
     category: Category,
     title: String,
+    identifiers: Box<[Range<usize>]>,
     context: String,
     keywords: String,
     destination: Destination,
+}
+
+// Results mix generated captions with free-form notes and quoted field values.
+// Track the actual identifier spans while joining them, without parsing user text.
+#[derive(Default)]
+struct SearchTitle {
+    text: String,
+    identifiers: Vec<Range<usize>>,
+}
+
+impl From<&str> for SearchTitle {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            ..Default::default()
+        }
+    }
+}
+
+impl SearchTitle {
+    fn choice(def: &Value, fallback: &str) -> Self {
+        let text = definition_names::choice(def, fallback).into_owned();
+        let mut identifiers = Vec::new();
+        if let Some(name) = definition_names::display_name(def)
+            && text
+                .strip_prefix(name)
+                .is_some_and(|tail| tail.starts_with(definition_names::ID_SEPARATOR))
+        {
+            identifiers.push(name.len()..text.len());
+        }
+        Self { text, identifiers }
+    }
+
+    fn with_fields(name: &str, fields: &[Self]) -> Self {
+        let size = fields
+            .iter()
+            .map(|value| value.text.len() + 1)
+            .sum::<usize>();
+        let mut text = String::with_capacity(name.len() + size);
+        let mut identifiers = Vec::new();
+        text.push_str(name);
+        for field in fields {
+            text.push('.');
+            let offset = text.len();
+            text.push_str(&field.text);
+            identifiers.extend(
+                field
+                    .identifiers
+                    .iter()
+                    .map(|id| id.start + offset..id.end + offset),
+            );
+        }
+        Self { text, identifiers }
+    }
 }
 
 fn push_keywords(result: &mut String, raw: &str) {
@@ -173,8 +228,8 @@ impl<'a> SearchValues<'a> {
     }
 }
 
-fn field_display(lookup: &SearchValues<'_>, kind: &str, value: &Value, def: &Value) -> String {
-    match kind {
+fn field_display(lookup: &SearchValues<'_>, kind: &str, value: &Value, def: &Value) -> SearchTitle {
+    let text = match kind {
         "String" | "Text" | "Multilines" | "FilePath" => {
             let decoded = ldtk_core::ldtk_string::unescape(value.as_str().unwrap_or(""));
             // The browser collapses whitespace when displaying field values.
@@ -222,15 +277,19 @@ fn field_display(lookup: &SearchValues<'_>, kind: &str, value: &Value, def: &Val
             found.unwrap_or_else(|| "@(Lost reference!)".into())
         }
         _ if kind.starts_with("LocalEnum.") || kind.starts_with("ExternEnum.") => {
-            lookup.enums.resolve(def, value).map_or_else(
-                || value.as_str().unwrap_or_default().to_owned(),
-                |(_, v)| definition_names::choice(v, "").into_owned(),
-            )
+            if let Some((_, v)) = lookup.enums.resolve(def, value) {
+                return SearchTitle::choice(v, "");
+            }
+            value.as_str().unwrap_or_default().to_owned()
         }
         _ => value
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| value.to_string()),
+    };
+    SearchTitle {
+        text,
+        ..Default::default()
     }
 }
 
@@ -250,7 +309,7 @@ fn searchable_values<'a>(
     lookup: &'a SearchValues<'_>,
     fields: &'a Value,
     definitions: &'a HashMap<i64, &Value>,
-) -> impl Iterator<Item = String> + 'a {
+) -> impl Iterator<Item = SearchTitle> + 'a {
     let fields = if definitions.is_empty() {
         &[]
     } else {
@@ -284,7 +343,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
     let mut entries = Vec::new();
     let lookup = SearchValues::new(project);
     let mut add =
-        |category: Category, title: String, context: &str, terms: &[&str], destination| {
+        |category: Category, title: SearchTitle, context: &str, terms: &[&str], destination| {
             let kind = category.keywords();
             let bytes = terms.iter().map(|term| term.len() + 1).sum::<usize>();
             let mut keys = String::with_capacity(bytes + kind.len());
@@ -299,7 +358,8 @@ fn search_index(project: &Project) -> Vec<Entry> {
             keys.push_str(kind);
             entries.push(Entry {
                 category,
-                title,
+                title: title.text,
+                identifiers: title.identifiers.into_boxed_slice(),
                 context: context.into(),
                 keywords: keys,
                 destination,
@@ -347,7 +407,7 @@ fn search_index(project: &Project) -> Vec<Entry> {
                         if !title.is_empty() {
                             add(
                                 Category::Definition,
-                                definition_names::choice(item, id).into_owned(),
+                                SearchTitle::choice(item, id),
                                 display.unwrap_or(name),
                                 &[title, id],
                                 Destination::Definition(panel, uid),
@@ -430,9 +490,9 @@ fn search_index(project: &Project) -> Vec<Entry> {
             for display in searchable_values(&lookup, &level["fieldInstances"], &level_fields) {
                 add(
                     Category::LevelField,
-                    format!("{level_name}.{display}"),
+                    SearchTitle::with_fields(level_name, std::slice::from_ref(&display)),
                     level_name,
-                    &[&display],
+                    &[&display.text],
                     Destination::LevelField(key),
                 );
             }
@@ -475,19 +535,9 @@ fn search_index(project: &Project) -> Vec<Entry> {
                         fields,
                     ));
                 }
-                let size = display_values
-                    .iter()
-                    .map(|value| value.len() + 1)
-                    .sum::<usize>();
-                let mut title = String::with_capacity(name.len() + size);
-                title.push_str(name);
-                for display in &display_values {
-                    title.push('.');
-                    title.push_str(display);
-                }
                 add(
                     Category::Entity(uid),
-                    title,
+                    SearchTitle::with_fields(name, &display_values),
                     level_name,
                     &[name, type_name, identifier, iid],
                     Destination::Entity(iid.into()),
@@ -495,9 +545,9 @@ fn search_index(project: &Project) -> Vec<Entry> {
                 for display in display_values.drain(..) {
                     add(
                         Category::EntityField,
-                        format!("{name}.{display}"),
+                        SearchTitle::with_fields(name, std::slice::from_ref(&display)),
                         name,
-                        &[&display],
+                        &[&display.text],
                         Destination::Entity(iid.into()),
                     );
                 }
@@ -650,13 +700,14 @@ pub(super) fn related_entities(
         }
         for value in searchable_values(&lookup, &e["fieldInstances"], &definitions) {
             terms.push(' ');
-            terms.push_str(&value);
+            terms.push_str(&value.text);
         }
         entries.push(Entry {
             category: Category::Entity(e["defUid"].as_i64()),
             keywords: keywords(&terms),
             context: context.clone(),
             title: label,
+            identifiers: Box::default(),
             destination: Destination::Entity(iid.into()),
         });
     }
@@ -717,7 +768,7 @@ impl SearchIndex {
         let normalized = keywords(query);
         let mut results = matching(&self.entries, &normalized, self.scope.is_some());
         for (entry, result) in results.by_ref().take(limit) {
-            let (title, _) = result_labels(ui, result, width);
+            let (title, _) = result_labels(ui, result, width, theme::DARK);
             let height = ROW_HEIGHT.max(title.size().y + 6.);
             self.rows.push(SearchRow { entry, top, height });
             top += height;
@@ -736,6 +787,7 @@ fn result_labels(
     ui: &egui::Ui,
     entry: &Entry,
     width: f32,
+    fill: Color32,
 ) -> (Arc<egui::Galley>, Arc<egui::Galley>) {
     let context = match entry.destination {
         Destination::Definition(..) | Destination::Field(..) if entry.context.is_empty() => {
@@ -757,20 +809,31 @@ fn result_labels(
             egui::TextStyle::Small,
         );
     let title = match entry.destination {
-        Destination::World(None) if entry.title == "World" => locale::tr(ui, "World").to_owned(),
-        Destination::Level(_) => locale::format(ui, "Level {name}", &[("name", &entry.title)]),
-        Destination::Layer(..) => locale::format(ui, "Layer {name}", &[("name", &entry.title)]),
-        _ => entry.title.clone(),
+        Destination::World(None) if entry.title == "World" => locale::tr(ui, "World"),
+        Destination::Level(_) => &locale::format(ui, "Level {name}", &[("name", &entry.title)]),
+        Destination::Layer(..) => &locale::format(ui, "Layer {name}", &[("name", &entry.title)]),
+        _ => &entry.title,
     };
-    let mut job = egui::text::LayoutJob::single_section(
-        title,
-        egui::TextFormat {
-            font_id: theme::TextRole::FormValue.font(),
-            color: Color32::PLACEHOLDER,
-            line_height: Some(15.),
-            ..Default::default()
-        },
-    );
+    let primary = egui::TextFormat {
+        font_id: theme::TextRole::FormValue.font(),
+        color: Color32::PLACEHOLDER,
+        line_height: Some(15.),
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut start = 0;
+    for id in &entry.identifiers {
+        job.append(&title[start..id.start], 0., primary.clone());
+        job.append(
+            &title[id.clone()],
+            0.,
+            definition_names::identifier_format(ui.ctx(), &primary, fill),
+        );
+        start = id.end;
+    }
+    if start < title.len() {
+        job.append(&title[start..], 0., primary);
+    }
     let available_width = (labels_width - context.size().x).max(1.);
     job.wrap.max_width = available_width;
     let mut layout = ui.painter().layout_job(job);
@@ -870,7 +933,7 @@ fn result_row(
         Color32::from_white_alpha(204),
     );
 
-    let (title, context) = result_labels(ui, entry, width);
+    let (title, context) = result_labels(ui, entry, width, fill);
     let right = rect.right() - 16.;
     let context_left = right - context.size().x;
     let response = if context.elided {
@@ -1284,7 +1347,7 @@ mod tests {
             );
             let quoted = format!("\"{}\"", ldtk_core::ldtk_string::unescape(input));
             assert_eq!(
-                label,
+                label.text,
                 quoted
                     .split_ascii_whitespace()
                     .collect::<Vec<_>>()
@@ -1394,7 +1457,7 @@ mod tests {
                 results
                     .iter()
                     .filter(|e| e.title
-                        == "Actor.居民255 (Npc_255).居民128 (Npc_128).居民0 (Npc_0).Missing")
+                        == "Actor.居民255 ·\u{2009}Npc_255.居民128 ·\u{2009}Npc_128.居民0 ·\u{2009}Npc_0.Missing")
                     .count(),
                 count
             );
@@ -1762,6 +1825,50 @@ mod tests {
     }
 
     #[test]
+    fn mixed_result_styles_only_generated_identifiers() {
+        let mut project = Project::new();
+        project.json["defs"]["enums"] = json!([{
+            "uid":1, "identifier":"Weather",
+            "values":[{"id":"RAIN", "levelEditor":{"displayName":"下雨"}}]
+        }]);
+        project.json["defs"]["entities"] = json!([{
+            "uid":2, "identifier":"Actor",
+            "fieldDefs":[{"uid":3, "searchable":true, "type":"F_Enum(1)", "__type":"LocalEnum.Weather"},
+                         {"uid":4, "searchable":true}]
+        }]);
+        project.json["levels"][0]["layerInstances"] = json!([{"entityInstances":[{
+            "defUid":2, "iid":"test", "__identifier":"Actor",
+            "fieldInstances":[{"defUid":3,"__type":"LocalEnum.Weather","__value":"RAIN"},
+                              {"defUid":4,"__type":"String","__value":"备注 ·\u{2009}TEXT"}]
+        }]}]);
+        let entries = search_index(&project);
+        let result = entries
+            .iter()
+            .find(|e| matches!(e.category, Category::Entity(_)))
+            .unwrap();
+        assert_eq!(
+            result.title,
+            "Actor.下雨 ·\u{2009}RAIN.\"备注 ·\u{2009}TEXT\""
+        );
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (title, _) = result_labels(ui, result, 512., theme::DARK);
+                let sections = &title.job.sections;
+                assert_eq!(sections.len(), 3);
+                assert_eq!(
+                    &title.text()[sections[1].byte_range.clone()],
+                    " ·\u{2009}RAIN"
+                );
+                assert_eq!(sections[0].format, sections[2].format);
+                assert!(sections[1].format.font_id.size < sections[0].format.font_id.size);
+                assert_ne!(sections[1].format.color, sections[0].format.color);
+            });
+        });
+    }
+
+    #[test]
     fn layer_names_match_both_spellings_and_keep_distinct_destinations() {
         let mut project = Project::new();
         let a = project.add_layer("Trees", "Tiles", 16).unwrap();
@@ -1898,7 +2005,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut count = 0;
                 for (_, entry) in matching(&entries, "远山", false) {
-                    let (title, context) = result_labels(ui, entry, 512.);
+                    let (title, context) = result_labels(ui, entry, 512., theme::DARK);
                     match entry.destination {
                         Destination::World(None) => assert_eq!(title.text(), "远山"),
                         Destination::Level(_) => assert_eq!(context.text(), "远山"),
@@ -1918,13 +2025,14 @@ mod tests {
         let entry = Entry {
             category: Category::Entity(None),
             title: "Player".into(),
+            identifiers: Box::default(),
             context: "VeryLongLevelIdentifier".repeat(10),
             keywords: "player".into(),
             destination: Destination::Entity("instance".into()),
         };
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let (title, context) = result_labels(ui, &entry, 300.);
+                let (title, context) = result_labels(ui, &entry, 300., theme::DARK);
                 assert!(context.elided);
                 assert!(title.size().x + context.size().x <= 300. - 114.);
                 assert_eq!(title.rows.len(), 1);

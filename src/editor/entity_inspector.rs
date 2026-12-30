@@ -794,7 +794,7 @@ mod tests {
                 .unwrap()
         };
         let name = text("角色");
-        let id = text("Actor");
+        let id = text(" ·\u{2009}Actor");
         let icon = icon_rect(&output, &f.ctx, "/edit.svg");
         let primary = &name.galley.job.sections[0].format;
         let secondary = &id.galley.job.sections[0].format;

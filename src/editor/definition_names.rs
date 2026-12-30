@@ -20,15 +20,163 @@ pub(crate) fn label<'a>(def: &'a Value, fallback: &'a str) -> &'a str {
         .unwrap_or(fallback)
 }
 
-// Keep destinations unambiguous even when two definitions have the same display name.
-pub(super) fn choice<'a>(def: &'a Value, fallback: &'a str) -> std::borrow::Cow<'a, str> {
-    let id = def["identifier"]
+// The thin space keeps the dot close to the ID and distinguishes it from ordinary " · " in labels.
+pub(super) const ID_SEPARATOR: &str = " ·\u{2009}";
+
+fn identifier(def: &Value) -> Option<&str> {
+    def["identifier"]
         .as_str()
         .or_else(|| def["id"].as_str())
-        .unwrap_or(fallback);
-    match display_name(def) {
-        Some(name) if name != id => format!("{name} ({id})").into(),
-        _ => id.into(),
+        .filter(|id| !id.is_empty())
+}
+
+fn names<'a>(def: &'a Value, fallback: &'a str) -> (&'a str, Option<&'a str>) {
+    let id = identifier(def);
+    let name = display_name(def).or(id).unwrap_or(fallback);
+    (name, id.filter(|id| *id != name))
+}
+
+pub(super) fn choice<'a>(def: &'a Value, fallback: &'a str) -> std::borrow::Cow<'a, str> {
+    let (name, id) = names(def, fallback);
+    match id {
+        Some(id) => format!("{name}{ID_SEPARATOR}{id}").into(),
+        None => name.into(),
+    }
+}
+
+// IntGrid values and rules can have a number and a note but no identifier.
+pub(super) fn numbered_choice(def: &Value, number: &str) -> String {
+    if identifier(def).is_none()
+        && let Some(name) = display_name(def)
+        && name != number
+    {
+        return format!("{name} · #{number}");
+    }
+    choice(def, number).into_owned()
+}
+
+pub(super) fn uppercase_choice(def: &Value, fallback: &str) -> String {
+    let (name, id) = names(def, fallback);
+    if id.is_none() && identifier(def).is_some() {
+        return name.to_owned();
+    }
+    let mut label = name.to_uppercase();
+    if let Some(id) = id {
+        label.push_str(ID_SEPARATOR);
+        label.push_str(id);
+    }
+    label
+}
+
+pub(super) fn identifier_format(
+    ctx: &egui::Context,
+    primary: &egui::TextFormat,
+    fill: Color32,
+) -> egui::TextFormat {
+    let mut font = egui::TextStyle::Small.resolve(&ctx.style());
+    font.size = font.size.min((primary.font_id.size - 1.).max(10.));
+    let gray = match fill.intensity() {
+        x if x >= 0.56 => 52,
+        x if x >= 0.35 => 222,
+        _ => 195,
+    };
+    let color = Color32::from_gray(gray);
+    egui::TextFormat {
+        font_id: font,
+        color: if primary.color == Color32::PLACEHOLDER {
+            color
+        } else {
+            color.gamma_multiply(f32::from(primary.color.a()) / 255.)
+        },
+        ..primary.clone()
+    }
+}
+
+pub(super) fn choice_text(ui: &egui::Ui, label: &str) -> egui::text::LayoutJob {
+    choice_job(
+        ui,
+        label,
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().text_color(),
+        theme::MEDIUM,
+    )
+}
+
+pub(super) fn paint_choice(
+    ui: &egui::Ui,
+    rect: Rect,
+    align: Align2,
+    label: &str,
+    font: FontId,
+    ink: Color32,
+    fill: Color32,
+) -> bool {
+    let job = choice_job(ui, label, font, ink, fill);
+    let galley = source_controls::truncated_galley(ui, rect.width(), job);
+    source_controls::paint_line(ui, rect, align, galley, ink)
+}
+
+pub(super) fn choice_job(
+    ui: &egui::Ui,
+    label: &str,
+    font: FontId,
+    ink: Color32,
+    fill: Color32,
+) -> egui::text::LayoutJob {
+    choice_job_ctx(ui.ctx(), label, font, ink, fill)
+}
+
+pub(super) fn choice_job_ctx(
+    ctx: &egui::Context,
+    label: &str,
+    font: FontId,
+    ink: Color32,
+    fill: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    append_choice(&mut job, ctx, label, font, ink, fill);
+    job
+}
+
+// A translated caption may contain several choices or trailing text such as "(default)".
+pub(super) fn append_choice(
+    job: &mut egui::text::LayoutJob,
+    ctx: &egui::Context,
+    label: &str,
+    font: FontId,
+    ink: Color32,
+    fill: Color32,
+) {
+    let primary = egui::TextFormat::simple(font, ink);
+    let mut start = 0;
+    // Each joined choice has one identifier, even when its name contains a separator.
+    let mut end = 0;
+    for part in label.split_inclusive(['+', '\n']) {
+        end += part.len();
+        let Some(local) = part.rfind(ID_SEPARATOR) else {
+            continue;
+        };
+        let offset = end - part.len() + local;
+        let id_start = offset + ID_SEPARATOR.len();
+        let id = label[id_start..]
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or_default();
+        if offset == 0 || !ldtk_core::valid_identifier(id) {
+            continue;
+        }
+        if start < offset {
+            job.append(&label[start..offset], 0., primary.clone());
+        }
+        start = id_start + id.len();
+        job.append(
+            &label[offset..start],
+            0.,
+            identifier_format(ctx, &primary, fill),
+        );
+    }
+    if start < label.len() || label.is_empty() {
+        job.append(&label[start..], 0., primary);
     }
 }
 
@@ -98,10 +246,7 @@ impl<'a> EntityDefinitions<'a> {
 }
 
 pub(super) fn matches(def: &Value, query: &str) -> bool {
-    def["identifier"]
-        .as_str()
-        .or_else(|| def["id"].as_str())
-        .is_some_and(|name| name.to_lowercase().contains(query))
+    identifier(def).is_some_and(|name| name.to_lowercase().contains(query))
         || display_name(def).is_some_and(|name| name.to_lowercase().contains(query))
 }
 
@@ -139,23 +284,24 @@ impl Caption {
         ink: Color32,
         fill: Color32,
     ) -> bool {
-        let name = source_controls::single_line_galley(ui, rect.width(), &self.name, font, ink);
+        let name =
+            source_controls::single_line_galley(ui, rect.width(), &self.name, font.clone(), ink);
         let bounds = Align2::LEFT_CENTER.align_size_within_rect(name.size(), rect);
         let elided = name.elided;
         ui.painter_at(rect).galley(bounds.min, name, ink);
-        let remaining = rect.with_min_x(bounds.right() + 8.);
+        let remaining = rect.with_min_x(bounds.right() + 2.);
         if let Some(id) = &self.identifier
             && !elided
-            && remaining.width() >= 24.
+            && remaining.width() >= 32.
         {
-            let gray = if fill.intensity() >= 0.5 { 52 } else { 195 };
+            let style = identifier_format(ui.ctx(), &egui::TextFormat::simple(font, ink), fill);
             source_controls::single_line_text(
                 ui,
                 remaining,
                 Align2::LEFT_CENTER,
-                id,
-                egui::TextStyle::Small.resolve(ui.style()),
-                Color32::from_gray(gray),
+                &format!("{ID_SEPARATOR}{id}"),
+                style.font_id,
+                style.color,
             );
         }
         elided
@@ -180,16 +326,12 @@ impl Caption {
         chrome::source_tooltip_popup(response, None).show(|ui| {
             let available = ui.ctx().content_rect().width() - theme::TOOLTIP_PADDING.sum().x;
             ui.set_max_width(available.clamp(1., chrome::SIDEBAR_WIDTH));
-            let mut job = egui::text::LayoutJob::default();
-            job.append(
-                &self.name,
-                0.,
-                egui::TextFormat::simple(theme::TextRole::TooltipHeading.font(), Color32::WHITE),
-            );
-            job.append(
-                &format!("  {id}"),
-                0.,
-                egui::TextFormat::simple(theme::TextRole::TooltipBody.font(), theme::ACCENT),
+            let mut job = choice_job(
+                ui,
+                &format!("{}{ID_SEPARATOR}{id}", self.name),
+                theme::TextRole::TooltipHeading.font(),
+                Color32::WHITE,
+                theme::DARK,
             );
             if !self.doc.is_empty() && self.doc != self.name && &self.doc != id {
                 job.append(
@@ -299,8 +441,8 @@ mod tests {
         let def = &loaded.json["defs"]["levelFields"][0];
         assert_eq!(label(def, ""), "气候");
         let (en, v) = loaded.resolve_field_enum(def, &json!("RAIN")).unwrap();
-        assert_eq!(choice(en, ""), "天气 (Weather)");
-        assert_eq!(choice(v, ""), "雨 (RAIN)");
+        assert_eq!(choice(en, ""), "天气 ·\u{2009}Weather");
+        assert_eq!(choice(v, ""), "雨 ·\u{2009}RAIN");
         assert!(matches(v, "rain") && matches(v, "雨"));
         assert_eq!(value_label(&en["values"][1], ""), "SNOW");
         set_name(loaded.level_mut(key).unwrap(), "  ").unwrap();
@@ -359,6 +501,51 @@ mod tests {
             assert_eq!(caption.name, "Ground");
             assert!(caption.identifier.is_none());
         }
+        for display in ["", "  ", "main_world"] {
+            let def = json!({"id":"main_world","levelEditor":{"displayName":display}});
+            assert_eq!(choice(&def, ""), "main_world");
+            assert_eq!(uppercase_choice(&def, ""), "main_world");
+        }
+        let named = json!({"levelEditor":{"displayName":"泥土"}});
+        assert_eq!(choice(&named, "Unnamed"), "泥土");
+        assert_eq!(numbered_choice(&named, "7"), "泥土 · #7");
+        assert_eq!(numbered_choice(&json!({}), "7"), "7");
+    }
+
+    #[test]
+    fn ordinary_middle_dots_and_numbered_notes_keep_their_normal_style() {
+        let ctx = egui::Context::default();
+        for text in ["装饰 · Grass", "矿石 · #7", "名称 |example"] {
+            let job = choice_job_ctx(
+                &ctx,
+                text,
+                FontId::proportional(15.),
+                Color32::WHITE,
+                theme::DARK,
+            );
+            assert_eq!(job.text, text);
+            assert_eq!(job.sections.len(), 1);
+            assert_eq!(job.sections[0].format.color, Color32::WHITE);
+        }
+    }
+
+    #[test]
+    fn joined_choices_keep_user_punctuation_and_style_only_the_final_ids() {
+        let ctx = egui::Context::default();
+        let job = choice_job_ctx(
+            &ctx,
+            "区域 ·\u{2009}Debug ·\u{2009}main_world  +  体验区（层 4） ·\u{2009}test_rooms (default)",
+            FontId::proportional(15.),
+            Color32::WHITE,
+            theme::DARK,
+        );
+        let ids: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|section| section.format.font_id.size < 15.)
+            .map(|section| &job.text[section.byte_range.clone()])
+            .collect();
+        assert_eq!(ids, [" ·\u{2009}main_world", " ·\u{2009}test_rooms"]);
     }
 
     #[test]
@@ -397,7 +584,7 @@ mod tests {
         let mut loaded = Project::load(&path).unwrap();
         let def = loaded.layer_def(uid).unwrap();
         assert_eq!(label(def, ""), "装饰 · Grass");
-        assert_eq!(choice(def, ""), "装饰 · Grass (Details)");
+        assert_eq!(choice(def, ""), "装饰 · Grass ·\u{2009}Details");
         assert_eq!(def["identifier"], "Details");
         let instance = loaded.iter_entities().next().unwrap().entity;
         assert_eq!(entity(&loaded, instance), "信标");

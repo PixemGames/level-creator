@@ -42,7 +42,13 @@ impl Partition {
             let b = second.as_ref();
             source_controls::truncated_label(
                 ui,
-                RichText::new(format!("{a}  +  {b}")).font(theme::TextRole::StrongBody.font()),
+                definition_names::choice_job(
+                    ui,
+                    &format!("{a}  +  {b}"),
+                    theme::TextRole::StrongBody.font(),
+                    ui.visuals().text_color(),
+                    theme::MEDIUM,
+                ),
             );
             match project.merge_bounds(self.key, other) {
                 Ok([_, _, w, h]) => {
@@ -103,7 +109,13 @@ impl Partition {
         } else {
             source_controls::truncated_label(
                 ui,
-                RichText::new(a).font(theme::TextRole::StrongBody.font()),
+                definition_names::choice_job(
+                    ui,
+                    a,
+                    theme::TextRole::StrongBody.font(),
+                    ui.visuals().text_color(),
+                    theme::MEDIUM,
+                ),
             );
             ui.label(self.sizes(project));
             form_row(ui, "Keep original on", None, PROPERTY_LABEL_WIDTH, |ui| {

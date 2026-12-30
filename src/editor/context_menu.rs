@@ -87,9 +87,30 @@ fn styled_menu_item(
             state.fg_stroke.color = text;
             state.expansion = 0.;
         }
+        let label = if label.contains(definition_names::ID_SEPARATOR) {
+            let highlighted = ui
+                .ctx()
+                .read_response(ui.next_auto_id())
+                .is_some_and(|r| r.hovered() || r.has_focus());
+            egui::WidgetText::from(definition_names::choice_job(
+                ui,
+                label,
+                theme::TextRole::FormValue.font(),
+                Color32::PLACEHOLDER,
+                if highlighted {
+                    theme::ACCENT
+                } else {
+                    theme::DARK
+                },
+            ))
+        } else {
+            RichText::new(label)
+                .font(theme::TextRole::FormValue.font())
+                .into()
+        };
         show(
             ui,
-            egui::Button::new(RichText::new(label).font(theme::TextRole::FormValue.font()))
+            egui::Button::new(label)
                 .min_size(egui::vec2(0., 31.))
                 .stroke(Stroke::NONE)
                 .corner_radius(0.),
@@ -181,10 +202,17 @@ impl<A> Row<A> {
         // and let the second line use the full width below shortcuts.
         let available = (rect.right() - 20. - origin.x).max(1.);
         let mut clipped = false;
+        let fill = if color == Color32::BLACK {
+            theme::ACCENT
+        } else {
+            theme::DARK
+        };
         let mut draw_text = |value: &str, font: FontId, ink, width: f32, y: f32, right: bool| {
-            let mut text = RichText::new(value).font(font).color(ink);
+            let mut text = definition_names::choice_job(ui, value, font, ink, fill);
             if !self.enabled {
-                text = text.italics();
+                for section in &mut text.sections {
+                    section.format.italics = true;
+                }
             }
             let galley = egui::WidgetText::from(text).into_galley(
                 ui,
@@ -253,7 +281,9 @@ impl<A> Row<A> {
                 full.push('\n');
                 full.push_str(detail);
             }
-            response.clone().on_hover_text(full);
+            response
+                .clone()
+                .on_hover_text(definition_names::choice_text(ui, &full));
         }
     }
 
@@ -357,12 +387,11 @@ impl<A> Menu<A> {
 
     fn measure(&self, ctx: &egui::Context, scale: f32) -> MenuLayout {
         let icon_column = self.rows.iter().any(|row| row.icon.is_some());
-        let width = ctx.fonts_mut(|fonts| {
-            let mut measure = |s: &str, font: FontId| {
-                fonts
-                    .layout_no_wrap(s.to_owned(), font, Color32::WHITE)
-                    .size()
-                    .x
+        let width = {
+            let measure = |s: &str, font: FontId| {
+                let job =
+                    definition_names::choice_job_ctx(ctx, s, font, Color32::WHITE, theme::DARK);
+                ctx.fonts_mut(|fonts| fonts.layout_job(job).size().x)
             };
             let mut width = self
                 .heading
@@ -379,7 +408,7 @@ impl<A> Menu<A> {
                 width = width.max(text + if icon_column { 70. } else { 40. });
             }
             width
-        });
+        };
         let mut height = 0.;
         let mut offsets = Vec::with_capacity(self.rows.len() + 1);
         for (i, row) in self.rows.iter().enumerate() {

@@ -476,7 +476,7 @@ impl EditorApp {
             .filter(|worlds| worlds.len() > 1)
             .map(|worlds| {
                 rows.extend(worlds.iter().enumerate().map(|(index, world)| {
-                    let name = crate::app::definition_names::choice(world, "World").to_uppercase();
+                    let name = crate::app::definition_names::uppercase_choice(world, "World");
                     let count = world["levels"].as_array().map_or(0, Vec::len);
                     let action = menu
                         .level
@@ -1521,6 +1521,7 @@ mod tests {
         let mut a = editor();
         let p = a.project.as_mut().unwrap();
         p.add_world("Other").unwrap();
+        p.json["worlds"][1]["levelEditor"] = json!({"displayName": "矿区"});
         a.active_world = Some(0);
         a.selected = Some(LevelKey {
             world: Some(0),
@@ -1537,7 +1538,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         let output = right_click(&mut a, &ctx, egui::pos2(400., 300.));
-        let target = label_center(&output, "➔ OTHER");
+        let target = label_center(&output, "➔ 矿区 ·\u{2009}Other");
         click(&mut a, &ctx, target);
         assert_eq!(a.active_world, Some(1));
         assert!(!a.world);
@@ -1552,7 +1553,7 @@ mod tests {
         a.fit = false;
         a.viewport.center = [128., 128.];
         let output = right_click(&mut a, &ctx, egui::pos2(760., 560.));
-        let target = label_center(&output, "WORLD_0");
+        let target = label_center(&output, "World_0");
         click(&mut a, &ctx, target);
         assert_eq!(a.active_world, Some(0));
         assert!(a.selected.is_none());
@@ -3357,7 +3358,7 @@ mod tests {
         let output = right_click(&mut app, &ctx, anchor);
         let create = label_center(&output, "NEW LEVEL");
         let title = label_center(&output, "Go to world:");
-        let destination = label_center(&output, "AWAY");
+        let destination = label_center(&output, "Away");
         assert!(create.y < title.y && title.y < destination.y && destination.y < anchor.y - 10.);
         label_center(&output, "0 level(s)");
         frame(

@@ -452,7 +452,7 @@ impl EditorApp {
                                 && let Some(values) = def["intGridValues"].as_array()
                             {
                                 let mut groups =
-                                    vec![(0, locale::tr(ui, "Ungrouped").to_owned(), None)];
+                                    vec![(0, locale::tr(ui, "Ungrouped").to_uppercase(), None)];
                                 groups.extend(
                                     def["intGridValuesGroups"]
                                         .as_array()
@@ -461,7 +461,7 @@ impl EditorApp {
                                         .map(|g| {
                                             (
                                                 g["uid"].as_i64().unwrap_or(0),
-                                                definition_names::choice(g,locale::tr(ui,"Group")).into_owned(),
+                                                definition_names::uppercase_choice(g,locale::tr(ui,"Group")),
                                                 g["color"].as_str().map(theme::color),
                                             )
                                         }),
@@ -510,7 +510,7 @@ impl EditorApp {
                                             ui,
                                             &mut self.settings,
                                             group_key,
-                                            &name.to_uppercase(),
+                                            &name,
                                             group_color.unwrap_or(theme::ACCENT),
                                             draw,
                                         );
@@ -779,11 +779,9 @@ impl EditorApp {
                         let [r, g, b] = panels::enum_color(value);
                         Color32::from_rgb(r, g, b)
                     });
-                    ui.painter().rect_filled(
-                        row,
-                        0.,
-                        color.map_or(theme::MEDIUM, |color| mix_color(color, Color32::BLACK, 0.4)),
-                    );
+                    let fill =
+                        color.map_or(theme::MEDIUM, |color| mix_color(color, Color32::BLACK, 0.4));
+                    ui.painter().rect_filled(row, 0., fill);
                     let mut label_x = row.left() + 8.;
                     if let Some(color) = color {
                         ui.painter().rect_filled(
@@ -821,13 +819,20 @@ impl EditorApp {
                     } else {
                         theme::TEXT
                     };
-                    let text = egui::WidgetText::from(RichText::new(label).color(ink));
-                    let text = text.into_galley(
+                    let text = panels::source_controls::truncated_galley(
                         ui,
-                        Some(egui::TextWrapMode::Truncate),
-                        (row.right() - label_x - 4.).max(0.),
-                        FontId::proportional(14.),
+                        row.right() - label_x - 4.,
+                        definition_names::choice_job(
+                            ui,
+                            label,
+                            FontId::proportional(14.),
+                            ink,
+                            fill,
+                        ),
                     );
+                    if text.elided {
+                        response.clone().choice_tooltip(label);
+                    }
                     ui.painter().galley(
                         egui::pos2(label_x, row.center().y - text.size().y / 2.),
                         text,
@@ -984,7 +989,10 @@ impl EditorApp {
         let canvas = palette_popout::canvas_view(ctx);
         let fitted = canvas.is_some_and(|view| view.fit);
         if canvas.is_none() && !modal_picker && !definition_preview {
-            ui.label(definition_names::choice(&def, locale::tr(ui, "Tileset")).as_ref());
+            ui.label(definition_names::choice_text(
+                ui,
+                &definition_names::choice(&def, locale::tr(ui, "Tileset")),
+            ));
         }
         let texture = if let Some(path) = def["relPath"].as_str() {
             self.assets.texture(ctx, &canvas::asset_path(project, path))
@@ -1699,7 +1707,7 @@ impl EditorApp {
                         let data = tile_custom_data(&def, id)
                             .map(|data| format!("\"{data}\""))
                             .unwrap_or_default();
-                        chrome::pointer_detail_tooltip(ctx, pos, label, &[tags, data]);
+                        chrome::pointer_detail_tooltip(ctx, pos, label, &tags, &data);
                     }
                 } else {
                     response.clone().detail_tooltip(locale::format(
@@ -2029,7 +2037,7 @@ mod tests {
         let id = tileset["enumTags"][0]["enumValueId"].as_str().unwrap();
         let value = tag_value(source, id).unwrap();
         assert_eq!(definition_names::value_label(value, id), "岩石");
-        assert_eq!(definition_names::choice(value, id), "岩石 (Rock)");
+        assert_eq!(definition_names::choice(value, id), "岩石 ·\u{2009}Rock");
         assert!(tag_value(source, "Missing").is_none());
         assert_eq!(id, "Rock");
     }
@@ -2066,7 +2074,7 @@ mod tests {
                 )
             } else {
                 project.json["defs"]["layers"][0]["intGridValuesGroups"] =
-                    json!([{"uid":5,"identifier":"trees"}]);
+                    json!([{"uid":5,"identifier":"trees","levelEditor":{"displayName":"Forest"}}]);
                 project.json["defs"]["layers"][0]["intGridValues"] = json!([
                     {"value":1,"identifier":"Oak","groupUid":5},
                     {"value":2,"identifier":"Willow","groupUid":0}
@@ -2099,7 +2107,11 @@ mod tests {
                 assert_eq!(visible(empty_label), empty, "{kind} search {query:?}");
                 assert_eq!(visible("Oak"), oak, "{kind} search {query:?}");
                 assert_eq!(visible("Willow"), willow, "{kind} search {query:?}");
-                let heading = if kind == "Entities" { "trees" } else { "TREES" };
+                let heading = if kind == "Entities" {
+                    "trees"
+                } else {
+                    "FOREST ·\u{2009}trees"
+                };
                 assert_eq!(
                     visible(heading),
                     query.is_empty(),

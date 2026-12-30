@@ -154,7 +154,7 @@ impl EditorApp {
             StrokeKind::Inside,
         );
         self.rule_value_tile(ui, swatch.shrink(2.), value);
-        let label = definition_names::choice(value, &id.to_string()).into_owned();
+        let label = definition_names::numbered_choice(value, &id.to_string());
         let light = color.r() as f32 * 0.299 + color.g() as f32 * 0.587 + color.b() as f32 * 0.114;
         let foreground = if light >= 152. {
             Color32::BLACK
@@ -175,8 +175,8 @@ impl EditorApp {
                 egui::TextStyle::Small.resolve(ui.style()),
             )
         };
-        if source_controls::single_line_text(ui, caption, align, &label, font, foreground) {
-            response.clone().detail_tooltip(label);
+        if definition_names::paint_choice(ui, caption, align, &label, font, foreground, tint) {
+            response.clone().choice_tooltip(label);
         }
         if selected || response.hovered() {
             painter.rect_stroke(

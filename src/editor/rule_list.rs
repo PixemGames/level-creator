@@ -104,6 +104,17 @@ fn rule_menu_row(
     icon: Option<egui::ImageSource<'static>>,
     has_tile: bool,
 ) -> egui::Response {
+    rule_menu_title(ui, &label.to_uppercase(), label, detail, icon, has_tile)
+}
+
+fn rule_menu_title(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    detail: &str,
+    icon: Option<egui::ImageSource<'static>>,
+    has_tile: bool,
+) -> egui::Response {
     let width = ui.available_width();
     let description = (!detail.is_empty()).then(|| {
         ui.painter().layout(
@@ -140,23 +151,29 @@ fn rule_menu_row(
         (false, false) => 20.,
         _ => 50.,
     };
-    if source_controls::single_line_text(
+    let highlighted = response.hovered() || response.has_focus();
+    if definition_names::paint_choice(
         ui,
         title
             .with_min_x(title.left() + inset)
             .with_max_x(title.right() - 8.),
         Align2::LEFT_CENTER,
-        &label.to_uppercase(),
+        label,
         theme::TextRole::FormValue.font(),
         ink,
+        if highlighted {
+            theme::ACCENT
+        } else {
+            theme::DARK
+        },
     ) {
-        response.clone().detail_tooltip(label);
+        response.clone().choice_tooltip(tooltip);
     }
     if let Some(galley) = description {
         painter.galley_with_override_text_color(
             egui::pos2(rect.left() + 20., title.bottom()),
             galley,
-            if response.hovered() || response.has_focus() {
+            if highlighted {
                 ink
             } else {
                 Color32::from_rgb(115, 136, 177)
@@ -1102,21 +1119,23 @@ impl EditorApp {
                     return;
                 };
                 let values = def["values"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                let longest_label = ui.fonts_mut(|fonts| {
-                    values
-                        .iter()
-                        .map(|value| {
-                            fonts
-                                .layout_no_wrap(
-                                    definition_names::choice(value, "").to_uppercase(),
-                                    theme::TextRole::FormValue.font(),
-                                    theme::TEXT,
-                                )
-                                .size()
-                                .x
-                        })
-                        .fold(0., f32::max)
-                });
+                let labels: Vec<_> = values
+                    .iter()
+                    .map(|value| definition_names::uppercase_choice(value, ""))
+                    .collect();
+                let longest_label = labels
+                    .iter()
+                    .map(|label| {
+                        let job = definition_names::choice_job(
+                            ui,
+                            label,
+                            theme::TextRole::FormValue.font(),
+                            theme::ACCENT,
+                            theme::DARK,
+                        );
+                        ui.painter().layout_job(job).size().x
+                    })
+                    .fold(0., f32::max);
                 let has_conditions = group["requiredBiomeValues"]
                     .as_array()
                     .is_some_and(|v| v.len() > 1);
@@ -1158,12 +1177,13 @@ impl EditorApp {
                     {
                         required.clear();
                     }
-                    for value in values {
+                    for (value, label) in values.iter().zip(&labels) {
                         let name = text(value, "id", "");
                         let enabled = required.contains(&name);
                         let tile = &value["tileRect"];
-                        let response = rule_menu_row(
+                        let response = rule_menu_title(
                             ui,
+                            label,
                             &definition_names::choice(value, name),
                             "",
                             check(enabled),

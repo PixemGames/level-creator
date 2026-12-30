@@ -130,6 +130,14 @@ fn change_badge(ui: &mut egui::Ui, added: bool) {
         });
 }
 
+fn removed_caption(ui: &egui::Ui, label: &str, font: FontId) -> egui::text::LayoutJob {
+    let mut job = definition_names::choice_job(ui, label, font, REMOVED, theme::DARK);
+    for section in &mut job.sections {
+        section.format.strikethrough = Stroke::new(1_f32, REMOVED);
+    }
+    job
+}
+
 fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync) {
     let added = pending.report.added.clone();
     let removed = pending.report.removed.clone();
@@ -159,19 +167,12 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
         ui.horizontal(|ui| {
             let caption = definition.map(|def| definition_names::choice(def, name));
             let caption = caption.as_deref().unwrap_or(name);
-            let title = RichText::new(caption)
-                .color(if remove_enum {
-                    REMOVED
-                } else if add_enum {
-                    ADDED
-                } else {
-                    Color32::WHITE
-                })
-                .size(16.);
+            let font = FontId::proportional(16.);
             ui.label(if remove_enum {
-                title.strikethrough()
+                removed_caption(ui, caption, font)
             } else {
-                title
+                let ink = if add_enum { ADDED } else { Color32::WHITE };
+                definition_names::choice_job(ui, caption, font, ink, theme::DARK)
             });
             if remove_enum {
                 pending.removal_picker(ui, name, caption);
@@ -191,12 +192,11 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
                         .and_then(|v| v.iter().find(|item| item["id"] == value))
                         .map(|d| definition_names::choice(d, value));
                     let caption = caption.as_deref().unwrap_or(value);
-                    ui.label(
-                        RichText::new(caption)
-                            .color(REMOVED)
-                            .font(theme::TextRole::FormValue.font())
-                            .strikethrough(),
-                    );
+                    ui.label(removed_caption(
+                        ui,
+                        caption,
+                        theme::TextRole::FormValue.font(),
+                    ));
                     change_badge(ui, false);
                     pending.removal_picker(ui, key, caption);
                 });
@@ -226,12 +226,17 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
                     let label = definition_names::choice(value, "");
                     let value = text(value, "id", "");
                     if index == 4 || !removed.iter().any(|key| key == &format!("{name}.{value}")) {
-                        ui.label(
-                            RichText::new(if index == 4 { "(...)" } else { label.as_ref() })
-                                .color(theme::LIGHT)
-                                .font(theme::TextRole::FormValue.font())
-                                .italics(),
+                        let mut title = definition_names::choice_job(
+                            ui,
+                            if index == 4 { "(...)" } else { label.as_ref() },
+                            theme::TextRole::FormValue.font(),
+                            theme::LIGHT,
+                            theme::DARK,
                         );
+                        for section in &mut title.sections {
+                            section.format.italics = true;
+                        }
+                        ui.label(title);
                     }
                 }
             }
@@ -242,10 +247,12 @@ fn sync_changes(ui: &mut egui::Ui, project: &Project, pending: &mut PendingSync)
         let name = text(def, "identifier", "");
         if !changed_enums.contains(&name) {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(definition_names::choice(def, name).as_ref())
-                        .color(theme::TEXT.gamma_multiply(0.62)),
-                );
+                let mut caption =
+                    definition_names::choice_text(ui, &definition_names::choice(def, name));
+                for section in &mut caption.sections {
+                    section.format.color = section.format.color.gamma_multiply(0.62);
+                }
+                ui.label(caption);
                 ui.label(
                     RichText::new(locale::tr(ui, "UNCHANGED"))
                         .color(theme::TEXT.gamma_multiply(0.55))

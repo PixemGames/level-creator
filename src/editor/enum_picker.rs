@@ -102,10 +102,16 @@ pub(super) fn show(
         .filter(|_| !using_default)
         .and_then(|v| v["color"].as_u64())
         .map(|rgb| Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
-    let mut caption = RichText::new(label);
-    if let Some(color) = color {
-        caption = caption.color(color.lerp_to_gamma(Color32::WHITE, 0.7));
-    }
+    let fill = color.map(|c| c.lerp_to_gamma(Color32::BLACK, 0.5));
+    let caption = definition_names::choice_job(
+        ui,
+        &label,
+        egui::TextStyle::Button.resolve(ui.style()),
+        color.map_or(ui.visuals().text_color(), |c| {
+            c.lerp_to_gamma(Color32::WHITE, 0.7)
+        }),
+        fill.unwrap_or(theme::MEDIUM),
+    );
     let button = match icon {
         Some(icon) => egui::Button::new((icon, caption)),
         None => egui::Button::new(caption),
@@ -114,8 +120,8 @@ pub(super) fn show(
         .right_text("▾")
         .min_size(egui::vec2(width, 33.))
         .truncate();
-    if let Some(color) = color {
-        button = button.fill(color.lerp_to_gamma(Color32::BLACK, 0.5));
+    if let Some(fill) = fill {
+        button = button.fill(fill);
     }
     let button = ui.add(button);
     let picker = begin(&button)?;
@@ -313,16 +319,17 @@ fn show_popup(
             .copied()
             .filter(|label| matches_query(label, &previous_query))
         {
-            let text_width = ui.fonts_mut(|fonts| {
-                fonts
-                    .layout_no_wrap(
-                        label.to_owned(),
-                        FontId::proportional(14.667),
-                        Color32::WHITE,
-                    )
-                    .size()
-                    .x
-            });
+            let text_width = ui
+                .painter()
+                .layout_job(definition_names::choice_job(
+                    ui,
+                    label,
+                    theme::TextRole::DialogBody.font(),
+                    Color32::WHITE,
+                    theme::LIGHT,
+                ))
+                .size()
+                .x;
             width = width.max(text_width + 10.);
         }
     }
@@ -780,9 +787,17 @@ fn paint_choice(
     } else {
         Color32::WHITE
     };
-    let mut label = egui::RichText::new(label).size(font_size).color(color);
+    let mut label = definition_names::choice_job(
+        ui,
+        label,
+        FontId::proportional(font_size),
+        color,
+        if focused { theme::ACCENT } else { theme::LIGHT },
+    );
     if is_default {
-        label = label.italics();
+        for section in &mut label.sections {
+            section.format.italics = true;
+        }
     }
     let leading = if has_picture {
         image_size + if is_default { 4. } else { 8. }
@@ -792,7 +807,7 @@ fn paint_choice(
     let width = rect.width() - 10. - if vertical { 0. } else { leading };
     let label = source_controls::truncated_galley(ui, width, label);
     if label.elided {
-        response.clone().detail_tooltip(label.text());
+        response.clone().choice_tooltip(label.text());
     }
     let row_left = if is_default {
         rect.center().x - (leading + label.size().x) / 2.

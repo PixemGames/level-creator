@@ -913,7 +913,10 @@ fn auto_layer_blockers(
                                 ui.set_min_width(215.);
                                 source_controls::truncated_label(
                                     ui,
-                                    definition_names::choice(layer, "Layer").as_ref(),
+                                    definition_names::choice_text(
+                                        ui,
+                                        &definition_names::choice(layer, "Layer"),
+                                    ),
                                 )
                             },
                         );

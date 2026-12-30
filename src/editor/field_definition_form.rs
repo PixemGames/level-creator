@@ -455,24 +455,33 @@ impl EditorApp {
                 Stroke::new(1_f32, theme::LIGHT),
                 StrokeKind::Inside,
             );
-            painter.text(
-                rect.left_center() + egui::vec2(source_controls::FORM_TEXT_INSET.into(), 0.),
-                Align2::LEFT_CENTER,
-                self.project
-                    .as_ref()
-                    .and_then(|p| p.field_enum_definition(def, kind))
-                    .filter(|d| definition_names::display_name(d).is_some())
-                    .map_or_else(
-                        || field_type_caption(kind, array),
-                        |d| {
-                            field_type_caption(
-                                &format!("LocalEnum.{}", definition_names::choice(d, kind)),
-                                array,
-                            )
-                        },
-                    ),
+            let caption = self
+                .project
+                .as_ref()
+                .and_then(|p| p.field_enum_definition(def, kind))
+                .filter(|d| definition_names::display_name(d).is_some())
+                .map_or_else(
+                    || field_type_caption(kind, array),
+                    |d| {
+                        field_type_caption(
+                            &format!("LocalEnum.{}", definition_names::choice(d, kind)),
+                            array,
+                        )
+                    },
+                );
+            let ink = theme::TEXT.gamma_multiply(0.6);
+            let text = painter.layout_job(definition_names::choice_job(
+                ui,
+                &caption,
                 FontId::monospace(14.),
-                theme::TEXT.gamma_multiply(0.6),
+                ink,
+                theme::MEDIUM,
+            ));
+            painter.galley(
+                rect.left_center()
+                    + egui::vec2(source_controls::FORM_TEXT_INSET.into(), -text.size().y / 2.),
+                text,
+                ink,
             );
             let convert = orange(ui, "CONVERT", egui::vec2(73., 33.));
             if convert.clicked() {

@@ -119,7 +119,7 @@ fn clipboard_object_name(ctx: &egui::Context, data: &ClipboardData) -> String {
     let (kind, name) = match data.kind {
         ClipboardKind::Rule => (
             "Rule",
-            definition_names::choice(&data.value, &data.value["uid"].to_string()).into_owned(),
+            definition_names::numbered_choice(&data.value, &data.value["uid"].to_string()),
         ),
         ClipboardKind::RuleGroup => ("Rule group", text(&data.value, "name", "").to_owned()),
         kind => {
@@ -901,7 +901,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .0
-                .contains("待删除 (Remove)")
+                .contains("待删除 ·\u{2009}Remove")
         );
         assert_eq!(
             app.project.as_ref().unwrap().json["defs"]["enums"]

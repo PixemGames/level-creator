@@ -135,7 +135,19 @@ impl EditorApp {
             "Update tileset",
             420.,
             |ui| {
-                ui.label(RichText::new(source).font(theme::TextRole::StrongBody.font()));
+                let font = theme::TextRole::StrongBody.font();
+                match &pending.action {
+                    RemapAction::Update { .. } => {
+                        ui.label(crate::app::definition_names::choice_job(
+                            ui,
+                            &source,
+                            font,
+                            ui.visuals().text_color(),
+                            theme::MEDIUM,
+                        ))
+                    }
+                    RemapAction::Relocate { .. } => ui.label(RichText::new(source).font(font)),
+                };
                 ui.label(locale::tr(ui, message));
                 ui.horizontal(|ui| {
                     (

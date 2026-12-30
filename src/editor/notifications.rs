@@ -252,7 +252,19 @@ impl EditorApp {
             } else {
                 body_font.clone()
             };
-            let galley = painter.layout(message, title_font, Color32::PLACEHOLDER, max_text_width);
+            let text_opacity = opacity * if entry.compacted.is_some() { 0.8 } else { 1. };
+            let ink = Color32::WHITE.gamma_multiply(text_opacity);
+            let galley = if matches!(
+                entry.notice,
+                CanvasNotice::EntityLimit { .. } | CanvasNotice::ClipboardCopied(_)
+            ) {
+                let mut job =
+                    definition_names::choice_job_ctx(ctx, &message, title_font, ink, theme::DARK);
+                job.wrap.max_width = max_text_width;
+                painter.layout_job(job)
+            } else {
+                painter.layout(message, title_font, Color32::PLACEHOLDER, max_text_width)
+            };
             let subtitle_inset = 4. * zoom;
             let subtitle = subtitle.map(|text| {
                 painter.layout(
@@ -386,8 +398,7 @@ impl EditorApp {
                     border,
                 );
                 let pos = row.min + egui::vec2(left + 1., vertical + 1.);
-                let text_opacity = opacity * if entry.compacted.is_some() { 0.8 } else { 1. };
-                painter.galley(pos, galley, Color32::WHITE.gamma_multiply(text_opacity));
+                painter.galley(pos, galley, ink);
                 if let Some(subtitle) = subtitle {
                     painter.galley(
                         pos + egui::vec2(subtitle_inset, subtitle_y),
@@ -515,7 +526,10 @@ impl EditorApp {
                                 ).clicked();
                                 ui.vertical(|ui| {
                                     ui.set_width(text_width);
-                                    ui.label(RichText::new(locale::tr(ui, label)).font(theme::TextRole::NoticeTitle.font()).color(theme::ACCENT));
+                                    ui.label(definition_names::choice_job(
+                                        ui, locale::tr(ui, label), theme::TextRole::NoticeTitle.font(),
+                                        theme::ACCENT, theme::button::DANGER,
+                                    ));
                                     ui.label(RichText::new(locale::tr(ui, "This change cannot be undone, so this is your last chance. Please make sure you really wanted to do that :)"))
                                         .size(12.).italics().color(Color32::from_white_alpha(179)));
                                 });
@@ -640,10 +654,24 @@ impl EditorApp {
                         .inner_margin(8)
                         .show(ui, |ui| {
                             ui.set_max_width((rect.width() - 90.0).min(700.0));
-                            ui.label(
-                                RichText::new(locale::tr(ui, &self.status))
-                                    .font(theme::TextRole::NoticeBody.font()),
-                            );
+                            let label = locale::tr(ui, &self.status);
+                            let font = theme::TextRole::NoticeBody.font();
+                            if self
+                                .last_chance
+                                .as_ref()
+                                .is_some_and(|(text, _)| text == &self.status)
+                                || self.status.starts_with("Canceled action \"")
+                            {
+                                ui.label(definition_names::choice_job(
+                                    ui,
+                                    label,
+                                    font,
+                                    ui.visuals().text_color(),
+                                    fill,
+                                ));
+                            } else {
+                                ui.label(RichText::new(label).font(font));
+                            }
                         });
                 });
         }
@@ -874,7 +902,8 @@ mod tests {
         definition_names::set_display_name(&mut project, "entities", uid, "角色").unwrap();
         app.set_project(project);
         let ctx = egui::Context::default();
-        for (id, expected) in [("Actor", "角色 (Actor)"), ("Missing", "Missing")] {
+        theme::configure(&ctx);
+        for (id, expected) in [("Actor", "角色 ·\u{2009}Actor"), ("Missing", "Missing")] {
             app.report_entity_limit(1, id.into());
             assert!(
                 app.canvas_notices
@@ -885,6 +914,26 @@ mod tests {
                     .contains(expected)
             );
         }
+        let output = paint(&mut app, &ctx, Instant::now() + Duration::from_secs(2));
+        let message = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("角色 ·\u{2009}Actor") => {
+                    Some(&t.galley)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let identifier = message
+            .job
+            .sections
+            .iter()
+            .find(|section| message.text()[section.byte_range.clone()].contains("Actor"))
+            .unwrap();
+        let primary = &message.job.sections[0].format;
+        assert!(identifier.format.font_id.size < primary.font_id.size);
+        assert_eq!(identifier.format.color.a(), primary.color.a());
     }
 
     #[test]
