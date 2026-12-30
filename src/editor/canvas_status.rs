@@ -1,4 +1,28 @@
 use super::{selection_click::Element, tools::Gesture, *};
+use egui::text::LayoutJob;
+
+const COORDINATE_FONT: FontId = FontId::monospace(12.);
+
+// Align each number to the widest value visible on that axis, including the sign.
+// Layout spacing keeps the localized text intact without padding it with spaces.
+fn append_pair(job: &mut LayoutJob, template: &str, [value, min, max]: [[i64; 2]; 3], digit: f32) {
+    let format = egui::TextFormat::simple(COORDINATE_FONT, Color32::WHITE);
+    let width = |n: i64| n.unsigned_abs().checked_ilog10().unwrap_or(0) + 1 + u32::from(n < 0);
+    for part in template.split(['{', '}']).filter(|s| !s.is_empty()) {
+        let axis = match part {
+            "x" => 0,
+            "y" => 1,
+            _ => {
+                job.append(part, 0., format.clone());
+                continue;
+            }
+        };
+        let columns = width(min[axis]).max(width(max[axis]));
+        let number = value[axis].to_string();
+        let gap = columns.saturating_sub(number.len() as u32);
+        job.append(&number, gap as f32 * digit, format.clone());
+    }
+}
 
 impl EditorApp {
     pub(super) fn draw_canvas_status(
@@ -20,29 +44,20 @@ impl EditorApp {
         else {
             return;
         };
-        let (position, world_position) = self.canvas_pointer_pixels(
-            project,
-            key,
-            canvas_rect,
-            pointer,
-            ui.ctx().pixels_per_point(),
-        );
-        let coordinates = |label, [x, y]: [f32; 2]| {
-            locale::format_ctx(
-                ui.ctx(),
-                label,
-                &[
-                    ("x", &(x as i64).to_string()),
-                    ("y", &(y as i64).to_string()),
-                ],
-            )
+        let density = ui.ctx().pixels_per_point();
+        let samples = [pointer, canvas_rect.min, canvas_rect.max]
+            .map(|point| self.canvas_pointer_pixels(project, key, canvas_rect, point, density));
+        let position = samples[0].0;
+        let digit = ui.fonts_mut(|fonts| fonts.glyph_width(&COORDINATE_FONT, '0'));
+        let coordinates = |label, values| {
+            let mut job = LayoutJob::default();
+            append_pair(&mut job, locale::tr(ui, label), values, digit);
+            job
         };
         let mut right = canvas_rect.right() - 3.;
         let top = canvas_rect.bottom() - 25.;
-        let mut badge = |label: String, foreground: Color32, background: Color32| {
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label, FontId::proportional(12.), foreground);
+        let mut badge = |label: LayoutJob, foreground: Color32, background: Color32| {
+            let galley = ui.painter().layout_job(label);
             let left = right - galley.size().x - 16.;
             let rect = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, top + 22.));
             ui.painter().rect_filled(rect, 6., background);
@@ -56,28 +71,34 @@ impl EditorApp {
             right = left - 8.;
         };
         badge(
-            coordinates("World = {x},{y}", world_position),
+            coordinates(
+                "World = {x},{y}",
+                samples.map(|(_, world)| world.map(|v| v as i64)),
+            ),
             Color32::WHITE,
             Color32::from_rgba_unmultiplied(35, 51, 115, 102),
         );
         if !self.world {
             badge(
-                coordinates("Level = {x},{y}", position),
+                coordinates(
+                    "Level = {x},{y}",
+                    samples.map(|(level, _)| level.map(|v| v as i64)),
+                ),
                 Color32::WHITE,
                 Color32::from_rgba_unmultiplied(37, 115, 97, 102),
             );
             if let Some(layer) = project.layer(key, self.layer) {
-                let local =
-                    canvas::pointer_to_layer(project, key, self.layer, &self.viewport, position);
                 let grid = number(layer, "__gridSize", 16.).max(1.);
-                let cell = local.map(|axis| (axis / grid).floor());
-                let mut label = coordinates("Grid = {x},{y}", cell);
+                let cells = samples.map(|(level, _)| {
+                    canvas::pointer_to_layer(project, key, self.layer, &self.viewport, level)
+                        .map(|v| (v / grid).floor() as i64)
+                });
+                let mut label = coordinates("Grid = {x},{y}", cells);
                 if let Some(Gesture::Rectangle { start, end, .. }) = self.gesture {
-                    label.push_str(&format!(
-                        " / {} x {}",
-                        start[0].abs_diff(end[0]) + 1,
-                        start[1].abs_diff(end[1]) + 1
-                    ));
+                    let sizes = [end, cells[1].map(|v| v as i32), cells[2].map(|v| v as i32)].map(
+                        |point| std::array::from_fn(|i| i64::from(start[i].abs_diff(point[i])) + 1),
+                    );
+                    append_pair(&mut label, " / {x} x {y}", sizes, digit);
                 }
                 badge(
                     label,
@@ -99,7 +120,11 @@ impl EditorApp {
             .map_or((Color32::WHITE, Color32::from_black_alpha(102)), |color| {
                 (canvas::lighten(color, 0.66), canvas::darken(color, 0.5))
             });
-        badge(label, foreground, background);
+        badge(
+            LayoutJob::simple_singleline(label, FontId::proportional(12.), foreground),
+            foreground,
+            background,
+        );
     }
 }
 

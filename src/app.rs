@@ -2252,10 +2252,36 @@ mod tests {
                 "missing canvas status label {label}"
             );
         }
+        let coordinate_layout = |output: &egui::FullOutput| {
+            ["Grid = ", "Level = ", "World = "].map(|prefix| {
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                            Some(text)
+                        }
+                        _ => None,
+                    })
+                    .expect("missing coordinate badge");
+                let galley = &text.galley;
+                assert!(galley.job.sections.iter().all(|section| {
+                    section.format.font_id.family == egui::FontFamily::Monospace
+                }));
+                let comma = galley.rows[0].glyphs.iter().find(|g| g.chr == ',').unwrap();
+                (text.pos.x, comma.pos.x, galley.size().x)
+            })
+        };
         app.viewport.zoom = 900. / 336.;
         let output = update(&mut app, egui::pos2(743., 343.), None);
         assert!(contains(&output, "Level = 80,88"));
         assert!(contains(&output, "World = 240,40"));
+        let short = update(&mut app, egui::pos2(540., 131.), None);
+        assert!(contains(&short, "World = 165,-39"));
+        assert_eq!(coordinate_layout(&short), coordinate_layout(&output));
+        let wide = update(&mut app, egui::pos2(1010., 610.), None);
+        assert!(contains(&wide, "Grid = 11,11"));
+        assert_eq!(coordinate_layout(&wide), coordinate_layout(&output));
         let edge = egui::pos2(741., 450.);
         let output = update(&mut app, edge, None);
         assert!(contains(&output, "Grid = 5,8"));
