@@ -126,7 +126,12 @@ impl<'a> ExportBatch<'a> {
         for path in self.staged.targets() {
             match fs::symlink_metadata(path) {
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // Writing a file over a logical atlas would shadow it on the next reload.
+                    if crate::composite::resolve(path).ok().flatten().is_none() {
+                        continue;
+                    }
+                }
                 Err(source) => {
                     return Err(Error::Io {
                         path: path.to_owned(),
@@ -434,6 +439,12 @@ impl Project {
         batch.publish()
     }
 }
+
+/// A logical atlas is selectable and reloadable even without a flattened file.
+pub fn image_source_exists(path: &Path) -> bool {
+    path.is_file() || crate::composite::resolve(path).is_ok_and(|recipe| recipe.is_some())
+}
+
 /// Decode project images. Aseprite frames are packed into LDtk's square atlas grid.
 pub fn load_image_rgba(path: &Path) -> Result<RgbaImage> {
     if path
@@ -442,6 +453,8 @@ pub fn load_image_rgba(path: &Path) -> Result<RgbaImage> {
         .is_some_and(|e| e.eq_ignore_ascii_case("ase") || e.eq_ignore_ascii_case("aseprite"))
     {
         load_aseprite_atlas(path)
+    } else if let Some(recipe) = crate::composite::resolve(path)? {
+        recipe.render()
     } else {
         image::open(path)
             .map(image::DynamicImage::into_rgba8)

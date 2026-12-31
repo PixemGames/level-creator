@@ -64,7 +64,11 @@ impl EditorApp {
             .loaded_image_paths()
             .map(super::resources::clean)
             .collect::<Vec<_>>();
-        if let Some(path) = current.as_ref().filter(|path| path.is_file()) {
+        let available = current.as_ref().is_some_and(|path| {
+            images.contains(&super::resources::clean(path))
+                || ldtk_core::exports::image_source_exists(path)
+        });
+        if let Some(path) = current.as_ref().filter(|_| available) {
             images.push(super::resources::clean(path));
         }
         images.sort_by_cached_key(|path| (file_label(path).to_lowercase(), path.clone()));
@@ -89,7 +93,7 @@ impl EditorApp {
                 self.retry_resource(ui.ctx(), path);
             }
             let label = match &current {
-                Some(path) if path.is_file() => file_label(path),
+                Some(path) if available => file_label(path),
                 Some(_) => locale::tr(ui, "File not found!"),
                 None => locale::tr(ui, "[ No image ]"),
             };
@@ -114,7 +118,7 @@ impl EditorApp {
                             ui.multiply_opacity(0.6);
                         }
                         theme::LIGHT
-                    } else if current.as_ref().is_some_and(|path| !path.is_file()) {
+                    } else if !available {
                         Color32::DARK_RED
                     } else {
                         orange

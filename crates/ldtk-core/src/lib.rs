@@ -1,5 +1,6 @@
 mod autotile;
 pub mod clipboard;
+mod composite;
 mod definitions;
 mod edit;
 pub mod enum_sync;

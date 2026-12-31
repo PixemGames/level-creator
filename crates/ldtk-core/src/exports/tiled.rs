@@ -420,7 +420,15 @@ impl Project {
             let size = n(td, "tileGridSize").max(1);
             let cols = (n(td, "pxWid") + size - 1) / size;
             let count = cols * ((n(td, "pxHei") + size - 1) / size);
-            let source = relative_to(&paths.project_dir.join(rel), dir)?;
+            let image = paths.project_dir.join(rel);
+            let source = if let Some(recipe) = crate::composite::resolve(&image)? {
+                // Tiled needs a physical image, not the editor's logical reference.
+                let file = format!("{}.atlas.png", safe_name(name)?);
+                batch.add_png(dir.join(&file), &recipe.render()?)?;
+                file
+            } else {
+                relative_to(&image, dir)?
+            };
             gids.atlases.insert(n(td, "uid"), gid);
             tilesets.add(
                 Tileset {

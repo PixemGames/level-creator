@@ -269,7 +269,9 @@ impl EditorApp {
         );
         self.status_error = true;
         // Original backup inspection does not offer to relink missing files.
-        if !path.exists() && self.project.as_deref().is_some_and(Project::is_backup) {
+        if !ldtk_core::exports::image_source_exists(&path)
+            && self.project.as_deref().is_some_and(Project::is_backup)
+        {
             return;
         }
         if let Some(entry) = self
@@ -314,7 +316,7 @@ impl EditorApp {
     ) -> bool {
         let old = clean(old);
         let new = clean(new);
-        if !new.is_file() {
+        if !ldtk_core::exports::image_source_exists(&new) {
             self.status = locale::format_ctx(
                 ctx,
                 "The selected file does not exist: {path}",
@@ -672,7 +674,7 @@ impl EditorApp {
             }
             return;
         }
-        let missing = !path.exists();
+        let missing = !ldtk_core::exports::image_source_exists(&path);
         let relative = self
             .project
             .as_ref()
@@ -970,6 +972,53 @@ mod missing_tests {
         output.shapes.iter().any(
             |shape| matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text),
         )
+    }
+
+    #[test]
+    fn composite_atlas_loads_cleanly_and_refreshes_on_source_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let atlas = dir.path().join("Sheet.png");
+        let source = dir.path().join("part.png");
+        let recipe = json!({
+            "version":1, "tileSize":16, "columns":1, "rows":1,
+            "sources":{"part.png":{"columns":1, "rows":1, "runs":[[0,0,1]]}},
+            "atlases":{"Sheet.png":["part.png"]}
+        });
+        std::fs::write(dir.path().join("atlas.json"), recipe.to_string()).unwrap();
+        let paint = |color| {
+            image::RgbaImage::from_pixel(16, 16, image::Rgba(color))
+                .save(&source)
+                .unwrap();
+        };
+        paint([255, 0, 0, 255]);
+        let mut p = Project::new();
+        p.path = Some(dir.path().join("map.ldtk"));
+        let uid = p.add_tileset(&atlas, 16, 16, 16).unwrap();
+        p.json["defs"]["tilesets"][0]["cachedPixelData"] =
+            json!({"opaqueTiles":"1","averageColors":"ff00"});
+        p.save(p.path.clone().unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.set_project(p);
+        app.resource_scan(&ctx);
+        pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
+        assert!(app.resource_missing.is_empty());
+        assert!(!app.dirty);
+        assert_eq!(
+            app.assets.average_tile_color(&atlas, [0; 2], [16; 2]),
+            Some([255, 0, 0, 255])
+        );
+
+        paint([0, 255, 0, 255]);
+        app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
+        app.poll_services(&ctx);
+        pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
+        assert!(app.external_changes.is_none());
+        assert!(app.resource_missing.is_empty());
+        let def = app.project.as_ref().unwrap().tileset(uid).unwrap();
+        assert_eq!(def["relPath"], "Sheet.png");
+        assert_eq!(def["cachedPixelData"]["averageColors"], "f0f0");
+        assert!(!atlas.exists());
     }
 
     #[test]

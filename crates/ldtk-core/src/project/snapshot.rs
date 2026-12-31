@@ -44,7 +44,7 @@ impl FilesystemSnapshot {
     pub fn refresh_file(&mut self, path: &Path) -> Result<()> {
         self.files.insert(
             path.to_owned(),
-            FileFingerprint::Known(file_fingerprint(path)?),
+            FileFingerprint::Known(resource_fingerprint(path)?),
         );
         if self
             .loaded_external_paths
@@ -120,7 +120,8 @@ impl FilesystemSnapshot {
             .iter()
             .filter(|(path, old)| {
                 !self.is_document(path)
-                    && file_fingerprint(path).is_ok_and(|new| FileFingerprint::Known(new) != **old)
+                    && resource_fingerprint(path)
+                        .is_ok_and(|new| FileFingerprint::Known(new) != **old)
             })
             .map(|(path, _)| path.clone())
             .collect()
@@ -135,7 +136,7 @@ impl FilesystemSnapshot {
         let mut changed = Vec::new();
         for (path, fingerprint) in &self.files {
             if include(path) {
-                match file_fingerprint(path) {
+                match resource_fingerprint(path) {
                     Ok(current) if FileFingerprint::Known(current) != *fingerprint => {
                         changed.push(path.clone());
                     }
@@ -206,10 +207,23 @@ impl Project {
         if self.path.is_none() {
             return Ok(BTreeSet::new());
         }
-        self.referenced_file_paths()
+        self.logical_file_paths()
     }
 
     pub(crate) fn referenced_file_paths(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut paths = self.logical_file_paths()?;
+        // Protect recipes and their sources from save cleanup or accidental export overwrite.
+        let mut inputs = BTreeSet::new();
+        for path in &paths {
+            if let Ok(Some(recipe)) = crate::composite::resolve(path) {
+                inputs.extend(recipe.paths().cloned());
+            }
+        }
+        paths.extend(inputs);
+        Ok(paths)
+    }
+
+    fn logical_file_paths(&self) -> Result<BTreeSet<PathBuf>> {
         let mut paths = self.saved_document_paths()?;
         let base = self
             .path
@@ -241,7 +255,7 @@ fn add_file_watches(
 ) -> Result<()> {
     for path in paths {
         if let std::collections::btree_map::Entry::Vacant(entry) = snapshot.files.entry(path) {
-            match file_fingerprint(entry.key()) {
+            match resource_fingerprint(entry.key()) {
                 Ok(fingerprint) => {
                     entry.insert(FileFingerprint::Known(fingerprint));
                 }
@@ -264,6 +278,18 @@ pub(super) fn bytes_fingerprint(bytes: &[u8]) -> u64 {
         hash.write(chunk);
     }
     hash.finish()
+}
+
+fn resource_fingerprint(path: &Path) -> Result<Option<u64>> {
+    let file = file_fingerprint(path)?;
+    if file.is_some() {
+        return Ok(file);
+    }
+    // Keep reporting the logical path even when one underlying PNG changes or goes missing.
+    Ok(crate::composite::resolve(path)
+        .ok()
+        .flatten()
+        .map(|recipe| recipe.fingerprint()))
 }
 
 pub(super) fn file_fingerprint(path: &Path) -> Result<Option<u64>> {
