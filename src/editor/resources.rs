@@ -1022,6 +1022,76 @@ mod missing_tests {
     }
 
     #[test]
+    fn composite_layout_refreshes_painted_tiles_and_exports_without_remapping() {
+        use image::{Rgba, RgbaImage};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let atlas = root.join("Sheet.png");
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let mut recipe = json!({
+            "version":1, "tileSize":8, "columns":3, "rows":1,
+            "sources":{}, "atlases":{"Sheet.png":["red.png","green.png","blue.png"]}
+        });
+        for (slot, (name, color)) in [("red.png", red), ("green.png", green), ("blue.png", blue)]
+            .into_iter()
+            .enumerate()
+        {
+            RgbaImage::from_pixel(8, 8, Rgba(color))
+                .save(root.join(name))
+                .unwrap();
+            recipe["sources"][name] = json!({"columns":1,"rows":1,"runs":[[0,slot,1]]});
+        }
+        let manifest = root.join("atlas.json");
+        std::fs::write(&manifest, recipe.to_string()).unwrap();
+        let mut p = Project::new();
+        let level = p.level_keys()[0];
+        p.path = Some(root.join("Map.ldtk"));
+        p.resize_level(level, 24, 8, 0, 0).unwrap();
+        let uid = p.add_tileset(&atlas, 8, 24, 8).unwrap();
+        let layer = p.add_layer("Pattern", "Tiles", 8).unwrap();
+        p.assign_tileset(layer, uid).unwrap();
+        for slot in 0..3 {
+            p.paint_tile(level, 0, slot, 0, slot, [slot * 8, 0], 0, false)
+                .unwrap();
+        }
+        p.json["imageExportMode"] = json!("OneImagePerLevel");
+        p.save(p.path.clone().unwrap()).unwrap();
+        let painted = p.layer(level, 0).unwrap()["gridTiles"].clone();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.set_project(p);
+        app.resource_scan(&ctx);
+        let verify = |app: &mut EditorApp, expected: [[u8; 4]; 3]| {
+            pump_until(app, &ctx, |app| app.resource_checks.is_empty());
+            assert!(app.resource_missing.is_empty() && app.external_changes.is_none());
+            let p = app.project.as_ref().unwrap();
+            assert_eq!(p.layer(level, 0).unwrap()["gridTiles"], painted);
+            let output = p.export_png(root.join("png")).unwrap();
+            let preview = image::open(&output[0]).unwrap().into_rgba8();
+            for (slot, color) in expected.into_iter().enumerate() {
+                let x = slot as i32 * 8;
+                assert_eq!(
+                    app.assets.average_tile_color(&atlas, [x, 0], [8; 2]),
+                    Some(color)
+                );
+                assert_eq!(preview.get_pixel(x as u32, 0).0, color);
+            }
+            assert!(!atlas.exists());
+        };
+        verify(&mut app, [red, green, blue]);
+
+        // Only the slot mapping changes. Both the PNGs and the list of inputs stay put.
+        recipe["sources"]["red.png"]["runs"] = json!([[0, 2, 1]]);
+        recipe["sources"]["blue.png"]["runs"] = json!([[0, 0, 1]]);
+        std::fs::write(&manifest, recipe.to_string()).unwrap();
+        app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
+        app.poll_services(&ctx);
+        verify(&mut app, [blue, green, red]);
+    }
+
+    #[test]
     fn relocating_unknown_animations_keeps_paths_and_grid_atomic() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old.png");
