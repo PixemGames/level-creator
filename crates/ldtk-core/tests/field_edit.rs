@@ -155,6 +155,38 @@ fn numeric_defaults_ranges_arrays_and_reset() {
         json!([3, 8])
     );
 }
+
+#[test]
+fn equivalent_float_spellings_do_not_mark_a_level_modified_on_open() {
+    let mut p = Project::new();
+    let speed = p
+        .add_field_definition(None, "Speed", "Float", false)
+        .unwrap();
+    let offsets = p
+        .add_field_definition(None, "Offsets", "Float", true)
+        .unwrap();
+    p.set_field_default(speed, json!(4)).unwrap();
+    p.set_field_value(K, None, offsets, json!([-2, 0, 1.5]))
+        .unwrap();
+    p.migrate_to_current().unwrap();
+
+    let fields = &mut p.level_mut(K).unwrap()["fieldInstances"];
+    fields[0]["__value"] = json!(4.0);
+    fields[1]["__value"] = json!([-2.0, 0.0, 1.5]);
+    let before = p.json.clone();
+    assert_eq!(p.migrate_to_current_with_levels().unwrap(), (false, vec![]));
+    assert_eq!(p.json, before);
+
+    // A stale value still needs repair, even alongside equivalent numbers.
+    p.level_mut(K).unwrap()["fieldInstances"][1]["__value"][1] = json!(0.001);
+    assert_eq!(p.migrate_to_current_with_levels().unwrap(), (true, vec![K]));
+    assert_eq!(
+        p.level(K).unwrap()["fieldInstances"][1]["__value"],
+        json!([-2.0, 0, 1.5])
+    );
+    assert!(!p.migrate_to_current().unwrap());
+}
+
 #[test]
 fn converting_to_an_array_rejects_malformed_scalar_wrappers_atomically() {
     for (kind, valid, invalid) in [

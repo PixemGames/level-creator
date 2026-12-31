@@ -433,6 +433,21 @@ fn refresh_field<'a>(
             out.push(value_from_raw(d, raw)?);
         }
     }
+    // serde_json distinguishes 4.0 from 4. Keep the stored representation of an
+    // unchanged Float so refreshing derived values doesn't dirty the document.
+    if kind == "Float" {
+        let previous = &f["__value"];
+        let previous = if is_array {
+            previous.as_array().map(Vec::as_slice).unwrap_or_default()
+        } else {
+            std::slice::from_ref(previous)
+        };
+        for (old, new) in previous.iter().zip(&mut out) {
+            if old.is_f64() && new.is_i64() && old.as_f64() == new.as_f64() {
+                *new = old.clone();
+            }
+        }
+    }
     // Leave the original wrappers untouched if any conversion above failed.
     // The singular legacy representation needs storage only on its first refresh.
     if !f["realEditorValues"].is_array() {
