@@ -261,10 +261,13 @@ impl EditorApp {
             ctx.request_repaint();
         });
     }
+    pub(super) fn is_saving(&self) -> bool {
+        self.saving.is_some() || self.save_after_atlases.is_some()
+    }
     pub(super) fn is_busy(&self) -> bool {
         self.playtest.configuring()
             || self.loading.is_some()
-            || self.saving.is_some()
+            || self.is_saving()
             || self.holding_save_completion()
             || self.save_failure.is_some()
             || self.application_write.is_some()
@@ -367,6 +370,7 @@ impl EditorApp {
                 }
             }
         }
+        self.continue_atlas_save(ctx);
         if let Some(result) = poll_worker(&mut self.saving) {
             match result {
                 Ok(Ok(mut saved)) => {
@@ -416,6 +420,13 @@ impl EditorApp {
                     let changed_resources = self.changed_resource_files();
                     if !changed_resources.is_empty() {
                         self.changed_resources(ctx, changed_resources);
+                        // The files were published, but an image changed before
+                        // completion reached the UI. Its decode may dirty the
+                        // document again. Keep it open for review.
+                        if self.resource_checks.values().any(|uids| !uids.is_empty()) {
+                            self.pending = None;
+                            self.playtest.cancel_launch();
+                        }
                     }
                     if let Some(project) = &self.project
                         && let Some(path) = &project.path
@@ -518,10 +529,11 @@ impl EditorApp {
 
     fn poll_external_files(&mut self, ctx: &egui::Context) {
         if self.project.is_none() || self.file_snapshot.is_none() {
+            self.file_check = None;
             return;
         }
         const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-        if self.last_file_check.elapsed() >= INTERVAL
+        if !self.allow_close
             && !self.is_busy()
             && self.pending.is_none()
             && !self.stroke
@@ -529,11 +541,32 @@ impl EditorApp {
             && self.level_resize.is_none()
             && !world_form_dialog::is_open(ctx)
         {
-            self.last_file_check = Instant::now();
-            let mut paths = self.changed_document_files();
-            paths.extend(self.changed_resource_files());
-            if !paths.is_empty() {
-                self.changed_resources(ctx, paths);
+            if let Some(result) = poll_worker(&mut self.file_check) {
+                self.last_file_check = Instant::now();
+                if let Ok(paths) = result
+                    && !paths.is_empty()
+                {
+                    self.apply_file_check(ctx, paths);
+                }
+            } else if self.file_check.is_none() && self.last_file_check.elapsed() >= INTERVAL {
+                self.last_file_check = Instant::now();
+                self.sync_image_bindings(ctx);
+                let (Some(project), Some(snapshot)) = (&self.project, &self.file_snapshot) else {
+                    return;
+                };
+                let snapshot = snapshot.clone();
+                let root = project.path.clone();
+                let ctx = ctx.clone();
+                let (tx, rx) = mpsc::channel();
+                self.file_check = Some(rx);
+                std::thread::spawn(move || {
+                    let mut paths =
+                        resources::changed_documents(&snapshot, root.as_deref(), |_| true);
+                    paths.extend(snapshot.changed_resource_files());
+                    if tx.send(paths).is_ok() {
+                        ctx.request_repaint();
+                    }
+                });
             }
         }
         let remaining = INTERVAL.saturating_sub(self.last_file_check.elapsed());
@@ -543,6 +576,17 @@ impl EditorApp {
         } else {
             remaining
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_file_check(&mut self, ctx: &egui::Context) {
+        assert!(self.file_check.is_some());
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        while self.file_check.is_some() && Instant::now() < until {
+            std::thread::yield_now();
+            self.poll_services(ctx);
+        }
+        assert!(self.file_check.is_none());
     }
 
     pub(super) fn start_auto_layer_rebuild(&mut self, ctx: &egui::Context) {
@@ -851,6 +895,7 @@ impl EditorApp {
             return;
         }
         if let Some(paths) = self.external_changes.clone() {
+            let read_only = self.project.as_deref().is_some_and(Project::is_backup);
             project_dialogs::show_dialog(
                 ctx,
                 egui::Id::new("external-file-change"),
@@ -869,7 +914,21 @@ impl EditorApp {
                             && let Some(path) = self.project.as_ref().and_then(|p| p.path.clone())
                         {
                             self.external_changes = None;
-                            self.request(ctx, Action::Open(path));
+                            // Reload supersedes the action that requested the save.
+                            // Let request ask again before discarding local edits.
+                            self.pending = None;
+                            // The backup owns the documents. Its linked original
+                            // only supplies the base for relative resource paths.
+                            let action =
+                                if read_only && let Some(original) = self.backup_original(ctx) {
+                                    Action::OpenBackup {
+                                        backup: path,
+                                        original,
+                                    }
+                                } else {
+                                    Action::Open(path)
+                                };
+                            self.request(ctx, action);
                         }
                         if project_dialogs::action(ui, "Keep my version", false).clicked() {
                             match self
@@ -881,7 +940,9 @@ impl EditorApp {
                                     let remaining = self.changed_document_files();
                                     self.external_changes =
                                         (!remaining.is_empty()).then_some(remaining);
-                                    self.dirty = true;
+                                    if !read_only {
+                                        self.dirty = true;
+                                    }
                                 }
                                 Err(error) => {
                                     self.status = error.to_string();
@@ -1311,6 +1372,79 @@ mod creation_tests {
     }
 
     #[test]
+    fn external_file_poll_defers_changes_and_rechecks_a_reverted_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let mut project = Project::new();
+        project.save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        std::fs::write(&path, "{}").unwrap();
+        app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
+        app.poll_services(&ctx);
+        assert!(app.external_changes.is_none());
+        assert!(!app.is_busy());
+        let result = app
+            .file_check
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(result, std::slice::from_ref(&path));
+        std::fs::write(&path, original).unwrap();
+        let (tx, rx) = mpsc::channel();
+        app.file_check = Some(rx);
+        tx.send(result).unwrap();
+        app.stroke = true;
+        app.poll_services(&ctx);
+        assert!(app.file_check.is_some());
+        app.stroke = false;
+        app.poll_services(&ctx);
+        assert!(app.file_check.is_none());
+        assert!(app.external_changes.is_none());
+    }
+
+    #[test]
+    fn pending_file_check_is_unique_and_does_not_survive_reload_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let mut project = Project::new();
+        project.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        let (tx, rx) = mpsc::channel();
+        app.file_check = Some(rx);
+        app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
+        app.poll_services(&ctx);
+        tx.send(vec![path.clone()]).unwrap();
+        app.set_project(Project::load(&path).unwrap());
+        assert!(app.file_check.is_none());
+        let (tx, rx) = mpsc::channel();
+        app.file_check = Some(rx);
+        app.request(&ctx, Action::Close);
+        assert!(app.project.is_none());
+        assert!(tx.send(vec![path]).is_err());
+    }
+
+    #[test]
+    fn interrupted_file_check_waits_for_the_next_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::new();
+        project.save(dir.path().join("Map.ldtk")).unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        let ctx = egui::Context::default();
+        app.file_check = Some(mpsc::channel().1);
+        app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
+        app.poll_services(&ctx);
+        app.poll_services(&ctx);
+        assert!(app.file_check.is_none() && app.external_changes.is_none());
+    }
+
+    #[test]
     fn external_file_poll_waits_for_unsaved_reload_confirmation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Map.ldtk");
@@ -1329,10 +1463,12 @@ mod creation_tests {
 
         app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
         app.poll_services(&ctx);
+        assert!(app.file_check.is_none());
         assert!(app.external_changes.is_none());
 
         app.pending = None;
         app.poll_services(&ctx);
+        app.wait_for_file_check(&ctx);
         assert_eq!(app.external_changes, Some(vec![path]));
     }
 
@@ -1449,6 +1585,54 @@ mod creation_tests {
             assert_eq!(app.status_error, failed);
             assert_eq!(app.status, expected);
         }
+    }
+
+    #[test]
+    fn a_replaced_atlas_after_publication_cancels_the_pending_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let atlas = dir.path().join("Atlas.png");
+        let mut p = Project::new();
+        p.path = Some(path.clone());
+        image::RgbaImage::new(16, 16).save(&atlas).unwrap();
+        let uid = p.add_tileset(&atlas, 16, 16, 16).unwrap();
+        p.json["defs"]["tilesets"][0]["cachedPixelData"] =
+            serde_json::json!({"opaqueTiles":"0","averageColors":"0000"});
+        p.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.set_project(p);
+        app.dirty = true;
+        app.save(false);
+        app.pending = Some(Action::Close);
+        let saved = app
+            .saving
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        // Simulate a file watcher firing after publish but before UI completion.
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]))
+            .save(&atlas)
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        assert!(tx.send(Ok(saved)).is_ok());
+        app.saving = Some(rx);
+        app.poll_services(&ctx);
+        assert!(app.project.is_some() && app.pending.is_none());
+        app.clear_save_progress();
+        let deadline = Instant::now() + std::time::Duration::from_secs(4);
+        while !app.resource_checks.is_empty() && Instant::now() < deadline {
+            app.assets.poll(&ctx);
+            app.poll_services(&ctx);
+            std::thread::yield_now();
+        }
+        assert!(app.dirty);
+        assert_eq!(
+            app.project.as_ref().unwrap().tileset(uid).unwrap()["cachedPixelData"]["opaqueTiles"],
+            "1"
+        );
     }
 
     #[test]

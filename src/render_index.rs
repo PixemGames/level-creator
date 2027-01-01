@@ -46,12 +46,8 @@ pub(super) fn instance_lookup<'a>(
 type EntityLocation<'a> = (LevelKey, &'a Value, &'a Value);
 type ReferenceSource<'a> = (LevelKey, &'a Value, &'a Value, &'a Value);
 type LinkDefinitions<'a> = HashMap<&'a Value, Vec<&'a Value>>;
-
-#[derive(Default)]
-struct EntityRecords<'a> {
-    targets: HashMap<&'a str, EntityLocation<'a>>,
-    incoming: HashMap<&'a str, Vec<ReferenceSource<'a>>>,
-}
+type EntityLayer<'a> = (LevelKey, &'a Value, &'a [Value]);
+type Incoming<'a> = HashMap<&'a str, Vec<ReferenceSource<'a>>>;
 
 /// Borrowed once per frame by the canvas, neighbouring levels or a palette.
 pub(crate) struct SceneIndex<'a> {
@@ -60,7 +56,9 @@ pub(crate) struct SceneIndex<'a> {
     pub(super) palettes: super::overview::PaletteHashes,
     definitions: OnceCell<EntityDefinitions<'a>>,
     link_definitions: OnceCell<LinkDefinitions<'a>>,
-    records: OnceCell<EntityRecords<'a>>,
+    layers: OnceCell<Vec<EntityLayer<'a>>>,
+    targets: OnceCell<HashMap<&'a str, EntityLocation<'a>>>,
+    incoming: OnceCell<Incoming<'a>>,
     level_fields: OnceCell<FieldIndex<'a>>,
 }
 impl<'a> SceneIndex<'a> {
@@ -71,7 +69,9 @@ impl<'a> SceneIndex<'a> {
             palettes: Default::default(),
             definitions: OnceCell::new(),
             link_definitions: OnceCell::new(),
-            records: OnceCell::new(),
+            layers: OnceCell::new(),
+            targets: OnceCell::new(),
+            incoming: OnceCell::new(),
             level_fields: OnceCell::new(),
         }
     }
@@ -107,18 +107,37 @@ impl<'a> SceneIndex<'a> {
 
     #[cfg(test)]
     pub(super) fn has_records(&self) -> bool {
-        self.records.get().is_some()
+        self.layers.get().is_some()
     }
 
     pub(super) fn target(&self, iid: &str) -> Option<EntityLocation<'a>> {
-        self.records().targets.get(iid).copied()
+        self.targets
+            .get_or_init(|| {
+                let layers = self.entity_layers();
+                let mut targets = HashMap::with_capacity(
+                    layers.iter().map(|(_, _, entities)| entities.len()).sum(),
+                );
+                for &(key, layer, entities) in layers {
+                    for entity in entities {
+                        if let Some(iid) = entity["iid"].as_str() {
+                            targets.insert(iid, (key, layer, entity));
+                        }
+                    }
+                }
+                targets
+            })
+            .get(iid)
+            .copied()
     }
 
     pub(super) fn incoming(&self, iid: &str) -> Option<&[ReferenceSource<'a>]> {
         if self.link_definitions().is_empty() {
             return None;
         }
-        self.records().incoming.get(iid).map(Vec::as_slice)
+        self.incoming
+            .get_or_init(|| self.index_incoming())
+            .get(iid)
+            .map(Vec::as_slice)
     }
 
     pub(super) fn definitions(&self) -> &EntityDefinitions<'a> {
@@ -145,47 +164,54 @@ impl<'a> SceneIndex<'a> {
         })
     }
 
-    fn records(&self) -> &EntityRecords<'a> {
-        self.records.get_or_init(|| self.index_entities())
+    // A scene can draw incoming links without resolving any targets. Share
+    // the layer scan but only build the lookup tables that the scene uses.
+    fn entity_layers(&self) -> &[EntityLayer<'a>] {
+        self.layers.get_or_init(|| {
+            let mut layers = Vec::new();
+            for (key, level) in self.project.iter_level_summaries() {
+                for layer in values(&level["layerInstances"]) {
+                    let entities = values(&layer["entityInstances"]);
+                    if !entities.is_empty() {
+                        layers.push((key, layer, entities));
+                    }
+                }
+            }
+            layers
+        })
     }
 
-    fn index_entities(&self) -> EntityRecords<'a> {
+    fn index_incoming(&self) -> Incoming<'a> {
         let link_definitions = self.link_definitions();
-        let mut records = EntityRecords::default();
-        for (key, level) in self.project.iter_level_summaries() {
-            for layer in values(&level["layerInstances"]) {
-                for entity in values(&layer["entityInstances"]) {
-                    if let Some(iid) = entity["iid"].as_str() {
-                        records.targets.insert(iid, (key, layer, entity));
-                    }
-                    let Some(fields) = link_definitions.get(&entity["defUid"]) else {
-                        continue;
-                    };
-                    let instance = instance_lookup(entity, fields.len());
-                    for &fd in fields {
-                        if let Some(field) = instance(fd) {
-                            let v = &field["__value"];
-                            for value in if fd["isArray"] == true {
-                                values(v)
-                            } else {
-                                std::slice::from_ref(v)
-                            } {
-                                if let Some(iid) =
-                                    value["entityIid"].as_str().or_else(|| value.as_str())
-                                {
-                                    records
-                                        .incoming
-                                        .entry(iid)
-                                        .or_default()
-                                        .push((key, layer, entity, fd));
-                                }
+        let mut incoming = Incoming::new();
+        for &(key, layer, entities) in self.entity_layers() {
+            for entity in entities {
+                let Some(fields) = link_definitions.get(&entity["defUid"]) else {
+                    continue;
+                };
+                let instance = instance_lookup(entity, fields.len());
+                for &fd in fields {
+                    if let Some(field) = instance(fd) {
+                        let v = &field["__value"];
+                        for value in if fd["isArray"] == true {
+                            values(v)
+                        } else {
+                            std::slice::from_ref(v)
+                        } {
+                            if let Some(iid) =
+                                value["entityIid"].as_str().or_else(|| value.as_str())
+                            {
+                                incoming
+                                    .entry(iid)
+                                    .or_default()
+                                    .push((key, layer, entity, fd));
                             }
                         }
                     }
                 }
             }
         }
-        records
+        incoming
     }
 }
 
@@ -312,10 +338,7 @@ mod tests {
         {
             let index = SceneIndex::new(&project);
             assert!(index.incoming("target").is_none());
-            assert!(
-                index.records.get().is_none(),
-                "no entity scan for hidden links"
-            );
+            assert!(!index.has_records(), "no entity scan for hidden links");
             assert_eq!(index.target("target").unwrap().0.level, 0);
             assert!(index.target("missing").is_none());
         }
@@ -323,10 +346,20 @@ mod tests {
             json!("RefLinkBetweenCenters");
         let index = SceneIndex::new(&project);
         let links = index.incoming("target").unwrap();
+        assert!(
+            index.targets.get().is_none(),
+            "incoming links do not need all target IDs"
+        );
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].0.level, 1);
         assert_eq!(links[0].2["iid"], "first");
         assert_eq!(links[1].2["iid"], "second");
         assert_eq!(index.target("target").unwrap().0.level, 0);
+
+        let target_first = SceneIndex::new(&project);
+        assert_eq!(target_first.target("target").unwrap().0.level, 0);
+        assert!(target_first.incoming.get().is_none());
+        assert!(target_first.link_definitions.get().is_none());
+        assert_eq!(target_first.incoming("target").unwrap(), links);
     }
 }

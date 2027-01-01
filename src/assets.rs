@@ -10,6 +10,7 @@ use std::{
 
 const WORKERS: usize = 2;
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const DECODER_UNAVAILABLE: &str = "Image decoder is unavailable";
 
 // A long, narrow atlas can fit the cache but exceed the device's texture limit.
 fn validate_texture_size(ctx: &Context, [width, height]: [usize; 2]) -> Result<(), String> {
@@ -167,8 +168,17 @@ impl Assets {
     }
 
     pub fn poll(&mut self, ctx: &Context) {
-        while let Ok(result) = self.results.try_recv() {
-            self.install_decoded(ctx, result);
+        loop {
+            match self.results.try_recv() {
+                Ok(result) => self.install_decoded(ctx, result),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    for (path, _) in self.pending.drain() {
+                        self.errors.insert(path, DECODER_UNAVAILABLE.into());
+                    }
+                    return;
+                }
+            }
         }
     }
     fn install_decoded(&mut self, ctx: &Context, result: Decoded) {
@@ -197,6 +207,10 @@ impl Assets {
     }
     /// Successful external-image decodes since the previous drain. Stale requests never emit.
     pub fn take_loaded_images(&mut self) -> Vec<(PathBuf, [usize; 2])> {
+        // A later decode may already have evicted this image. The editor
+        // must retry instead of writing an empty color and opacity cache.
+        self.loaded_images
+            .retain(|(path, _)| self.textures.contains_key(path));
         std::mem::take(&mut self.loaded_images)
     }
     #[cfg(test)]
@@ -281,7 +295,9 @@ impl Assets {
             Err(mpsc::TrySendError::Full(_)) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(20));
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(job)) => {
+                self.errors.insert(job.path, DECODER_UNAVAILABLE.into());
+            }
         }
         None
     }
@@ -686,6 +702,52 @@ mod tests {
         .unwrap();
         assets.poll(&ctx);
         assert_eq!(assets.stats().textures, 1);
+    }
+
+    #[test]
+    fn evicted_atlas_does_not_report_pixels_that_are_no_longer_available() {
+        let ctx = Context::default();
+        let mut assets = Assets::default();
+        let path = Path::new("atlas.png");
+        let (jobs, queued) = mpsc::sync_channel(1);
+        assets.jobs = jobs;
+        assets.texture(&ctx, path);
+        assets.install_decoded(
+            &ctx,
+            Decoded {
+                path: path.into(),
+                request: queued.try_recv().unwrap().request,
+                image: Ok((
+                    ColorImage::filled([1, 1], eframe::egui::Color32::RED),
+                    vec![255; 4],
+                )),
+            },
+        );
+        // Another decode can evict a texture before the editor drains notifications.
+        assets.remove_texture(path);
+        assert!(assets.take_loaded_images().is_empty());
+        assert!(assets.texture(&ctx, path).is_none());
+        assert_eq!(assets.stats().pending, 1);
+    }
+
+    #[test]
+    fn decoder_disconnect_finishes_pending_and_future_image_checks() {
+        let ctx = Context::default();
+        let mut assets = Assets::default();
+        let (jobs, queued) = mpsc::sync_channel(1);
+        let (sender, results) = mpsc::sync_channel(1);
+        assets.jobs = jobs;
+        assets.results = results;
+        let pending = Path::new("pending.png");
+        let next = Path::new("next.png");
+        assets.texture(&ctx, pending);
+        drop(queued);
+        drop(sender);
+        assets.poll(&ctx);
+        assert_eq!(assets.stats().pending, 0);
+        assert!(assets.errors.contains_key(pending));
+        assert!(assets.texture(&ctx, next).is_none());
+        assert!(assets.errors.contains_key(next));
     }
 
     #[test]

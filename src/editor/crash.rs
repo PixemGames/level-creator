@@ -31,9 +31,11 @@ impl EditorApp {
         self.loading = None;
         self.loading_progress = None;
         self.saving = None;
+        self.save_after_atlases = None;
         self.clear_save_progress();
         self.exporting = None;
         self.exporting_progress = None;
+        self.file_check = None;
         self.external_changes = None;
         // Discard potentially incomplete history without reverting current JSON.
         self.reset_history();

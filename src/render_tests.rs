@@ -1332,6 +1332,98 @@ fn panning_moves_parallax_tiles_but_clips_them_to_the_fixed_level_edges() {
     }
 }
 
+fn linked_levels() -> (Project, LevelKey, LevelKey) {
+    use serde_json::json;
+    let mut project = Project::new();
+    project.json["worldLayout"] = json!("Free");
+    let target = project.level_keys()[0];
+    let source = project.add_level(None, "West", 256, 256).unwrap();
+    project.add_layer("Targets", "Entities", 16).unwrap();
+    project.add_layer("Sources", "Entities", 16).unwrap();
+    for (key, x) in [(source, -768), (target, -512)] {
+        let level = project.level_mut(key).unwrap();
+        level["worldX"] = json!(x);
+        level["worldY"] = json!(-64);
+    }
+    project.json["defs"]["entities"] = json!([
+        {"uid":101,"identifier":"Source","fieldDefs":[{
+            "uid":103,"__type":"EntityRef","editorAlwaysShow":true,
+            "editorDisplayMode":"RefLinkBetweenCenters","editorLinkStyle":"StraightArrow"
+        }]},
+        {"uid":102,"identifier":"Target"}
+    ]);
+    project.layer_mut(source, 0).unwrap()["entityInstances"] = json!([{
+        "iid":"from","defUid":101,"px":[192,64],
+        "fieldInstances":[{"defUid":103,"__value":{"entityIid":"to"}}]
+    }]);
+    project.layer_mut(target, 1).unwrap()["entityInstances"] = json!([{
+        "iid":"to","defUid":102,"px":[32,64]
+    }]);
+    (project, source, target)
+}
+
+fn link_segments(
+    project: &Project,
+    selected: LevelKey,
+    hidden: &HashSet<i64>,
+    zoom: f32,
+) -> Vec<[Pos2; 2]> {
+    let ctx = egui::Context::default();
+    let mut opts = options(hidden, selected);
+    opts.grid = false;
+    opts.guides = false;
+    opts.rulers = false;
+    // Keep the camera on the shared edge when switching levels.
+    let level = project.level_summary(selected).unwrap();
+    let view = Viewport {
+        center: [-512. - number(level, "worldX", 0.), 64.],
+        zoom,
+    };
+    let (_, out) = frame(&ctx, project, &view, &opts, &mut Assets::default());
+    out.shapes
+        .iter()
+        .filter_map(|shape| match shape.shape {
+            egui::Shape::LineSegment { points, .. } => Some(points),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn cross_level_links_apply_each_endpoint_layer_offset_once() {
+    let (mut project, source, target) = linked_levels();
+    let layer = project.layer_mut(target, 1).unwrap();
+    layer["pxOffsetX"] = 32.into();
+    layer["__pxTotalOffsetX"] = 32.into();
+    let hidden = HashSet::new();
+    for zoom in [0.25, 1., 1.375, 2.] {
+        let outgoing = link_segments(&project, source, &hidden, zoom);
+        assert_eq!(
+            outgoing[0][0],
+            egui::pos2(500. - 56. * zoom, 350. + 8. * zoom)
+        );
+        let incoming = link_segments(&project, target, &hidden, zoom);
+        assert_eq!(incoming[0][0], outgoing[0][0]);
+        assert_eq!(incoming, outgoing);
+    }
+}
+
+#[test]
+fn cross_level_links_require_both_endpoint_layers_to_be_visible() {
+    let (mut project, source, target) = linked_levels();
+    for (selected, remote, index) in [(target, source, 0), (source, target, 1)] {
+        let uid = project.layer(remote, index).unwrap()["layerDefUid"]
+            .as_i64()
+            .unwrap();
+        let visible = HashSet::new();
+        assert!(!link_segments(&project, selected, &visible, 1.).is_empty());
+        assert!(link_segments(&project, selected, &HashSet::from([uid]), 1.).is_empty());
+        project.layer_mut(remote, index).unwrap()["visible"] = false.into();
+        assert!(link_segments(&project, selected, &visible, 1.).is_empty());
+        project.layer_mut(remote, index).unwrap()["visible"] = true.into();
+    }
+}
+
 #[test]
 fn offset_tiles_follow_the_layer_mask_in_level_view_and_the_grid_in_world_view() {
     let mut project = Project::new();

@@ -95,6 +95,7 @@ pub(super) struct Revision {
     source: Option<Arc<Vec<WorldLayer>>>,
     // Shared with undo and background save snapshots until the metadata changes.
     targets: OnceLock<Arc<BTreeSet<String>>>,
+    pub(super) resource_paths: OnceLock<Arc<[String]>>,
 }
 
 impl Revision {
@@ -103,6 +104,7 @@ impl Revision {
             summary,
             source: None,
             targets: OnceLock::new(),
+            resource_paths: OnceLock::new(),
         })
     }
 
@@ -370,6 +372,7 @@ pub(super) fn index(
         summary,
         source: Some(Arc::new(buffers)),
         targets: OnceLock::new(),
+        resource_paths: OnceLock::new(),
     }))
 }
 
@@ -469,6 +472,7 @@ impl Document {
         self.decoded.take();
         let revision = Arc::make_mut(&mut self.revision);
         revision.targets.take();
+        revision.resource_paths.take();
         &mut revision.summary
     }
 

@@ -43,7 +43,7 @@ fn document_paths(project: &Project) -> HashSet<PathBuf> {
 pub(super) fn is_missing_file(path: &Path) -> bool {
     std::fs::exists(path).is_ok_and(|exists| !exists)
 }
-fn atlas_paths(project: &Project) -> Vec<(PathBuf, i64)> {
+pub(super) fn atlas_paths(project: &Project) -> Vec<(PathBuf, i64)> {
     project.json["defs"]["tilesets"]
         .as_array()
         .into_iter()
@@ -56,10 +56,9 @@ fn atlas_paths(project: &Project) -> Vec<(PathBuf, i64)> {
         })
         .collect()
 }
-fn background_paths(project: &Project) -> impl Iterator<Item = PathBuf> + '_ {
+pub(super) fn background_paths(project: &Project) -> impl Iterator<Item = PathBuf> + '_ {
     project
-        .level_keys()
-        .into_iter()
+        .iter_level_keys()
         .filter_map(|key| project.level_summary(key)?.get("bgRelPath")?.as_str())
         .map(|relative| clean(&canvas::asset_path(project, relative)))
 }
@@ -185,6 +184,55 @@ fn atlas_reload_patch(assets: &mut Assets, path: &Path, size: [usize; 2], def: &
     json!({"pxWid":width,"pxHei":height,"tileGridSize":grid,"padding":stored_padding,"spacing":spacing,"cachedPixelData":pixels})
 }
 
+fn update_atlas_pixels(p: &mut Project, uid: i64, pixels: Value) -> ldtk_core::Result<()> {
+    let def = p.json["defs"]["tilesets"]
+        .as_array_mut()
+        .and_then(|defs| defs.iter_mut().find(|def| def["uid"] == uid))
+        .ok_or_else(|| ldtk_core::Error::Invalid("tileset no longer exists".into()))?;
+    let opacity_changed = def["cachedPixelData"]["opaqueTiles"] != pixels["opaqueTiles"];
+    def["cachedPixelData"] = pixels;
+    if !opacity_changed {
+        return Ok(());
+    }
+    let levels = p
+        .level_keys()
+        .into_iter()
+        .filter(|key| {
+            p.level_summary(*key)
+                .and_then(|level| level["layerInstances"].as_array())
+                .is_some_and(|layers| {
+                    layers.iter().any(|layer| {
+                        layer["__tilesetDefUid"] == uid
+                            && matches!(layer["__type"].as_str(), Some("IntGrid" | "AutoLayer"))
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    for key in levels {
+        p.rebuild_auto_layers(key)?;
+    }
+    Ok(())
+}
+
+fn update_backup_atlas(
+    p: &mut Project,
+    uid: i64,
+    mut patch: Value,
+    geometry_changed: bool,
+) -> ldtk_core::Result<()> {
+    if !geometry_changed {
+        return update_atlas_pixels(p, uid, patch["cachedPixelData"].take());
+    }
+    let mode = ldtk_core::TilesetRemap::AtlasCoordinates;
+    if p.animation_remap_risk(uid, &patch, mode)?.is_some() {
+        return Err(ldtk_core::Error::Invalid(
+            "Atlas resize would invalidate tile animations".into(),
+        ));
+    }
+    p.update_tileset_definition_with_policy(uid, &patch, mode, false)?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct RelocatedAtlases {
     patches: Vec<(i64, Value)>,
@@ -229,26 +277,53 @@ fn prepare_relocated_atlases(
     Ok(result)
 }
 
+pub(super) fn changed_documents(
+    snapshot: &ldtk_core::FilesystemSnapshot,
+    root: Option<&Path>,
+    include: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let root_missing = root.is_some_and(is_missing_file);
+    let changed = match snapshot.changed_files_matching(|p| snapshot.is_document(p) && include(p)) {
+        Ok(paths) => paths,
+        // A document we cannot verify must also be resolved before saving.
+        Err(ldtk_core::Error::Io { path, .. }) => vec![path],
+        Err(_) => return Vec::new(),
+    };
+    changed
+        .into_iter()
+        .filter(|path| !root_missing || !is_missing_file(path))
+        .collect()
+}
+
 impl EditorApp {
     pub(super) fn changed_document_files(&self) -> Vec<PathBuf> {
-        let Some(project) = &self.project else {
+        let (Some(project), Some(snapshot)) = (&self.project, &self.file_snapshot) else {
             return Vec::new();
         };
-        let root_missing = project.path.as_deref().is_some_and(is_missing_file);
-        let Some(snapshot) = &self.file_snapshot else {
-            return Vec::new();
-        };
-        let changed = match snapshot.changed_files_matching(|p| snapshot.is_document(p)) {
-            Ok(paths) => paths,
-            // A document we cannot verify must also be resolved before saving.
-            Err(ldtk_core::Error::Io { path, .. }) => vec![path],
-            Err(_) => return Vec::new(),
-        };
-        changed
-            .into_iter()
-            .filter(|path| !root_missing || !is_missing_file(path))
-            .collect()
+        changed_documents(snapshot, project.path.as_deref(), |_| true)
     }
+
+    pub(super) fn apply_file_check(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let (Some(project), Some(snapshot)) = (&self.project, &self.file_snapshot) else {
+            return;
+        };
+        // The worker already scanned the project. Recheck only this batch
+        // against the current baseline: a save or undo can supersede a reply.
+        let candidates: HashSet<_> = paths.into_iter().collect();
+        let reported = |path: &Path| candidates.contains(path);
+        let resources = snapshot.changed_resource_files_matching(reported);
+        let conflicts = if self.external_changes.is_none() {
+            changed_documents(snapshot, project.path.as_deref(), reported)
+        } else {
+            Vec::new()
+        };
+        if !resources.is_empty() {
+            self.reload_resources(ctx, resources, conflicts);
+        } else if !conflicts.is_empty() {
+            self.external_changes = Some(conflicts);
+        }
+    }
+
     pub(super) fn changed_resource_files(&self) -> Vec<PathBuf> {
         self.file_snapshot
             .as_ref()
@@ -268,6 +343,7 @@ impl EditorApp {
             &[("path", &path.to_string_lossy()), ("error", &error)],
         );
         self.status_error = true;
+        self.resource_error_status = Some((path.clone(), self.status.clone()));
         // Original backup inspection does not offer to relink missing files.
         if !ldtk_core::exports::image_source_exists(&path)
             && self.project.as_deref().is_some_and(Project::is_backup)
@@ -297,6 +373,20 @@ impl EditorApp {
         let path = clean(path);
         self.resource_missing
             .retain(|entry| clean(&entry.0) != path);
+    }
+    fn resource_loaded(&mut self, path: &Path) {
+        self.ignore_resource(path);
+        // Retrying dismisses the dialog before decoding completes. Only clear
+        // this file's own notification, never a later save or loading error.
+        if let Some((_, message)) = self
+            .resource_error_status
+            .take_if(|(failed, _)| failed == path)
+            && self.status_error
+            && self.status == message
+        {
+            self.status.clear();
+            self.status_error = false;
+        }
     }
     pub(super) fn relocate_resource(
         &mut self,
@@ -407,12 +497,12 @@ impl EditorApp {
                 ));
             }
             for (uid, patch) in images.patches {
-                project.update_tileset_definition_with_policy(
-                    uid,
-                    &patch,
-                    ldtk_core::TilesetRemap::AtlasCoordinates,
-                    true,
-                )?;
+                let mode = ldtk_core::TilesetRemap::AtlasCoordinates;
+                if confirmed {
+                    project.update_tileset_after_animation_confirmation(uid, &patch, mode)?;
+                } else {
+                    project.update_tileset_definition_with_policy(uid, &patch, mode, false)?;
+                }
             }
             Ok(())
         });
@@ -421,6 +511,7 @@ impl EditorApp {
         }
         self.ignore_resource(&old);
         self.resource_checks.remove(&old);
+        self.rejected_atlases.remove(&old);
         self.assets.invalidate(&old);
         self.changed_resources(ctx, vec![new]);
         true
@@ -469,7 +560,83 @@ impl EditorApp {
         }
         self.pump_resources(ctx);
     }
+    // A new definition can reuse a watched image, and a changed path can be
+    // absent from the on-disk project. Track both halves of the binding.
+    pub(super) fn sync_image_bindings(&mut self, ctx: &egui::Context) {
+        let Some(project) = self.project.as_deref() else {
+            return;
+        };
+        let current: HashSet<_> = atlas_paths(project).into_iter().collect();
+        let backgrounds: HashSet<_> = background_paths(project).collect();
+        if current == self.atlas_bindings && backgrounds == self.background_bindings {
+            return;
+        }
+        let background_only = |path: &PathBuf| !current.iter().any(|(atlas, _)| atlas == path);
+        // Ignore late decode errors for removed backgrounds. Other levels
+        // and tileset definitions may still need the same request.
+        for path in self.background_bindings.difference(&backgrounds) {
+            if background_only(path) {
+                self.resource_checks.remove(path);
+                self.assets.invalidate(path);
+            }
+        }
+        // A new background may already be cached by the canvas when its
+        // first watch is installed. Shared atlases have their own checks.
+        let changed = current
+            .difference(&self.atlas_bindings)
+            .map(|(path, _)| path.clone())
+            .chain(
+                backgrounds
+                    .difference(&self.background_bindings)
+                    .filter(|path| background_only(path))
+                    .cloned(),
+            )
+            .collect();
+        self.atlas_bindings = current;
+        self.background_bindings = backgrounds;
+        self.changed_resources(ctx, changed);
+    }
+
+    pub(super) fn refresh_save_atlases(&mut self, ctx: &egui::Context) {
+        self.sync_image_bindings(ctx);
+        let Some(project) = self.project.as_deref() else {
+            return;
+        };
+        // A save can beat the background file poll or the image decoder.
+        // Only atlases affect automatic tile coverage and the saved color cache.
+        let atlases: HashSet<_> = self.atlas_bindings.iter().map(|(p, _)| p.clone()).collect();
+        if atlases.is_empty() {
+            return;
+        }
+        // The read-only preview never mutates a backup's pixel cache. Validate
+        // all of its atlases against the separate Save As copy.
+        if project.is_backup() {
+            self.changed_resources(ctx, atlases.into_iter().collect());
+            return;
+        }
+        let Some(snapshot) = &self.file_snapshot else {
+            return;
+        };
+        let mut changed = snapshot.changed_resource_files_matching(|path| atlases.contains(path));
+        // The watcher acknowledges a file change before decoding. Retry rejected
+        // edits on save even when the same image is still on disk.
+        changed.extend(self.rejected_atlases.intersection(&atlases).cloned());
+        if !changed.is_empty() {
+            self.changed_resources(ctx, changed);
+        }
+    }
     pub(super) fn changed_resources(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        // Direct refreshes (including save) have no preceding worker scan.
+        let conflicts = self.changed_document_files();
+        self.reload_resources(ctx, paths, conflicts);
+    }
+
+    fn reload_resources(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        mut conflicts: Vec<PathBuf>,
+    ) {
         let Some(project) = &self.project else {
             return;
         };
@@ -479,7 +646,6 @@ impl EditorApp {
         let backgrounds = background_paths(project).collect::<HashSet<_>>();
         let backup = project.is_backup();
         let root_missing = project.path.as_deref().is_some_and(is_missing_file);
-        let mut conflicts = self.changed_document_files();
         let paths: BTreeSet<_> = paths.into_iter().map(|path| clean(&path)).collect();
         if let Some(snapshot) = &mut self.file_snapshot {
             project.refresh_resource_watches(snapshot, &paths);
@@ -515,12 +681,16 @@ impl EditorApp {
                     Some("png" | "jpg" | "jpeg" | "gif" | "ase" | "aseprite")
                 )
             {
+                // Invalidate stale decisions immediately, including during a
+                // pending or failed decode of the replacement image.
+                self.atlas_remaps
+                    .retain(|pending| !uids.iter().any(|&uid| pending.external_update_for(uid)));
                 self.resource_checks.insert(path, uids);
             }
         }
         for path in enum_files {
             if self.begin_enum_sync(ctx, path.clone()) {
-                self.ignore_resource(&path);
+                self.resource_loaded(&path);
             } else {
                 self.resource_failure(ctx, path, Vec::new(), self.status.clone());
             }
@@ -532,18 +702,38 @@ impl EditorApp {
         self.pump_resources(ctx);
     }
     pub(super) fn pump_resources(&mut self, ctx: &egui::Context) {
+        self.pump_resource_checks(ctx, None);
+    }
+    // Missing artwork still allows saving. Failed or unconfirmed edits to
+    // the document itself must stop a pending save-and-close operation.
+    pub(super) fn pump_resource_checks(
+        &mut self,
+        ctx: &egui::Context,
+        mut backup_copy: Option<&mut Project>,
+    ) -> bool {
         if self.is_busy() || self.stroke || self.gesture.is_some() || self.level_resize.is_some() {
-            return;
+            return true;
         }
+        let mut ready = true;
+        let mut images = self.assets.take_loaded_images();
         for path in self.resource_checks.keys() {
-            self.assets.texture(ctx, path);
+            // A second scan can see a cached texture after its original load event.
+            if let Some(texture) = self.assets.texture(ctx, path)
+                && !images.iter().any(|(loaded, _)| loaded == path)
+            {
+                images.push((path.clone(), texture.size()));
+            }
         }
-        let images = self.assets.take_loaded_images();
         for (path, size) in images {
-            let Some(uids) = self.resource_checks.remove(&clean(&path)) else {
+            let checked = clean(&path);
+            let Some(uids) = self.resource_checks.remove(&checked) else {
                 continue;
             };
-            self.ignore_resource(&path);
+            self.resource_loaded(&checked);
+            self.rejected_atlases.remove(&checked);
+            if backup_copy.is_none() && self.project.as_deref().is_some_and(Project::is_backup) {
+                continue;
+            }
             for uid in uids {
                 let Some(def) = self
                     .project
@@ -559,15 +749,22 @@ impl EditorApp {
                 else {
                     continue;
                 };
-                self.atlas_remaps
-                    .retain(|pending| !pending.external_update_for(uid));
                 let geometry_changed = def["pxWid"].as_u64() != Some(size[0] as u64)
                     || def["pxHei"].as_u64() != Some(size[1] as u64);
                 let mut patch = atlas_reload_patch(&mut self.assets, &path, size, &def);
                 if !geometry_changed && def["cachedPixelData"] == patch["cachedPixelData"] {
                     continue;
                 }
-                if geometry_changed {
+                let applied = if let Some(copy) = backup_copy.as_deref_mut() {
+                    match update_backup_atlas(copy, uid, patch, geometry_changed) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            self.status = error.to_string();
+                            self.status_error = true;
+                            false
+                        }
+                    }
+                } else if geometry_changed {
                     self.request_tileset_remap(
                         ctx,
                         TilesetUpdate {
@@ -578,45 +775,26 @@ impl EditorApp {
                             external: true,
                             reload: None,
                         },
-                    );
+                    )
                 } else {
                     let pixels = patch["cachedPixelData"].take();
-                    let opacity_changed =
-                        def["cachedPixelData"]["opaqueTiles"] != pixels["opaqueTiles"];
                     self.edit("Atlas pixel data updated", |p| {
-                        let def = p.json["defs"]["tilesets"]
-                            .as_array_mut()
-                            .and_then(|defs| defs.iter_mut().find(|def| def["uid"] == uid))
-                            .ok_or_else(|| {
-                                ldtk_core::Error::Invalid("tileset no longer exists".into())
-                            })?;
-                        def["cachedPixelData"] = pixels;
-                        if !opacity_changed {
-                            return Ok(());
-                        }
-                        let levels = p
-                            .level_keys()
-                            .into_iter()
-                            .filter(|key| {
-                                p.level_summary(*key)
-                                    .and_then(|level| level["layerInstances"].as_array())
-                                    .is_some_and(|layers| {
-                                        layers.iter().any(|layer| {
-                                            layer["__tilesetDefUid"] == uid
-                                                && matches!(
-                                                    layer["__type"].as_str(),
-                                                    Some("IntGrid" | "AutoLayer")
-                                                )
-                                        })
-                                    })
-                            })
-                            .collect::<Vec<_>>();
-                        for key in levels {
-                            p.rebuild_auto_layers(key)?;
-                        }
-                        Ok(())
-                    });
+                        update_atlas_pixels(p, uid, pixels)
+                    })
+                    .is_some()
+                };
+                if !applied
+                    && !self
+                        .atlas_remaps
+                        .iter()
+                        .any(|pending| pending.external_update_for(uid))
+                {
+                    self.rejected_atlases.insert(checked.clone());
+                    if self.status_error {
+                        self.resource_error_status = Some((checked.clone(), self.status.clone()));
+                    }
                 }
+                ready &= applied;
             }
         }
         let failed = self
@@ -631,11 +809,13 @@ impl EditorApp {
             .collect::<Vec<_>>();
         for (path, error) in failed {
             let uids = self.resource_checks.remove(&path).unwrap_or_default();
+            self.rejected_atlases.remove(&path);
             self.resource_failure(ctx, path, uids, error);
         }
         if !self.resource_checks.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
         }
+        ready
     }
     pub(super) fn resource_dialog(&mut self, ctx: &egui::Context) {
         if self.show_layer_dialog(ctx) || self.atlas_remap_dialog(ctx) {
@@ -857,7 +1037,9 @@ mod tests {
         app.set_project(p);
         std::fs::write(&path, r#"{"State":["Idle","Run"]}"#).unwrap();
         app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
-        app.poll_services(&egui::Context::default());
+        let ctx = egui::Context::default();
+        app.poll_services(&ctx);
+        app.wait_for_file_check(&ctx);
         assert!(
             app.external_changes.is_none(),
             "An enum JSON file is not a project document"
@@ -867,6 +1049,59 @@ mod tests {
             "Run"
         );
     }
+    #[test]
+    fn delayed_file_check_does_not_reload_an_already_refreshed_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let atlas = dir.path().join("Atlas.png");
+        image::RgbaImage::new(16, 16).save(&atlas).unwrap();
+        let mut project = Project::new();
+        project.add_tileset(&atlas, 16, 16, 16).unwrap();
+        project.save(dir.path().join("Map.ldtk")).unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        image::RgbaImage::new(32, 16).save(&atlas).unwrap();
+        let changed = app.changed_resource_files();
+        assert_eq!(changed, std::slice::from_ref(&atlas));
+        app.file_snapshot
+            .as_mut()
+            .unwrap()
+            .refresh_resource_file(&atlas)
+            .unwrap();
+        app.apply_file_check(&egui::Context::default(), changed);
+        assert!(app.resource_checks.is_empty() && app.external_changes.is_none());
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn file_poll_rechecks_only_reported_changes_and_keeps_later_edits_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let first = dir.path().join("A.png");
+        let second = dir.path().join("B.png");
+        let mut project = Project::new();
+        for file in [&first, &second] {
+            image::RgbaImage::new(16, 16).save(file).unwrap();
+            project.add_tileset(file, 16, 16, 16).unwrap();
+        }
+        project.save(&path).unwrap();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        image::RgbaImage::new(32, 16).save(&first).unwrap();
+        let batch = app.changed_resource_files();
+        assert_eq!(batch, [first]);
+
+        // A second writer can save between the worker reply and the UI frame.
+        image::RgbaImage::new(32, 16).save(&second).unwrap();
+        std::fs::write(&path, b"external edit").unwrap();
+        let ctx = egui::Context::default();
+        app.apply_file_check(&ctx, batch);
+        assert_eq!(app.changed_resource_files(), std::slice::from_ref(&second));
+        assert_eq!(app.changed_document_files(), std::slice::from_ref(&path));
+        app.apply_file_check(&ctx, vec![path.clone(), second]);
+        assert_eq!(app.external_changes, Some(vec![path]));
+        assert!(app.changed_resource_files().is_empty());
+    }
+
     #[test]
     fn resized_external_atlas_updates_geometry_and_remaps_existing_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -974,6 +1209,329 @@ mod missing_tests {
         )
     }
 
+    fn finish_atlas_save(app: &mut EditorApp, ctx: &egui::Context) {
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        while app.is_busy() && Instant::now() < until {
+            app.assets.poll(ctx);
+            app.poll_services(ctx);
+            std::thread::yield_now();
+        }
+        assert!(!app.is_busy(), "atlas checks must not stall a save");
+    }
+
+    #[test]
+    fn new_atlas_references_are_checked_before_polling_or_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let atlas = dir.path().join("Sheet.png");
+        let replacement = dir.path().join("Replaced.png");
+        let opaque = image::RgbaImage::from_pixel(16, 16, image::Rgba([255; 4]));
+        opaque.save(&atlas).unwrap();
+        opaque.save(&replacement).unwrap();
+        let mut p = Project::new();
+        p.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.repaint = Some(ctx.clone());
+        app.set_project(p);
+        let add = |p: &mut Project| p.add_tileset(&atlas, 16, 16, 16);
+        let uid = app.edit("Import", add).unwrap();
+        app.save(false);
+        finish_atlas_save(&mut app, &ctx);
+        let cached = |uid| {
+            Project::load(&path).unwrap().tileset(uid).unwrap()["cachedPixelData"]["opaqueTiles"]
+                .clone()
+        };
+        assert_eq!(cached(uid), "1");
+
+        // A second definition using an already monitored file has its own cache.
+        let other = app.edit("Import again", add).unwrap();
+        app.edit("Switch image", |p| {
+            p.update_tileset_definition(uid, &json!({"relPath":"Replaced.png"}))
+        })
+        .unwrap();
+        app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
+        app.poll_services(&ctx);
+        app.wait_for_file_check(&ctx);
+        pump_until(&mut app, &ctx, |a| a.resource_checks.is_empty());
+        assert_eq!(
+            app.project.as_ref().unwrap().tileset(other).unwrap()["cachedPixelData"]["opaqueTiles"],
+            "1"
+        );
+        image::RgbaImage::new(16, 16).save(&replacement).unwrap();
+        assert_eq!(app.changed_resource_files(), [replacement]);
+        app.save(false);
+        finish_atlas_save(&mut app, &ctx);
+        assert_eq!(cached(uid), "0");
+        assert_eq!(cached(other), "1");
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn saving_refreshes_pending_atlases_without_ignoring_document_conflicts_or_blocking_on_errors()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let atlas = dir.path().join("Atlas.png");
+        let mut p = Project::new();
+        p.path = Some(path.clone());
+        p.add_tileset(&atlas, 16, 16, 16).unwrap();
+        image::RgbaImage::new(16, 16).save(&atlas).unwrap();
+        p.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.repaint = Some(ctx.clone());
+        app.set_project(p);
+        app.resource_scan(&ctx);
+        pump_until(&mut app, &ctx, |a| a.resource_checks.is_empty());
+        app.resource_scan(&ctx);
+        assert!(
+            app.resource_checks.is_empty(),
+            "a cached atlas is already available"
+        );
+        std::fs::write(&atlas, b"invalid").unwrap();
+        app.save(false);
+        assert!(app.is_saving());
+        finish_atlas_save(&mut app, &ctx);
+        assert!(!app.dirty && !app.resource_missing.is_empty());
+        image::RgbaImage::new(16, 16).save(&atlas).unwrap();
+        app.save(false);
+        assert!(app.save_after_atlases.is_some());
+        std::fs::write(&path, b"external change").unwrap();
+        finish_atlas_save(&mut app, &ctx);
+        assert_eq!(std::fs::read(&path).unwrap(), b"external change");
+        assert_eq!(app.external_changes, Some(vec![path]));
+    }
+
+    #[test]
+    fn saving_tracks_lost_access_and_recovers_even_when_the_same_bytes_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let atlas = dir.path().join("Atlas.png");
+        let image = image::RgbaImage::new(16, 16);
+        image.save(&atlas).unwrap();
+        let mut p = Project::new();
+        p.path = Some(path.clone());
+        p.add_tileset(&atlas, 16, 16, 16).unwrap();
+        p.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.repaint = Some(ctx.clone());
+        app.set_project(p);
+        for readable in [false, true] {
+            if readable {
+                std::fs::remove_dir(&atlas).unwrap();
+                image.save(&atlas).unwrap();
+            } else {
+                std::fs::remove_file(&atlas).unwrap();
+                std::fs::create_dir(&atlas).unwrap();
+            }
+            assert_eq!(app.changed_resource_files(), std::slice::from_ref(&atlas));
+            app.edit("Local edit", |p| {
+                p.json["doc"] = json!(readable.to_string());
+                Ok(())
+            })
+            .unwrap();
+            app.save(false);
+            finish_atlas_save(&mut app, &ctx);
+            assert!(!app.dirty && app.save_failure.is_none());
+            assert_eq!(app.resource_missing.is_empty(), readable);
+            assert!(app.changed_resource_files().is_empty());
+            assert_eq!(
+                Project::load(&path).unwrap().json["doc"],
+                readable.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn saving_refreshes_without_discarding_references_if_an_external_sheet_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let atlas = dir.path().join("Sheet.png");
+        image::RgbaImage::new(32, 16).save(&atlas).unwrap();
+        let mut p = Project::new();
+        p.path = Some(path.clone());
+        let uid = p.add_tileset(&atlas, 16, 32, 16).unwrap();
+        let layer = p.add_layer("Auto", "IntGrid", 16).unwrap();
+        p.assign_tileset(layer, uid).unwrap();
+        let group = p.add_auto_rule_group(layer, "Rules").unwrap();
+        let rule = p.add_auto_rule(layer, group, 1).unwrap();
+        p.update_auto_rule(
+            layer,
+            group,
+            rule,
+            &json!({"pattern":[1],"tileRectsIds":[[1]]}),
+        )
+        .unwrap();
+        p.paint_int_grid(p.level_keys()[0], 0, 0, 0, 1).unwrap();
+        p.save(&path).unwrap();
+        let disk = std::fs::read(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.repaint = Some(ctx.clone());
+        app.set_project(p);
+        app.dirty = true;
+        app.project.as_mut().unwrap().json["doc"] = json!("unsaved change");
+        let before = app.project.as_ref().unwrap().json.clone();
+        image::RgbaImage::new(16, 16).save(&atlas).unwrap();
+        for attempt in 1..=2 {
+            app.save(false);
+            app.pending = Some(Action::Close);
+            finish_atlas_save(&mut app, &ctx);
+            assert!(
+                std::fs::read(&path).unwrap() == disk,
+                "a failed remap must not publish the project on attempt {attempt}"
+            );
+            assert!(app.dirty && app.pending.is_none());
+            assert!(app.project.as_ref().unwrap().json == before);
+            assert!(
+                app.status_error && app.status.contains("discard"),
+                "{}",
+                app.status
+            );
+        }
+        image::RgbaImage::new(32, 16).save(&atlas).unwrap();
+        app.changed_resources(&ctx, vec![atlas]);
+        pump_until(&mut app, &ctx, |a| a.resource_checks.is_empty());
+        assert!(app.rejected_atlases.is_empty() && !app.status_error);
+        app.save(false);
+        finish_atlas_save(&mut app, &ctx);
+        let restored = Project::load(&path).unwrap();
+        assert_eq!(restored.json["doc"], "unsaved change");
+        assert_eq!(restored.tileset(uid).unwrap()["pxWid"], 32);
+        assert_eq!(
+            restored.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"][0]["tileRectsIds"],
+            json!([[1]])
+        );
+    }
+
+    #[test]
+    fn saving_refreshes_composite_opacity_before_exporting_auto_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let top = dir.path().join("Top.png");
+        let bottom = dir.path().join("Bottom.png");
+        let atlas = dir.path().join("Sheet.png");
+        let recipe = json!({
+            "version":1, "tileSize":16, "columns":2, "rows":1,
+            "sources":{
+                "Top.png":{"columns":1,"rows":1,"runs":[[0,0,1]]},
+                "Bottom.png":{"columns":1,"rows":1,"runs":[[0,1,1]]}
+            },
+            "atlases":{"Sheet.png":["Top.png","Bottom.png"]}
+        });
+        std::fs::write(dir.path().join("atlas.json"), recipe.to_string()).unwrap();
+        let paint = |path: &Path, color| {
+            image::RgbaImage::from_pixel(16, 16, image::Rgba(color))
+                .save(path)
+                .unwrap();
+        };
+        paint(&top, [0, 255, 0, 255]);
+        paint(&bottom, [255, 0, 0, 255]);
+        let mut p = Project::new();
+        p.path = Some(path.clone());
+        p.json["imageExportMode"] = json!("OneImagePerLayer");
+        let uid = p.add_tileset(&atlas, 16, 32, 16).unwrap();
+        p.json["defs"]["tilesets"][0]["cachedPixelData"] =
+            json!({"opaqueTiles":"11","averageColors":"f0f0ff00"});
+        let layer = p.add_layer("Auto", "IntGrid", 16).unwrap();
+        p.assign_tileset(layer, uid).unwrap();
+        let group = p.add_auto_rule_group(layer, "Rules").unwrap();
+        for tile in [0, 1] {
+            let rule = p.add_auto_rule(layer, group, 1).unwrap();
+            p.update_auto_rule(
+                layer,
+                group,
+                rule,
+                &json!({"pattern":[1],"tileRectsIds":[[tile]],"breakOnMatch":false}),
+            )
+            .unwrap();
+        }
+        p.paint_int_grid(p.level_keys()[0], 0, 0, 0, 1).unwrap();
+        p.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::empty();
+        app.repaint = Some(ctx.clone());
+        app.set_project(p);
+        for (queued, color, cache, count, rendered) in [
+            (false, [0, 0, 255, 255], "f00fff00", 1, [0, 0, 255, 255]),
+            (true, [0, 0, 0, 0], "0000ff00", 2, [255, 0, 0, 255]),
+        ] {
+            paint(&top, color);
+            let bytes = std::fs::read(&top).unwrap();
+            if queued {
+                app.changed_resources(&ctx, app.changed_resource_files());
+                assert!(app.resource_checks.contains_key(&atlas));
+            }
+            app.save(false);
+            finish_atlas_save(&mut app, &ctx);
+            let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                stored["defs"]["tilesets"][0]["cachedPixelData"]["averageColors"],
+                cache
+            );
+            assert_eq!(
+                stored["levels"][0]["layerInstances"][0]["autoLayerTiles"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count
+            );
+            let result = image::open(dir.path().join("Map/png/Level_0__Auto.png"))
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(result.get_pixel(4, 4).0, rendered);
+            assert_eq!(std::fs::read(&top).unwrap(), bytes);
+            assert!(
+                !atlas.exists() && !app.dirty && !app.is_busy() && app.resource_checks.is_empty()
+            );
+        }
+
+        // Save As must refresh the copy while the backup stays read-only.
+        let backup = app
+            .project
+            .as_ref()
+            .unwrap()
+            .backup()
+            .unwrap()
+            .unwrap()
+            .join("Map.ldtk");
+        let original = std::fs::read(&path).unwrap();
+        let archived = std::fs::read(&backup).unwrap();
+        for pending in [true, false] {
+            paint(&top, [0, 255, 0, 255]);
+            let copy = dir.path().join(format!("copy-{pending}.ldtk"));
+            app.set_project(Project::load_backup(&backup, &path).unwrap());
+            app.resource_scan(&ctx);
+            if !pending {
+                pump_until(&mut app, &ctx, |a| a.resource_checks.is_empty());
+                assert_eq!(
+                    app.project.as_ref().unwrap().tileset(uid).unwrap()["cachedPixelData"]["opaqueTiles"],
+                    "01"
+                );
+                assert!(!app.dirty);
+            }
+            app.save_to(&ctx, copy.clone());
+            finish_atlas_save(&mut app, &ctx);
+            assert!(copy.exists(), "{}", app.status);
+            let saved = Project::load(&copy).unwrap();
+            assert_eq!(
+                saved.tileset(uid).unwrap()["cachedPixelData"]["opaqueTiles"],
+                "11"
+            );
+            assert_eq!(
+                saved.layer(saved.level_keys()[0], 0).unwrap()["autoLayerTiles"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::read(&backup).unwrap(), archived);
+        }
+    }
+
     #[test]
     fn composite_atlas_loads_cleanly_and_refreshes_on_source_edit() {
         let dir = tempfile::tempdir().unwrap();
@@ -992,8 +1550,13 @@ mod missing_tests {
         };
         paint([255, 0, 0, 255]);
         let mut p = Project::new();
-        p.path = Some(dir.path().join("map.ldtk"));
+        let maps = dir.path().join("maps");
+        std::fs::create_dir(&maps).unwrap();
+        p.path = Some(maps.join("map.ldtk"));
         let uid = p.add_tileset(&atlas, 16, 16, 16).unwrap();
+        let relative = p.tileset(uid).unwrap()["relPath"].as_str().unwrap();
+        assert_eq!(relative, "../Sheet.png");
+        let canvas_path = canvas::asset_path(&p, relative);
         p.json["defs"]["tilesets"][0]["cachedPixelData"] =
             json!({"opaqueTiles":"1","averageColors":"ff00"});
         p.save(p.path.clone().unwrap()).unwrap();
@@ -1004,20 +1567,40 @@ mod missing_tests {
         pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
         assert!(app.resource_missing.is_empty());
         assert!(!app.dirty);
+        // Request the same image as the canvas after the initial resource scan.
+        app.assets.texture(&ctx, &canvas_path);
+        pump_until(&mut app, &ctx, |app| app.assets.stats().pending == 0);
         assert_eq!(
-            app.assets.average_tile_color(&atlas, [0; 2], [16; 2]),
+            app.assets.average_tile_color(&canvas_path, [0; 2], [16; 2]),
             Some([255, 0, 0, 255])
         );
+
+        // A temporarily missing source can return with identical pixels.
+        std::fs::remove_file(&source).unwrap();
+        app.apply_file_check(&ctx, app.changed_resource_files());
+        pump_until(&mut app, &ctx, |app| !app.resource_missing.is_empty());
+        assert!(app.status_error);
+        paint([255, 0, 0, 255]);
+        app.apply_file_check(&ctx, app.changed_resource_files());
+        pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
+        assert!(app.resource_missing.is_empty() && app.assets.errors.is_empty());
+        assert!(!app.status_error && !app.dirty);
 
         paint([0, 255, 0, 255]);
         app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
         app.poll_services(&ctx);
+        app.wait_for_file_check(&ctx);
         pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
         assert!(app.external_changes.is_none());
         assert!(app.resource_missing.is_empty());
         let def = app.project.as_ref().unwrap().tileset(uid).unwrap();
-        assert_eq!(def["relPath"], "Sheet.png");
+        assert_eq!(def["relPath"], "../Sheet.png");
         assert_eq!(def["cachedPixelData"]["averageColors"], "f0f0");
+        assert_eq!(
+            app.assets.average_tile_color(&canvas_path, [0; 2], [16; 2]),
+            Some([0, 255, 0, 255])
+        );
+        assert_eq!(app.assets.stats().textures, 1);
         assert!(!atlas.exists());
     }
 
@@ -1088,6 +1671,7 @@ mod missing_tests {
         std::fs::write(&manifest, recipe.to_string()).unwrap();
         app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
         app.poll_services(&ctx);
+        app.wait_for_file_check(&ctx);
         verify(&mut app, [blue, green, red]);
     }
 
@@ -1120,17 +1704,82 @@ mod missing_tests {
     }
 
     #[test]
+    fn external_animation_consent_protects_painted_tiles_and_rechecks_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Water.png");
+        let document = dir.path().join("Map.ldtk");
+        let image = image::RgbaImage::new(64, 16);
+        image.save(&path).unwrap();
+        let mut p = Project::new();
+        p.path = Some(document.clone());
+        let uid = p.add_tileset(&path, 16, 64, 16).unwrap();
+        let layer = p.add_layer("Ground", "Tiles", 16).unwrap();
+        p.assign_tileset(layer, uid).unwrap();
+        let key = p.level_keys()[0];
+        p.paint_tile(key, 0, 0, 0, 2, [32, 0], 0, false).unwrap();
+        p.json["levelEditor"] = json!({"version":1,"tileAnimations":[{
+            "tilesetUid":uid, "baseTileId":0, "startMode":"Sync",
+            "frames":[{"tileId":1,"durationMs":100},{"tileId":3,"durationMs":240}]
+        }]});
+        p.save(&document).unwrap();
+        let animations = p.json["levelEditor"].clone();
+        let painted = p.layer(key, 0).unwrap()["gridTiles"].clone();
+        let mut app = EditorApp::empty();
+        let ctx = egui::Context::default();
+        app.repaint = Some(ctx.clone());
+        app.set_project(p);
+        // 32 drops a painted tile as well. 48 drops only the last animation
+        // frame, but the source returns to full size while the dialog is open.
+        for (width, notified) in [(32, false), (48, false), (48, true)] {
+            image::RgbaImage::new(width, 16).save(&path).unwrap();
+            app.changed_resources(&ctx, vec![path.clone()]);
+            pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
+            assert_eq!(app.atlas_remaps.len(), 1);
+            if width == 48 {
+                image.save(&path).unwrap();
+            }
+            if notified {
+                app.changed_resources(&ctx, vec![path.clone()]);
+                assert!(app.atlas_remaps.is_empty());
+            }
+            app.resolve_atlas_remap(&ctx, true);
+            pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
+            let p = app.project.as_ref().unwrap();
+            assert_eq!(p.layer(key, 0).unwrap()["gridTiles"], painted);
+            assert_eq!(p.json["levelEditor"], animations);
+            assert_eq!(p.tileset(uid).unwrap()["pxWid"], 64);
+        }
+        app.edit("Local edit", |p| {
+            p.json["doc"] = json!("pending");
+            Ok(())
+        })
+        .unwrap();
+        app.save(false);
+        finish_atlas_save(&mut app, &ctx);
+        let saved = Project::load(document).unwrap();
+        assert_eq!(saved.json["doc"], "pending");
+        assert_eq!(saved.json["levelEditor"], animations);
+        assert_eq!(saved.layer(key, 0).unwrap()["gridTiles"], painted);
+    }
+
+    #[test]
     fn external_animation_crop_waits_for_confirmation_and_undo_restores_all_refs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Water.png");
-        image::RgbaImage::new(32, 16).save(&path).unwrap();
+        let document = dir.path().join("Map.ldtk");
+        image::RgbaImage::new(64, 16).save(&path).unwrap();
         let mut p = Project::new();
+        p.path = Some(document.clone());
         let uid = p.add_tileset(&path, 16, 64, 16).unwrap();
         let raw = json!({"version":1,"tileAnimations":[{"tilesetUid":uid,"baseTileId":0,"startMode":"Sync","frames":[{"tileId":1,"durationMs":100},{"tileId":3,"durationMs":240}]}]});
         p.json["levelEditor"] = raw.clone();
+        p.save(&document).unwrap();
+        let old = std::fs::read(&document).unwrap();
         let mut app = EditorApp::empty();
         app.set_project(p);
         let ctx = egui::Context::default();
+        app.repaint = Some(ctx.clone());
+        image::RgbaImage::new(32, 16).save(&path).unwrap();
         app.changed_resources(&ctx, vec![path.clone()]);
         pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
         assert_eq!(
@@ -1141,8 +1790,15 @@ mod missing_tests {
         assert!(!app.dirty);
         app.resolve_atlas_remap(&ctx, false);
         assert_eq!(app.project.as_ref().unwrap().json["levelEditor"], raw);
-        app.changed_resources(&ctx, vec![path.clone()]);
-        pump_until(&mut app, &ctx, |app| app.resource_checks.is_empty());
+        app.edit("Local edit", |p| {
+            p.json["doc"] = json!("pending local edit");
+            Ok(())
+        })
+        .unwrap();
+        app.save(false);
+        finish_atlas_save(&mut app, &ctx);
+        assert!(app.dirty && !app.atlas_remaps.is_empty());
+        assert!(std::fs::read(&document).unwrap() == old);
         app.resolve_atlas_remap(&ctx, true);
         let p = app.project.as_mut().unwrap();
         assert_eq!(p.tileset(uid).unwrap()["pxWid"], 32);
@@ -1566,19 +2222,32 @@ mod missing_tests {
         let dir = tempfile::tempdir().unwrap();
         let artwork = dir.path().join("Atlas.png");
         let other = dir.path().join("Other.png");
+        let background = dir.path().join("Sky.png");
         std::fs::write(&artwork, b"old artwork").unwrap();
         std::fs::write(&other, b"old second artwork").unwrap();
+        std::fs::write(&background, b"sky").unwrap();
         let mut project = Project::new();
         project.add_tileset(&artwork, 16, 16, 16).unwrap();
         project.add_tileset(&other, 16, 16, 16).unwrap();
         let path = dir.path().join("Map.ldtk");
+        project.path = Some(path.clone());
+        project.json["levels"][0]["bgRelPath"] = json!("Sky.png");
         project.save(&path).unwrap();
         let mut app = EditorApp::empty();
         app.set_project(project);
         std::fs::remove_file(&artwork).unwrap();
         std::fs::create_dir(&artwork).unwrap();
         std::fs::write(&other, b"changed second artwork").unwrap();
-        assert_eq!(app.changed_resource_files(), std::slice::from_ref(&other));
+        let changed = [artwork.clone(), other.clone()];
+        assert_eq!(app.changed_resource_files(), changed);
+        std::fs::write(&background, b"another sky").unwrap();
+        let snapshot = app.file_snapshot.as_ref().unwrap();
+        assert_eq!(
+            snapshot.changed_resource_files_matching(|p| p != background),
+            changed
+        );
+        assert_eq!(app.changed_resource_files().len(), 3);
+        std::fs::write(&background, b"sky").unwrap();
         app.changed_resources(&egui::Context::default(), vec![artwork]);
         assert_eq!(app.changed_resource_files(), [other]);
 
@@ -1776,6 +2445,85 @@ mod missing_tests {
     }
 
     #[test]
+    fn changing_a_level_background_tracks_the_new_image_before_poll_or_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Old.png");
+        let new = dir.path().join("New.png");
+        let paint = |path: &Path, red| {
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([red, 0, 0, 255]))
+                .save(path)
+                .unwrap()
+        };
+        let ctx = egui::Context::default();
+        for save in [false, true] {
+            paint(&old, 20);
+            paint(&new, 40);
+            let mut project = Project::new();
+            project.path = Some(dir.path().join("Map.ldtk"));
+            project.json["levels"][0]["bgRelPath"] = json!("Old.png");
+            project.save(project.path.clone().unwrap()).unwrap();
+            let mut app = EditorApp::empty();
+            app.set_project(project);
+            app.edit("Level properties changed", |p| {
+                p.json["levels"][0]["bgRelPath"] = json!("New.png");
+                Ok(())
+            });
+            app.assets.texture(&ctx, &new);
+            pump_until(&mut app, &ctx, |a| a.assets.stats().pending == 0);
+            let color = |a: &mut EditorApp| a.assets.average_tile_color(&new, [0; 2], [8; 2]);
+            assert_eq!(color(&mut app), Some([40, 0, 0, 255]));
+            paint(&new, 255);
+            if save {
+                app.refresh_save_atlases(&ctx);
+            } else {
+                app.last_file_check = Instant::now() - std::time::Duration::from_secs(3);
+                app.poll_services(&ctx);
+                app.wait_for_file_check(&ctx);
+            }
+            pump_until(&mut app, &ctx, |a| a.resource_checks.is_empty());
+            assert_eq!(color(&mut app), Some([255, 0, 0, 255]));
+            paint(&new, 180);
+            paint(&old, 60);
+            assert_eq!(app.changed_resource_files(), std::slice::from_ref(&new));
+            assert!(app.history.undo(app.project.as_mut().unwrap()));
+            app.refresh_save_atlases(&ctx);
+            paint(&old, 80);
+            assert_eq!(app.changed_resource_files(), std::slice::from_ref(&old));
+            assert!(app.history.redo(app.project.as_mut().unwrap()));
+            app.refresh_save_atlases(&ctx);
+            paint(&new, 200);
+            assert_eq!(app.changed_resource_files(), std::slice::from_ref(&new));
+        }
+    }
+
+    #[test]
+    fn clearing_a_loading_background_retires_only_unshared_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("Removed.png");
+        let ctx = egui::Context::default();
+        for shared in [false, true] {
+            let mut project = Project::new();
+            project.path = Some(dir.path().join("Map.ldtk"));
+            project.json["levels"][0]["bgRelPath"] = json!("Removed.png");
+            if shared {
+                project.add_tileset(&image, 16, 16, 16).unwrap();
+            }
+            let mut app = EditorApp::empty();
+            app.set_project(project);
+            app.resource_scan(&ctx);
+            assert!(app.resource_checks.contains_key(&image));
+            app.edit("Level properties changed", |p| {
+                p.json["levels"][0]["bgRelPath"] = Value::Null;
+                Ok(())
+            });
+            app.refresh_save_atlases(&ctx);
+            pump_until(&mut app, &ctx, |a| a.resource_checks.is_empty());
+            assert_eq!(app.resource_missing.len(), usize::from(shared));
+            assert_eq!(app.status_error, shared);
+        }
+    }
+
+    #[test]
     fn missing_background_is_checked_on_initial_scan_and_can_be_dismissed() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("Background.png");
@@ -1824,6 +2572,34 @@ mod missing_tests {
         );
         assert_eq!(app.changed_document_files(), vec![source]);
         assert!(app.resource_missing.is_empty());
+    }
+
+    #[test]
+    fn successful_resource_retry_does_not_clear_another_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let background = dir.path().join("Background.png");
+        let other = dir.path().join("Other.png");
+        let mut project = Project::new();
+        project.path = Some(dir.path().join("Map.ldtk"));
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        let ctx = egui::Context::default();
+        for path in [&background, &other] {
+            app.resource_failure(&ctx, path.clone(), vec![], "missing".into());
+            image::RgbaImage::new(1, 1).save(path).unwrap();
+        }
+        let latest = app.status.clone();
+        app.retry_resource(&ctx, &background);
+        pump_until(&mut app, &ctx, |a| a.resource_checks.is_empty());
+        assert!(app.status_error && app.status == latest);
+        assert_eq!(app.resource_missing[0].0, other);
+        app.retry_resource(&ctx, &other);
+        app.status = "Save failed".into();
+        app.status_error = true;
+        pump_until(&mut app, &ctx, |a| a.resource_checks.is_empty());
+        assert!(app.resource_missing.is_empty());
+        assert!(app.status_error && app.status == "Save failed");
+        assert!(!app.dirty);
     }
 
     #[test]

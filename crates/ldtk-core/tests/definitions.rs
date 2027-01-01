@@ -317,6 +317,129 @@ fn atlas_geometry_remaps_manual_rules_tags_custom_data_and_saved_selections() {
     assert_eq!(atlas["enumTags"][0]["tileIds"], json!([4]));
     assert_eq!(atlas["customData"][0]["tileId"], 4);
 }
+
+#[test]
+fn replacing_an_atlas_keeps_modern_rules_clean_on_editor_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Map.ldtk");
+    let mut p = Project::new();
+    let layer = p.add_layer("Ground", "IntGrid", 16).unwrap();
+    let atlas = p.add_tileset(Path::new("Initial.png"), 16, 32, 16).unwrap();
+    p.assign_tileset(layer, atlas).unwrap();
+    let group = p.add_auto_rule_group(layer, "Rules").unwrap();
+    let rule = p.add_auto_rule(layer, group, 1).unwrap();
+    p.update_auto_rule(
+        layer,
+        group,
+        rule,
+        &json!({"pattern":[1],"tileRectsIds":[[1]]}),
+    )
+    .unwrap();
+    let key = p.level_keys()[0];
+    p.paint_int_grid(key, 0, 0, 0, 1).unwrap();
+    p.update_tileset_definition(atlas, &json!({"relPath":"Replacement.png"}))
+        .unwrap();
+    let rule = &p.layer_def(layer).unwrap()["autoRuleGroups"][0]["rules"][0];
+    assert!(rule.get("tileIds").is_none());
+    p.save(&path).unwrap();
+
+    let mut reopened = Project::load(&path).unwrap();
+    assert!(!reopened.migrate_to_current().unwrap());
+    reopened.rebuild_auto_layers(key).unwrap();
+    assert_eq!(reopened.layer(key, 0).unwrap()["autoLayerTiles"][0]["t"], 1);
+}
+
+#[test]
+fn migration_prefers_populated_tile_rectangles_and_falls_back_to_legacy_ids() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Ground", "IntGrid", 16).unwrap();
+    p.add_auto_rule_group(layer, "Rules").unwrap();
+    p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"] = json!([
+        {"uid":100,"tileMode":"Single","tileIds":null,"tileRectsIds":[[0],[1]]},
+        {"uid":101,"tileMode":"Stamp","tileIds":null,"tileRectsIds":[[0,null,2]]},
+        {"uid":102,"tileMode":"Single","tileIds":[1,null,2]},
+        {"uid":103,"tileMode":"Stamp","tileIds":[1,null,2]},
+        {"uid":104,"tileMode":"Single","tileIds":[],"tileRectsIds":[[3]]},
+        {"uid":105,"tileMode":"Stamp","tileIds":[0],"tileRectsIds":[[1,null,2]]},
+        {"uid":106,"tileMode":"Single","tileIds":[2,3],"tileRectsIds":[]},
+        {"uid":107,"tileMode":"Stamp","tileIds":[],"tileRectsIds":[]},
+        {"uid":108,"tileMode":"Stamp","tileIds":[]}
+    ]);
+    p.migrate_to_current().unwrap();
+    let rules = &p.layer_def(layer).unwrap()["autoRuleGroups"][0]["rules"];
+    for (index, expected) in [
+        json!([[0], [1]]),
+        json!([[0, null, 2]]),
+        json!([[1], [null], [2]]),
+        json!([[1, null, 2]]),
+        json!([[3]]),
+        json!([[1, null, 2]]),
+        json!([[2], [3]]),
+        json!([]),
+        json!([]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(rules[index].get("tileIds").is_none());
+        assert_eq!(rules[index]["tileRectsIds"], expected);
+    }
+}
+
+#[test]
+fn mixed_rule_fields_render_and_edit_the_same_tiles_before_migration() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Ground", "IntGrid", 16).unwrap();
+    let atlas = p.add_tileset(Path::new("Atlas.png"), 16, 32, 16).unwrap();
+    p.assign_tileset(layer, atlas).unwrap();
+    let group = p.add_auto_rule_group(layer, "Rules").unwrap();
+    let rule = p.add_auto_rule(layer, group, 1).unwrap();
+    let key = p.level_keys()[0];
+    p.paint_int_grid(key, 0, 0, 0, 1).unwrap();
+    for (legacy, modern) in [
+        (json!([]), json!([[1]])),
+        (json!([0]), json!([[1]])),
+        (json!([1]), json!([])),
+    ] {
+        let data = &mut p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"][0];
+        data["pattern"] = json!([1]);
+        data["tileIds"] = legacy;
+        data["tileRectsIds"] = modern;
+        p.rebuild_auto_layers(key).unwrap();
+        assert_eq!(p.layer(key, 0).unwrap()["autoLayerTiles"][0]["t"], 1);
+        p.update_auto_rule(layer, group, rule, &json!({"alpha":0.5}))
+            .unwrap();
+        let data = &p.layer_def(layer).unwrap()["autoRuleGroups"][0]["rules"][0];
+        assert!(data.get("tileIds").is_none());
+        assert_eq!(data["tileRectsIds"], json!([[1]]));
+    }
+    // A stale legacy output outside the new bounds must not block a safe resize.
+    let data = &mut p.json["defs"]["layers"][0]["autoRuleGroups"][0]["rules"][0];
+    data["tileIds"] = json!([1]);
+    data["tileRectsIds"] = json!([[0]]);
+    p.update_tileset_definition(atlas, &json!({"pxWid":16}))
+        .unwrap();
+    assert_eq!(p.layer(key, 0).unwrap()["autoLayerTiles"][0]["t"], 0);
+    p.update_auto_rule(layer, group, rule, &json!({"tileRectsIds":[]}))
+        .unwrap();
+    assert_eq!(p.layer(key, 0).unwrap()["autoLayerTiles"], json!([]));
+}
+
+#[test]
+fn migration_ignores_a_null_legacy_parallax_factor() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Sky", "Tiles", 16).unwrap();
+    let def = &mut p.json["defs"]["layers"][0];
+    def["parallaxFactor"] = json!(null);
+    def["parallaxFactorX"] = json!(0.25);
+    def["parallaxFactorY"] = json!(0.75);
+    p.migrate_to_current().unwrap();
+    let def = p.layer_def(layer).unwrap();
+    assert!(def.get("parallaxFactor").is_none());
+    assert_eq!(def["parallaxFactorX"], 0.25);
+    assert_eq!(def["parallaxFactorY"], 0.75);
+}
+
 #[test]
 fn original_partial_atlas_cells_can_be_painted() {
     let mut p = Project::new();

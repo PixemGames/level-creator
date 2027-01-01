@@ -1417,6 +1417,121 @@ mod tests {
     }
 
     #[test]
+    fn backup_conflict_keep_acknowledges_the_file_without_requesting_a_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut project = Project::new();
+        project.save(directory.path().join("Map.ldtk")).unwrap();
+        let backup = project.backup().unwrap().unwrap().join("Map.ldtk");
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = EditorApp::empty();
+        app.set_project(Project::load(&backup).unwrap());
+        std::fs::write(&backup, b"external change").unwrap();
+        app.apply_file_check(&ctx, vec![backup]);
+        keep_my_version(&mut app, &ctx);
+        assert!(app.changed_document_files().is_empty() && app.external_changes.is_none());
+        assert!(!app.dirty);
+        app.request(&ctx, Action::Close);
+        assert!(app.pending.is_none() && app.project.is_none());
+    }
+
+    fn wait_for_load(app: &mut EditorApp, ctx: &egui::Context) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while app.loading.is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            app.poll_services(ctx);
+        }
+        assert!(app.loading.is_none() && !app.status_error, "{}", app.status);
+    }
+
+    #[test]
+    fn conflict_reload_replaces_pending_close_and_still_allows_cancel() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Map.ldtk");
+        let mut project = Project::new();
+        project.json["levels"][0]["useAutoIdentifier"] = json!(false);
+        project.save(&path).unwrap();
+        let mut disk = project.json.clone();
+        disk["levels"][0]["identifier"] = json!("DiskVersion");
+        let changed = serde_json::to_vec(&disk).unwrap();
+        project.json["levels"][0]["identifier"] = json!("LocalVersion");
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        app.dirty = true;
+        std::fs::write(&path, &changed).unwrap();
+        let choose = |app: &mut EditorApp, text: &str| {
+            frame(app, &ctx, vec![]);
+            let dialog = frame(app, &ctx, vec![]);
+            click(app, &ctx, label(&dialog, text).center());
+        };
+        for answer in ["CANCEL", "NO"] {
+            app.request(&ctx, Action::Close);
+            choose(&mut app, "YES");
+            assert!(matches!(app.pending, Some(Action::Close)));
+            choose(&mut app, "Reload from disk");
+            assert!(matches!(&app.pending, Some(Action::Open(p)) if p == &path));
+            choose(&mut app, answer);
+            assert!(app.pending.is_none() && app.external_changes.is_none());
+            if answer == "CANCEL" {
+                assert!(app.dirty && app.loading.is_none());
+                assert_eq!(
+                    app.project.as_ref().unwrap().json["levels"][0]["identifier"],
+                    "LocalVersion"
+                );
+            }
+        }
+        wait_for_load(&mut app, &ctx);
+        assert!(!app.dirty);
+        assert_eq!(
+            app.project.as_ref().unwrap().json["levels"][0]["identifier"],
+            "DiskVersion"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+    }
+
+    #[test]
+    fn backup_conflict_reload_reads_the_backup_with_the_original_resource_base() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("Map.ldtk");
+        let background = directory.path().join("Sky.png");
+        image::RgbaImage::new(16, 16).save(&background).unwrap();
+        let mut project = Project::new();
+        project.json["levels"][0]["bgRelPath"] = json!("Sky.png");
+        project.save(&original).unwrap();
+        let saved = std::fs::read(&original).unwrap();
+        let backup = project.backup().unwrap().unwrap().join("Map.ldtk");
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut app = EditorApp::empty();
+        app.backup_async(&ctx, backup.clone(), original.clone(), false);
+        wait_for_load(&mut app, &ctx);
+        let mut edited: Value = serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+        edited["levels"][0]["useAutoIdentifier"] = json!(false);
+        edited["levels"][0]["identifier"] = json!("NewBackup");
+        std::fs::write(&backup, serde_json::to_vec(&edited).unwrap()).unwrap();
+        app.apply_file_check(&ctx, vec![backup.clone()]);
+        frame(&mut app, &ctx, vec![]);
+        let dialog = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, label(&dialog, "Reload from disk").center());
+        wait_for_load(&mut app, &ctx);
+        let preview = app.project.as_ref().unwrap();
+        assert!(preview.is_backup() && !app.dirty && app.external_changes.is_none());
+        assert_eq!(preview.path.as_ref(), Some(&backup));
+        let level = &preview.json["levels"][0];
+        assert_eq!(level["identifier"], "NewBackup");
+        assert_eq!(
+            canvas::asset_path(preview, level["bgRelPath"].as_str().unwrap()),
+            background
+        );
+        assert_eq!(app.backup_original(&ctx).as_ref(), Some(&original));
+        assert_eq!(std::fs::read(&original).unwrap(), saved);
+    }
+
+    #[test]
     fn keep_my_version_only_accepts_the_listed_document_changes() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("Map.ldtk");

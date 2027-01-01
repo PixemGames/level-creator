@@ -10,7 +10,7 @@ pub use png::{
 };
 pub use tiled::TiledFormat;
 
-use crate::project::{FilesToKeep, StagedSave, StagingWriter, absolute};
+use crate::project::{StagedSave, StagingWriter, absolute};
 use crate::{Error, Project, Result};
 use image::{GenericImage, Rgba, RgbaImage, codecs::png::PngEncoder};
 use indexmap::{IndexMap, IndexSet};
@@ -124,13 +124,17 @@ impl<'a> ExportBatch<'a> {
     fn publish(self) -> Result<Vec<PathBuf>> {
         let mut referenced = None;
         for path in self.staged.targets() {
-            match fs::symlink_metadata(path) {
-                Ok(_) => {}
+            let missing = match fs::symlink_metadata(path) {
+                Ok(_) => false,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    // Writing a file over a logical atlas would shadow it on the next reload.
-                    if crate::composite::resolve(path).ok().flatten().is_none() {
+                    if !path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                        || !path.with_file_name("atlas.json").exists()
+                    {
                         continue;
                     }
+                    true
                 }
                 Err(source) => {
                     return Err(Error::Io {
@@ -138,12 +142,18 @@ impl<'a> ExportBatch<'a> {
                         source,
                     });
                 }
-            }
+            };
             let files = match &referenced {
                 Some(files) => files,
-                None => referenced.insert(FilesToKeep::new(self.project.referenced_file_paths()?)),
+                None => referenced.insert(self.project.export_references()?),
             };
-            if files.contains(&absolute(path)?) {
+            let target = absolute(path)?;
+            let protected = if missing {
+                files.reserves_name(&target)
+            } else {
+                files.protects_existing(&target)
+            };
+            if protected {
                 return Err(Error::Invalid(format!(
                     "export would overwrite a file referenced by the project: {}",
                     path.display()

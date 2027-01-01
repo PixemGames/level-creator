@@ -340,6 +340,7 @@ pub struct EditorApp {
     saving_progress: Option<Arc<Mutex<save_progress::SaveProgress>>>,
     exporting_progress: Option<OperationProgress>,
     saving: Option<Receiver<ldtk_core::Result<services::SavedProject>>>,
+    save_after_atlases: Option<hooks::PendingAtlasSave>,
     save_attempt: Option<PathBuf>,
     save_failure: Option<services::SaveFailure>,
     application_write: Option<project_dialogs::ApplicationWrite>,
@@ -385,6 +386,7 @@ pub struct EditorApp {
     search: String,
     status_error: bool,
     file_snapshot: Option<ldtk_core::FilesystemSnapshot>,
+    file_check: Option<Receiver<Vec<PathBuf>>>,
     external_enum_reloads: std::collections::VecDeque<PathBuf>,
     pending_enum_sync: Option<panels::PendingSync>,
     pending_enum_removal: Option<String>,
@@ -403,6 +405,9 @@ pub struct EditorApp {
     playtest: playtest::Playtest,
     hook_flow: Option<hooks::HookFlow>,
     resource_checks: std::collections::HashMap<PathBuf, Vec<i64>>,
+    atlas_bindings: HashSet<(PathBuf, i64)>,
+    background_bindings: HashSet<PathBuf>,
+    rejected_atlases: HashSet<PathBuf>,
     repaint: Option<egui::Context>,
     search_index: usize,
     search_focus: bool,
@@ -424,6 +429,7 @@ pub struct EditorApp {
     crash: Option<(String, Option<PathBuf>)>,
     last_chance: Option<(String, Instant)>,
     resource_missing: Vec<(PathBuf, Vec<i64>, String)>,
+    resource_error_status: Option<(PathBuf, String)>,
     layer_dialog: Option<panels::LayerDialog>,
     atlas_remaps: std::collections::VecDeque<resources::PendingAtlasRemap>,
     level_resize: Option<level_resize::LevelResize>,
@@ -600,6 +606,7 @@ impl EditorApp {
             saving_progress: None,
             exporting_progress: None,
             saving: None,
+            save_after_atlases: None,
             save_attempt: None,
             save_failure: None,
             application_write: None,
@@ -645,6 +652,7 @@ impl EditorApp {
             search: String::new(),
             status_error: false,
             file_snapshot: None,
+            file_check: None,
             external_enum_reloads: Default::default(),
             pending_enum_sync: None,
             pending_enum_removal: None,
@@ -663,6 +671,9 @@ impl EditorApp {
             playtest: Default::default(),
             hook_flow: None,
             resource_checks: Default::default(),
+            atlas_bindings: HashSet::new(),
+            background_bindings: HashSet::new(),
+            rejected_atlases: HashSet::new(),
             repaint: None,
             search_index: 0,
             search_focus: false,
@@ -684,6 +695,7 @@ impl EditorApp {
             crash: None,
             last_chance: None,
             resource_missing: Vec::new(),
+            resource_error_status: None,
             layer_dialog: None,
             atlas_remaps: Default::default(),
             level_resize: None,
@@ -745,7 +757,11 @@ impl EditorApp {
     fn clear_project_resources(&mut self) {
         self.assets.clear();
         self.resource_checks.clear();
+        self.atlas_bindings.clear();
+        self.background_bindings.clear();
+        self.rejected_atlases.clear();
         self.resource_missing.clear();
+        self.resource_error_status = None;
         self.atlas_remaps.clear();
         self.external_enum_reloads.clear();
         self.pending_enum_sync = None;
@@ -754,6 +770,8 @@ impl EditorApp {
         self.animation_started_at = None;
         self.reference_index = Default::default();
         self.file_snapshot = None;
+        self.file_check = None;
+        self.save_after_atlases = None;
         self.external_changes = None;
     }
 
@@ -764,6 +782,8 @@ impl EditorApp {
     ) {
         self.clear_project_resources();
         self.tile_animation_editor = Default::default();
+        self.atlas_bindings = resources::atlas_paths(&project).into_iter().collect();
+        self.background_bindings = resources::background_paths(&project).collect();
         self.open_rule_groups = project.json["defs"]["layers"]
             .as_array()
             .into_iter()
@@ -1866,6 +1886,7 @@ impl eframe::App for EditorApp {
         self.ui_commit_raw_input(ctx, input);
     }
     fn on_exit(&mut self) {
+        self.file_check = None;
         self.mcp_server = None;
         if let Some(cancel) = &self.command_cancel {
             let _ = cancel.send(());

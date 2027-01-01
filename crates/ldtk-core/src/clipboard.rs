@@ -229,20 +229,13 @@ fn clipboard_rule(uid: i64, raw: &Value) -> Result<Value> {
         .as_object_mut()
         .ok_or_else(|| invalid("clipboard rule must be an object"))?;
     obj.remove("uid");
-    if let Some(ids) = obj.remove("tileIds")
+    if let Some(ids) = obj.get("tileIds")
+        && !ids.is_array()
         && !obj.contains_key("tileRectsIds")
     {
-        obj.insert(
-            "tileRectsIds".into(),
-            Value::Array(
-                ids.as_array()
-                    .ok_or_else(|| invalid("legacy tile IDs must be an array"))?
-                    .iter()
-                    .map(|v| json!([v]))
-                    .collect(),
-            ),
-        );
+        return Err(invalid("legacy tile IDs must be an array"));
     }
+    crate::autotile::normalize_rule_tiles(&mut patch);
     crate::autotile::clipboard_rule(uid, &patch)
 }
 impl Project {
@@ -541,11 +534,20 @@ impl Project {
             {
                 rule["outOfBoundsValue"] = json!(new);
             }
-            for rect in rule["tileRectsIds"].as_array_mut().into_iter().flatten() {
+            crate::autotile::normalize_rule_tiles(rule);
+            for rect in rule
+                .get_mut("tileRectsIds")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
                 for tile in rect
                     .as_array_mut()
                     .ok_or_else(|| invalid("rule tile rectangle missing"))?
                 {
+                    if tile.is_null() {
+                        continue;
+                    }
                     let old = tile
                         .as_i64()
                         .filter(|n| *n >= 0 && *n < cols * rows)

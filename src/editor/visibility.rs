@@ -177,6 +177,11 @@ impl EditorApp {
                 .all(|i| !self.layer_visible(key, i))
     }
 
+    pub(super) fn layer_visibility_editable(&self) -> bool {
+        // Visibility is stored on the layer instance, unlike the editor-only lock.
+        self.project.as_ref().is_some_and(|p| !p.is_backup())
+    }
+
     pub(super) fn layer_action_rows<A>(
         &self,
         ctx: &egui::Context,
@@ -191,11 +196,16 @@ impl EditorApp {
         } else {
             "Show only this layer"
         };
-        vec![
+        let mut visibility =
             Row::translated(ctx, "Toggle visibility", wrap(LayerAction::Visibility))
-                .icon(egui::include_image!("../../assets/icons/visible.png")),
-            Row::translated(ctx, solo, wrap(LayerAction::Solo))
-                .icon(egui::include_image!("../../assets/icons/singleLayer.svg")),
+                .icon(egui::include_image!("../../assets/icons/visible.png"));
+        let mut solo = Row::translated(ctx, solo, wrap(LayerAction::Solo))
+            .icon(egui::include_image!("../../assets/icons/singleLayer.svg"));
+        visibility.enabled = self.layer_visibility_editable();
+        solo.enabled = visibility.enabled;
+        vec![
+            visibility,
+            solo,
             Row::translated(
                 ctx,
                 if locked { "Unlock layer" } else { "Lock layer" },
@@ -271,6 +281,9 @@ impl EditorApp {
         key: LevelKey,
         changes: impl IntoIterator<Item = (usize, bool)>,
     ) {
+        if !self.layer_visibility_editable() {
+            return;
+        }
         let changes: Vec<_> = changes
             .into_iter()
             .filter(|&(i, visible)| self.layer_visible(key, i) != visible)
@@ -534,6 +547,31 @@ mod tests {
             app.undo_action(redo);
             assert_eq!(visible(&app), expected);
         }
+    }
+
+    #[test]
+    fn backup_visibility_is_read_only_but_editor_locks_still_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::new();
+        project.add_layer("Ground", "IntGrid", 16).unwrap();
+        project.add_layer("Actors", "Entities", 16).unwrap();
+        let key = project.level_keys()[0];
+        project.path = Some(dir.path().join("backup_2026-11-16_12-00-00/Map.ldtk"));
+        assert!(project.is_backup());
+        let before = project.level(key).unwrap().clone();
+        let mut app = EditorApp::empty();
+        app.set_project(project);
+        let ctx = egui::Context::default();
+        app.toggle_layer_visibility(key, 0, false);
+        app.run_layer_action(&ctx, key, 1, LayerAction::Solo);
+        app.run_layer_action(&ctx, key, 1, LayerAction::Lock);
+        assert_eq!(app.project.as_ref().unwrap().level(key), Some(&before));
+        assert!(!app.dirty && !app.history.can_undo());
+        assert!(app.layer_locked(key, 1));
+        let rows = app.layer_action_rows(&ctx, key, 0, |action| action);
+        assert!(!rows[0].enabled && !rows[1].enabled && rows[2].enabled);
+        app.request(&ctx, Action::Close);
+        assert!(app.pending.is_none() && app.project.is_none());
     }
 
     #[test]

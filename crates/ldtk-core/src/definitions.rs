@@ -672,20 +672,23 @@ fn remap_rules(
     allow_loss: bool,
 ) -> Result<usize> {
     let mut removed = 0;
-    if let Some(groups) = d["autoRuleGroups"].as_array_mut() {
+    if let Some(groups) = d.get_mut("autoRuleGroups").and_then(Value::as_array_mut) {
         for group in groups {
-            if let Some(rules) = group["rules"].as_array_mut() {
+            if let Some(rules) = group.get_mut("rules").and_then(Value::as_array_mut) {
                 for rule in rules {
-                    if let Some(ids) = rule["tileIds"].as_array_mut() {
-                        removed += remap_rule_ids(ids, old, new, mode, allow_loss)?;
-                    }
-                    if let Some(rects) = rule["tileRectsIds"].as_array_mut() {
+                    // Mutable indexing would add a null legacy field to modern rules.
+                    if let Some(rects) = rule.get_mut("tileRectsIds").and_then(Value::as_array_mut)
+                        && !rects.is_empty()
+                    {
                         for rect in rects.iter_mut() {
                             let ids = rect
                                 .as_array_mut()
                                 .ok_or_else(|| invalid("rule tile rectangle must be an array"))?;
                             removed += remap_rule_ids(ids, old, new, mode, allow_loss)?;
                         }
+                    } else if let Some(ids) = rule.get_mut("tileIds").and_then(Value::as_array_mut)
+                    {
+                        removed += remap_rule_ids(ids, old, new, mode, allow_loss)?;
                     }
                 }
             }
@@ -865,6 +868,27 @@ impl Project {
         mode: TilesetRemap,
         allow_loss: bool,
     ) -> Result<usize> {
+        self.apply_tileset_definition(uid, patch, mode, allow_loss, allow_loss)
+    }
+
+    /// Confirmation of an animation warning does not cover painted tiles, rules or metadata.
+    pub fn update_tileset_after_animation_confirmation(
+        &mut self,
+        uid: i64,
+        patch: &Value,
+        mode: TilesetRemap,
+    ) -> Result<usize> {
+        self.apply_tileset_definition(uid, patch, mode, false, true)
+    }
+
+    fn apply_tileset_definition(
+        &mut self,
+        uid: i64,
+        patch: &Value,
+        mode: TilesetRemap,
+        allow_loss: bool,
+        allow_animation_loss: bool,
+    ) -> Result<usize> {
         Self::validate_tag_patch(patch, &["tags"])?;
         self.edit_document(|p| {
             let old_def = p
@@ -942,9 +966,10 @@ impl Project {
             {
                 // A detached or unresolved source no longer has coordinates to map.
                 let source = old.filter(|a| a.cols > 0);
-                removed += p.remap_animation_tiles(animations, uid, allow_loss, |id| {
-                    remap_id(id, source, new, mode)
-                })?;
+                removed +=
+                    p.remap_animation_tiles(animations, uid, allow_animation_loss, |id| {
+                        remap_id(id, source, new, mode)
+                    })?;
             }
             let layer_defs = p.json["defs"]["layers"]
                 .as_array()

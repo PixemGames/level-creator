@@ -7,7 +7,7 @@ use image::{
 };
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Cursor, Read},
@@ -39,12 +39,14 @@ struct Source {
 
 #[derive(Hash)]
 pub(crate) struct Composite {
-    manifest: PathBuf,
     tile: u32,
     columns: u32,
     rows: u32,
     layers: Vec<(PathBuf, Source)>,
 }
+
+// One watch scan only. Missing or unreadable inputs are retried on the next scan.
+pub(crate) type SourceFingerprints = BTreeMap<PathBuf, Option<u64>>;
 
 fn regular_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let io_error = |source| Error::Io {
@@ -83,6 +85,60 @@ fn dimensions(tile: u32, cols: u32, rows: u32, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn local_png(name: &str) -> bool {
+    !name.contains(['/', '\\', ':', '\0']) && name.ends_with(".png")
+}
+
+fn read_manifest(path: &Path) -> Result<Option<Manifest>> {
+    let bytes = match regular_bytes(path, MAX_MANIFEST) {
+        Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        result => result?,
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(manifest) => Ok(Some(manifest)),
+        // Other applications also use atlas.json. An unrelated JSON document
+        // must not turn a missing ordinary PNG into an invalid composite.
+        Err(_)
+            if serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|v| v.get("sources").is_none() && v.get("atlases").is_none()) =>
+        {
+            Ok(None)
+        }
+        Err(source) => Err(Error::Json {
+            path: path.into(),
+            source,
+        }),
+    }
+}
+
+// Export cleanup must retain all inputs, even when a flattened PNG takes precedence
+// during decoding or the current project uses just one of several declared outputs.
+pub(crate) fn declared_files(dir: &Path) -> Result<Option<BTreeSet<PathBuf>>> {
+    let path = dir.join("atlas.json");
+    let Some(manifest) = read_manifest(&path)? else {
+        return Ok(None);
+    };
+    let names = manifest
+        .sources
+        .keys()
+        .chain(manifest.atlases.keys())
+        .chain(manifest.atlases.values().flatten());
+    let mut files = BTreeSet::new();
+    for name in names {
+        if !local_png(name) {
+            return Err(Error::Invalid(format!(
+                "{}: expected a sibling PNG filename",
+                path.display()
+            )));
+        }
+        files.insert(dir.join(name));
+    }
+    files.insert(path);
+    Ok(Some(files))
+}
+
 pub(crate) fn resolve(path: &Path) -> Result<Option<Composite>> {
     if !path
         .extension()
@@ -94,23 +150,17 @@ pub(crate) fn resolve(path: &Path) -> Result<Option<Composite>> {
         return Ok(None);
     }
     let manifest = path.with_file_name("atlas.json");
-    let bytes = match regular_bytes(&manifest, MAX_MANIFEST) {
-        Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        result => result?,
-    };
-    let Manifest {
+    let Some(Manifest {
         version,
         tile_size: tile,
         columns,
         rows,
         mut sources,
         atlases,
-    } = serde_json::from_slice(&bytes).map_err(|source| Error::Json {
-        path: manifest.clone(),
-        source,
-    })?;
+    }) = read_manifest(&manifest)?
+    else {
+        return Ok(None);
+    };
     let Some(keys) = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -128,7 +178,7 @@ pub(crate) fn resolve(path: &Path) -> Result<Option<Composite>> {
     let mut layers = Vec::with_capacity(keys.len());
     let mut pixels = 0u64;
     for name in keys {
-        if name.contains(['/', '\\', ':', '\0']) || !name.ends_with(".png") {
+        if !local_png(name) {
             return Err(Error::Invalid(format!(
                 "{}: expected a sibling PNG filename",
                 manifest.display()
@@ -152,7 +202,6 @@ pub(crate) fn resolve(path: &Path) -> Result<Option<Composite>> {
         layers.push((file, source));
     }
     Ok(Some(Composite {
-        manifest,
         tile,
         columns,
         rows,
@@ -161,16 +210,18 @@ pub(crate) fn resolve(path: &Path) -> Result<Option<Composite>> {
 }
 
 impl Composite {
-    pub(crate) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
-        std::iter::once(&self.manifest).chain(self.layers.iter().map(|(path, _)| path))
-    }
-
     // The editor watches the logical path. A shared source change invalidates all its users.
-    pub(crate) fn fingerprint(&self) -> u64 {
+    pub(crate) fn fingerprint(self, sources: &mut SourceFingerprints) -> u64 {
         let mut hash = DefaultHasher::new();
         self.hash(&mut hash);
-        for (path, _) in &self.layers {
-            regular_bytes(path, MAX_PNG).ok().hash(&mut hash);
+        for (path, _) in self.layers {
+            let fingerprint = sources.entry(path).or_insert_with_key(|path| {
+                let bytes = regular_bytes(path, MAX_PNG).ok()?;
+                let mut source = DefaultHasher::new();
+                source.write(&bytes);
+                Some(source.finish())
+            });
+            fingerprint.hash(&mut hash);
         }
         hash.finish()
     }

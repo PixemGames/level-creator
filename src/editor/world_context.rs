@@ -195,8 +195,8 @@ impl EditorApp {
         response: &egui::Response,
     ) -> bool {
         let busy = self.is_busy();
-        let keep_menu_during_save = self.world_context.menu_open()
-            && (self.saving.is_some() || self.holding_save_completion());
+        let keep_menu_during_save =
+            self.world_context.menu_open() && (self.is_saving() || self.holding_save_completion());
         let covered_by_search = self.command_palette && self.world_context.menu_open();
         if self.project.as_deref().is_none_or(Project::is_backup)
             || self.picking_entity_ref()

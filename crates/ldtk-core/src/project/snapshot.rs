@@ -1,5 +1,5 @@
-use super::{Project, absolute, is_file_path_field};
-use crate::{Error, Result};
+use super::{FilesToKeep, Project, absolute, is_file_path_field};
+use crate::{Error, Result, composite::SourceFingerprints};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,6 +14,7 @@ use std::{
 pub struct FilesystemSnapshot {
     files: BTreeMap<PathBuf, FileFingerprint>,
     documents: BTreeSet<PathBuf>,
+    pub(super) save_inputs: BTreeSet<PathBuf>,
     pub(super) loaded_external_paths: Option<(PathBuf, Vec<String>)>,
 }
 
@@ -44,7 +45,7 @@ impl FilesystemSnapshot {
     pub fn refresh_file(&mut self, path: &Path) -> Result<()> {
         self.files.insert(
             path.to_owned(),
-            FileFingerprint::Known(resource_fingerprint(path)?),
+            FileFingerprint::Known(resource_fingerprint(path, &mut SourceFingerprints::new())?),
         );
         if self
             .loaded_external_paths
@@ -114,14 +115,37 @@ impl FilesystemSnapshot {
         }
     }
 
-    /// Check readable resources independently so an unreadable one cannot mask another.
+    /// Pin only resources whose contents were used to prepare this save.
+    /// Destination documents keep their original pre-hook fingerprints.
+    pub fn guard_save_inputs(&mut self, source: &Self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            if !self.is_document(&path)
+                && !source.is_document(&path)
+                && let Some(fingerprint) = source.files.get(&path)
+            {
+                self.files.insert(path.clone(), *fingerprint);
+                self.save_inputs.insert(path);
+            }
+        }
+    }
+
+    /// Report transitions into and out of the unreadable state once per baseline.
     pub fn changed_resource_files(&self) -> Vec<PathBuf> {
+        self.changed_resource_files_matching(|_| true)
+    }
+
+    /// Filter before opening files, sharing decoded input fingerprints across selected atlases.
+    pub fn changed_resource_files_matching(&self, include: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+        let mut sources = SourceFingerprints::new();
         self.files
             .iter()
             .filter(|(path, old)| {
                 !self.is_document(path)
-                    && resource_fingerprint(path)
-                        .is_ok_and(|new| FileFingerprint::Known(new) != **old)
+                    && include(path)
+                    && resource_fingerprint(path, &mut sources)
+                        .map(FileFingerprint::Known)
+                        .unwrap_or(FileFingerprint::Unreadable)
+                        != **old
             })
             .map(|(path, _)| path.clone())
             .collect()
@@ -134,9 +158,10 @@ impl FilesystemSnapshot {
     /// Only read watched paths included in this check.
     pub fn changed_files_matching(&self, include: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>> {
         let mut changed = Vec::new();
+        let mut sources = SourceFingerprints::new();
         for (path, fingerprint) in &self.files {
             if include(path) {
-                match resource_fingerprint(path) {
+                match resource_fingerprint(path, &mut sources) {
                     Ok(current) if FileFingerprint::Known(current) != *fingerprint => {
                         changed.push(path.clone());
                     }
@@ -210,17 +235,38 @@ impl Project {
         self.logical_file_paths()
     }
 
-    pub(crate) fn referenced_file_paths(&self) -> Result<BTreeSet<PathBuf>> {
+    pub(crate) fn export_references(&self) -> Result<ExportReferences> {
         let mut paths = self.logical_file_paths()?;
-        // Protect recipes and their sources from save cleanup or accidental export overwrite.
-        let mut inputs = BTreeSet::new();
-        for path in &paths {
-            if let Ok(Some(recipe)) = crate::composite::resolve(path) {
-                inputs.extend(recipe.paths().cloned());
+        let mut dirs = BTreeMap::<&Path, Vec<&Path>>::new();
+        for path in paths.iter().filter(|p| is_png(p)) {
+            if let Some(dir) = path.parent() {
+                dirs.entry(dir).or_default().push(path);
             }
         }
-        paths.extend(inputs);
-        Ok(paths)
+        let mut declared = BTreeSet::new();
+        let mut pending = BTreeSet::new();
+        for (dir, images) in dirs {
+            match crate::composite::declared_files(dir) {
+                Ok(Some(files)) if !files.is_disjoint(&paths) => declared.extend(files),
+                Err(_) => {
+                    // While a recipe is being rewritten its dependencies are unknown.
+                    // Restrict the safety net to this directory.
+                    pending.insert(dir.to_owned());
+                    declared.insert(dir.join("atlas.json"));
+                    declared.extend(images.into_iter().map(Path::to_owned));
+                }
+                Ok(None) if images.iter().any(|path| !path.is_file()) => {
+                    pending.insert(dir.to_owned());
+                }
+                _ => {}
+            }
+        }
+        paths.extend(declared.iter().cloned());
+        Ok(ExportReferences {
+            files: FilesToKeep::new(paths),
+            declared,
+            pending,
+        })
     }
 
     fn logical_file_paths(&self) -> Result<BTreeSet<PathBuf>> {
@@ -233,13 +279,15 @@ impl Project {
         // Many layers and fields refer to the same asset.
         let mut references = BTreeSet::new();
         collect_resource_paths(&self.json, &mut references);
-        for level in self
-            .external_levels
-            .0
-            .values()
-            .map(super::Document::summary)
-        {
-            collect_resource_paths(level, &mut references);
+        for document in self.external_levels.0.values() {
+            // Cache spelling only. Save As can change the base directory and
+            // each watch still fingerprints the current contents on disk.
+            let paths = document.revision.resource_paths.get_or_init(|| {
+                let mut paths = BTreeSet::new();
+                collect_resource_paths(document.summary(), &mut paths);
+                paths.into_iter().map(str::to_owned).collect()
+            });
+            references.extend(paths.iter().map(String::as_str));
         }
         for reference in references {
             paths.insert(absolute(&base.join(reference))?);
@@ -248,14 +296,40 @@ impl Project {
     }
 }
 
+fn is_png(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
+pub(crate) struct ExportReferences {
+    files: FilesToKeep,
+    declared: BTreeSet<PathBuf>,
+    pending: BTreeSet<PathBuf>,
+}
+
+impl ExportReferences {
+    // A missing ordinary reference can be created, but not a virtual image
+    // or an input declared by a recipe.
+    pub(crate) fn reserves_name(&self, path: &Path) -> bool {
+        self.declared.contains(path)
+    }
+
+    // Overwriting an existing image and pruning it both destroy its contents.
+    pub(crate) fn protects_existing(&self, path: &Path) -> bool {
+        is_png(path) && path.parent().is_some_and(|dir| self.pending.contains(dir))
+            || self.files.contains(path)
+    }
+}
+
 fn add_file_watches(
     snapshot: &mut FilesystemSnapshot,
     paths: BTreeSet<PathBuf>,
     require_readable: bool,
 ) -> Result<()> {
+    let mut sources = SourceFingerprints::new();
     for path in paths {
         if let std::collections::btree_map::Entry::Vacant(entry) = snapshot.files.entry(path) {
-            match resource_fingerprint(entry.key()) {
+            match resource_fingerprint(entry.key(), &mut sources) {
                 Ok(fingerprint) => {
                     entry.insert(FileFingerprint::Known(fingerprint));
                 }
@@ -280,7 +354,7 @@ pub(super) fn bytes_fingerprint(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
-fn resource_fingerprint(path: &Path) -> Result<Option<u64>> {
+fn resource_fingerprint(path: &Path, sources: &mut SourceFingerprints) -> Result<Option<u64>> {
     let file = file_fingerprint(path)?;
     if file.is_some() {
         return Ok(file);
@@ -289,7 +363,7 @@ fn resource_fingerprint(path: &Path) -> Result<Option<u64>> {
     Ok(crate::composite::resolve(path)
         .ok()
         .flatten()
-        .map(|recipe| recipe.fingerprint()))
+        .map(|recipe| recipe.fingerprint(sources)))
 }
 
 pub(super) fn file_fingerprint(path: &Path) -> Result<Option<u64>> {
@@ -323,12 +397,9 @@ fn collect_resource_paths<'a>(value: &'a Value, paths: &mut BTreeSet<&'a str>) {
     match value {
         Value::Object(object) => {
             let mut file_field = None;
-            let project_root = object.contains_key("defs");
             for (key, value) in object {
-                if project_root && key == "levelEditor" {
-                    continue;
-                }
                 match key.as_str() {
+                    "levelEditor" if object.contains_key("defs") => continue,
                     "relPath" | "externalRelPath" | "bgRelPath" | "__tilesetRelPath" => {
                         if let Some(path) = value.as_str().filter(|path| !path.is_empty()) {
                             paths.insert(path);
@@ -416,6 +487,36 @@ mod tests {
         std::fs::write(&atlas, b"other").unwrap();
         std::fs::write(&missing, b"created").unwrap();
         assert_eq!(snapshot.changed_files().unwrap(), [atlas, missing]);
+    }
+
+    #[test]
+    fn resource_watches_follow_level_revisions_and_the_current_project_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut p = Project::new();
+        p.path = Some(base.join("root.ldtk"));
+        p.external_levels.insert(
+            "room.ldtkl".into(),
+            json!({"bgRelPath":"old.png", "field":{"__type":"FilePath","__value":"a.png"}}),
+        );
+        let mut snapshot = p.filesystem_snapshot().unwrap();
+        let undo = p.clone();
+        p.external_levels.summaries_mut().next().unwrap()["bgRelPath"] = json!("new.png");
+        p.refresh_resource_watches(&mut snapshot, &BTreeSet::new());
+        assert!(snapshot.files.contains_key(&base.join("new.png")));
+        assert!(!snapshot.files.contains_key(&base.join("old.png")));
+        p.external_levels.get_mut("room.ldtkl").unwrap()["field"]["__value"] = json!("b.png");
+        p.refresh_resource_watches(&mut snapshot, &BTreeSet::new());
+        assert!(snapshot.files.contains_key(&base.join("b.png")));
+        assert!(!snapshot.files.contains_key(&base.join("a.png")));
+        undo.refresh_resource_watches(&mut snapshot, &BTreeSet::new());
+        assert!(snapshot.files.contains_key(&base.join("old.png")));
+        assert!(snapshot.files.contains_key(&base.join("a.png")));
+        assert!(!snapshot.files.contains_key(&base.join("b.png")));
+        p.path = Some(base.join("copy/root.ldtk"));
+        let copy = p.filesystem_snapshot().unwrap();
+        assert!(copy.files.contains_key(&base.join("copy/b.png")));
+        assert!(!copy.files.contains_key(&base.join("b.png")));
     }
 
     #[test]

@@ -35,37 +35,50 @@ impl EditorApp {
         &mut self,
         ctx: &egui::Context,
         edit: TilesetUpdate,
-    ) {
+    ) -> bool {
         let Some(p) = self.project.as_ref().filter(|p| !p.is_backup()) else {
-            return;
+            return false;
         };
         match p.animation_remap_risk(edit.uid, &edit.patch, edit.mode) {
             Ok(Some(warning))
                 if !edit.allow_loss || warning == AnimationRemapRisk::UnknownReferences =>
             {
                 let Some(before) = p.tileset(edit.uid).cloned() else {
-                    return;
+                    return false;
                 };
                 self.atlas_remaps.push_back(PendingAtlasRemap {
                     warning,
                     action: RemapAction::Update { edit, before },
                 });
+                false
             }
             Ok(_) => self.apply_tileset_remap(ctx, edit, false),
             Err(e) => {
                 self.status = e.to_string();
                 self.status_error = true;
+                false
             }
         }
     }
-    fn apply_tileset_remap(&mut self, ctx: &egui::Context, edit: TilesetUpdate, confirmed: bool) {
+    fn apply_tileset_remap(
+        &mut self,
+        ctx: &egui::Context,
+        edit: TilesetUpdate,
+        confirmed: bool,
+    ) -> bool {
+        // An externally replaced PNG can be temporary. Never infer permission
+        // to discard painted tiles or rule references from a file notification.
         let operation = |p: &mut Project| {
-            p.update_tileset_definition_with_policy(
-                edit.uid,
-                &edit.patch,
-                edit.mode,
-                confirmed || edit.allow_loss || edit.external,
-            )
+            if confirmed && !edit.allow_loss {
+                p.update_tileset_after_animation_confirmation(edit.uid, &edit.patch, edit.mode)
+            } else {
+                p.update_tileset_definition_with_policy(
+                    edit.uid,
+                    &edit.patch,
+                    edit.mode,
+                    edit.allow_loss,
+                )
+            }
         };
         let result = if edit.external {
             self.edit("Atlas changed; tile coordinates remapped", operation)
@@ -80,6 +93,7 @@ impl EditorApp {
                 self.retry_resource(ctx, &path);
             }
         }
+        result.is_some()
     }
     pub(super) fn queue_relocation_remap(
         &mut self,
@@ -96,17 +110,42 @@ impl EditorApp {
         let Some(pending) = self.atlas_remaps.pop_front() else {
             return;
         };
-        if !confirmed {
-            return;
-        }
         match pending.action {
             RemapAction::Update { edit, before } => {
-                if self.project.as_ref().and_then(|p| p.tileset(edit.uid)) == Some(&before) {
-                    self.apply_tileset_remap(ctx, edit, true);
+                let external_path = match (&self.project, before["relPath"].as_str()) {
+                    (Some(project), Some(path)) if edit.external => {
+                        Some(clean(&canvas::asset_path(project, path)))
+                    }
+                    _ => None,
+                };
+                // The source can be restored while the dialog is open, before
+                // the next file poll. A different crop needs its own decision.
+                if confirmed
+                    && let Some(path) = &external_path
+                    && let Some(snapshot) = &self.file_snapshot
+                    && !snapshot
+                        .changed_resource_files_matching(|p| p == path)
+                        .is_empty()
+                {
+                    self.retry_resource(ctx, path);
+                    return;
+                }
+                if confirmed
+                    && self.project.as_ref().and_then(|p| p.tileset(edit.uid)) == Some(&before)
+                    && self.apply_tileset_remap(ctx, edit, true)
+                {
+                    return;
+                }
+                // The watcher has acknowledged the new dimensions already.
+                // A later save must not silently accept a cancelled crop.
+                if let Some(path) = external_path {
+                    self.rejected_atlases.insert(path);
                 }
             }
             RemapAction::Relocate { old, new } => {
-                self.relocate_resource_confirmed(ctx, &old, &new, true);
+                if confirmed {
+                    self.relocate_resource_confirmed(ctx, &old, &new, true);
+                }
             }
         }
     }

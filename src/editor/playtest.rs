@@ -955,7 +955,7 @@ impl EditorApp {
     pub(super) fn poll_playtest(&mut self, ctx: &egui::Context) {
         self.poll_validation(ctx);
         // A failed, declined or conflicting save must not arm a later Ctrl+S.
-        if self.saving.is_none() && self.hook_flow.is_none() && self.application_write.is_none() {
+        if !self.is_saving() && self.hook_flow.is_none() && self.application_write.is_none() {
             self.playtest.cancel_launch();
         }
         let Some(running) = &mut self.playtest.running else {

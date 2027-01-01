@@ -359,7 +359,9 @@ impl Project {
                     d["inactiveOpacity"] = json!(0.6);
                 }
             }
-            if let Some(f) = d.as_object_mut().unwrap().remove("parallaxFactor") {
+            if let Some(f) = d.as_object_mut().unwrap().remove("parallaxFactor")
+                && !f.is_null()
+            {
                 d["parallaxFactorX"] = f.clone();
                 d["parallaxFactorY"] = f;
             }
@@ -401,13 +403,7 @@ impl Project {
                     &json!({"active":true,"isOptional":false,"usesWizard":false,"requiredBiomeValues":[],"biomeRequirementMode":0,"color":null,"icon":null}),
                 );
                 for rule in group["rules"].as_array_mut().into_iter().flatten() {
-                    if let Some(ids) = rule.as_object_mut().unwrap().remove("tileIds") {
-                        rule["tileRectsIds"] = if rule["tileMode"] == "Stamp" {
-                            json!([ids])
-                        } else {
-                            json!(array(&ids).iter().map(|v| json!([v])).collect::<Vec<_>>())
-                        };
-                    }
+                    crate::autotile::normalize_rule_tiles(rule);
                     defaults(
                         rule,
                         &json!({"active":true,"breakOnMatch":false,"alpha":1,"outOfBoundsValue":null,"flipX":false,"flipY":false,"checker":"None","tileMode":"Single","pivotX":0,"pivotY":0,"xModulo":1,"yModulo":1,"xOffset":0,"yOffset":0,"tileXOffset":0,"tileYOffset":0,"tileRandomXMin":0,"tileRandomXMax":0,"tileRandomYMin":0,"tileRandomYMax":0,"invalidated":false,"perlinActive":false,"perlinScale":0.2,"perlinOctaves":2,"perlinSeed":0}),

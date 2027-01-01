@@ -925,6 +925,13 @@ impl Scene<'_, '_> {
                 if source_key == key {
                     continue;
                 }
+                let source_level = self.project.level_summary(source_key).unwrap();
+                let target_level = self.project.level_summary(key).unwrap();
+                let Some(source_transform) =
+                    self.linked_layer_transform(source_level, source_layer, target_level)
+                else {
+                    continue;
+                };
                 let source_def = self.scene_index.definition(source).unwrap_or(&Value::Null);
                 let center = fd["editorDisplayMode"] == "RefLinkBetweenCenters";
                 let source_point = if center {
@@ -937,22 +944,7 @@ impl Scene<'_, '_> {
                 } else {
                     pair(&entity["px"], [0.; 2])
                 };
-                let source_level = self.project.level_summary(source_key).unwrap();
-                let target_level = self.project.level_summary(key).unwrap();
-                let world_origin = [
-                    number(source_level, "worldX", 0.) - number(target_level, "worldX", 0.),
-                    number(source_level, "worldY", 0.) - number(target_level, "worldY", 0.),
-                ];
-                let start = self.point(transform.point([
-                    source_point[0]
-                        + world_origin[0]
-                        + number(source_layer, "__pxTotalOffsetX", 0.)
-                        - number(layer_def, "pxOffsetX", 0.),
-                    source_point[1]
-                        + world_origin[1]
-                        + number(source_layer, "__pxTotalOffsetY", 0.)
-                        - number(layer_def, "pxOffsetY", 0.),
-                ]));
+                let start = self.point(source_transform.point(source_point));
                 let end = self.point(transform.point(target_point));
                 let cut = source_key.world != key.world
                     || source_level["worldDepth"] != target_level["worldDepth"];
@@ -1085,6 +1077,31 @@ impl Scene<'_, '_> {
         };
         self.paint_rows(&painter, fields, anchor, align, color);
     }
+
+    // The other endpoint bypasses the canvas layer loop. Apply its own
+    // visibility and transform for both incoming and outgoing links.
+    fn linked_layer_transform(
+        &self,
+        level: &Value,
+        layer: &Value,
+        current_level: &Value,
+    ) -> Option<Transform> {
+        let uid = layer["layerDefUid"].as_i64().unwrap_or(-1);
+        if self.options.hidden.contains(&uid) || layer["visible"].as_bool() == Some(false) {
+            return None;
+        }
+        let mut origin = [number(level, "worldX", 0.), number(level, "worldY", 0.)];
+        if !self.options.world {
+            origin[0] -= number(current_level, "worldX", 0.);
+            origin[1] -= number(current_level, "worldY", 0.);
+        }
+        let def = self.project.layer_def(uid).unwrap_or(&Value::Null);
+        Some(self.layer_transform(level, layer, def, origin).offset([
+            number(layer, "__pxTotalOffsetX", 0.),
+            number(layer, "__pxTotalOffsetY", 0.),
+        ]))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn field_graphics(
         &self,
@@ -1136,36 +1153,18 @@ impl Scene<'_, '_> {
                 let Some((target_key, target_layer, target)) = self.scene_index.target(iid) else {
                     continue;
                 };
+                let from = self.project.level_summary(key).unwrap();
+                let to = self.project.level_summary(target_key).unwrap();
+                let Some(target_transform) = self.linked_layer_transform(to, target_layer, from)
+                else {
+                    continue;
+                };
                 let local = if mode == "RefLinkBetweenCenters" {
                     let target_def = self.scene_index.definition(target).unwrap_or(&Value::Null);
                     entity_bounds(target, target_def).center().into()
                 } else {
                     pair(&target["px"], [0.; 2])
                 };
-                let from = self.project.level_summary(key).unwrap();
-                let to = self.project.level_summary(target_key).unwrap();
-                let selected = self
-                    .project
-                    .level_summary(self.options.selected)
-                    .unwrap_or(from);
-                let target_origin = if self.options.world {
-                    [number(to, "worldX", 0.), number(to, "worldY", 0.)]
-                } else {
-                    [
-                        number(to, "worldX", 0.) - number(selected, "worldX", 0.),
-                        number(to, "worldY", 0.) - number(selected, "worldY", 0.),
-                    ]
-                };
-                let target_ld = self
-                    .project
-                    .layer_def(target_layer["layerDefUid"].as_i64().unwrap_or(-1))
-                    .unwrap_or(&Value::Null);
-                let target_transform = self
-                    .layer_transform(to, target_layer, target_ld, target_origin)
-                    .offset([
-                        number(target_layer, "__pxTotalOffsetX", 0.),
-                        number(target_layer, "__pxTotalOffsetY", 0.),
-                    ]);
                 let end = self.point(target_transform.point(local));
                 let cut = key.world != target_key.world || from["worldDepth"] != to["worldDepth"];
                 render_link(

@@ -1450,6 +1450,7 @@ impl EditorApp {
                         })
                         .collect::<Vec<_>>();
                     let mut visibility_rows = Vec::with_capacity(layers.len());
+                    let can_toggle = self.layer_visibility_editable();
                     let dismissing_menu = self.layer_context_menu.is_some();
                     for layer in &layers {
                         let SidebarLayer {
@@ -1567,15 +1568,27 @@ impl EditorApp {
                         let eye =
                             Rect::from_min_max(egui::pos2(row.right() - 28.8, row.top()), row.max);
                         visibility_rows.push((index, row, eye));
-                        let eye_response =
-                            ui.interact(eye, ui.id().with(("visible", uid)), Sense::click());
-                        if eye_response.hovered() {
+                        let eye_response = ui.interact(
+                            eye,
+                            ui.id().with(("visible", uid)),
+                            if can_toggle {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+                        if can_toggle && eye_response.hovered() {
                             ui.painter().rect_filled(eye, 3., Color32::WHITE);
                         }
                         egui::Image::new(if visible {
                             egui::include_image!("../../assets/icons/visible.png")
                         } else {
                             egui::include_image!("../../assets/icons/hidden.png")
+                        })
+                        .tint(if can_toggle {
+                            Color32::WHITE
+                        } else {
+                            Color32::WHITE.gamma_multiply(ui.visuals().disabled_alpha)
                         })
                         .paint_at(ui, Rect::from_center_size(eye.center(), Vec2::splat(20.8)));
                         let rule_rect = Rect::from_center_size(
@@ -1648,7 +1661,7 @@ impl EditorApp {
                         self.layer_context_menu(&menu_response, index, uid, auto, mac_context);
                         ui.add_space(1.);
                     }
-                    if !dismissing_menu {
+                    if can_toggle && !dismissing_menu {
                         self.handle_layer_visibility(ui, &visibility_rows);
                     }
                 });

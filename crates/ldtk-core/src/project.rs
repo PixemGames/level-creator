@@ -856,8 +856,20 @@ impl Project {
                     !backed_up
                         && (verify_all_files
                             || paths.contains(file)
+                            || snapshot.save_inputs.contains(file)
                             || watched_retired.contains(file))
                 })?;
+                if let Some(input) = changed
+                    .iter()
+                    .find(|file| snapshot.save_inputs.contains(*file))
+                {
+                    // A retry can recalculate derived data. Treating this as
+                    // a document conflict would offer to discard local edits.
+                    return Err(Error::Invalid(format!(
+                        "Resource changed while saving. Retry the save. {}",
+                        input.display()
+                    )));
+                }
                 if !changed.is_empty() {
                     return Err(Error::FilesChanged(changed));
                 }
@@ -1086,6 +1098,23 @@ impl Project {
                 Some((target, fingerprint))
             })
             .collect();
+        // External level writers can lock the existing main document exclusively.
+        // Protect the final check and all level renames (including rollback). The
+        // main document itself is replaced last. Never wait on a busy editor.
+        let _publication = if (!retired.is_empty()
+            || (candidate.json["externalLevels"] == true && !staged.files.is_empty()))
+            && verified_snapshot.is_some_and(|s| s.document_fingerprint(&path).is_some())
+        {
+            let file = open_existing_file(&path)?
+                .ok_or_else(|| Error::FilesChanged(vec![path.clone()]))?;
+            file.try_lock_shared().map_err(|error| Error::Io {
+                path: path.clone(),
+                source: error.into(),
+            })?;
+            Some(file)
+        } else {
+            None
+        };
         // Always hash the files again at publication, including untouched
         // levels and files changed while the backup was being prepared.
         verify_files(false)?;
@@ -1097,9 +1126,8 @@ impl Project {
         self.repaired_external_paths = false;
         self.path = Some(path);
         if !retired.is_empty()
-            && let Ok(referenced_paths) = self.referenced_file_paths()
+            && let Ok(referenced) = self.export_references()
         {
-            let referenced = FilesToKeep::new(referenced_paths);
             let total = retired.len();
             progress(SaveStage::RemoveObsoleteLevels, 0, total, None);
             for (done, (target, fingerprint)) in retired.into_iter().enumerate() {
@@ -1110,7 +1138,7 @@ impl Project {
                     target.file_name().and_then(|name| name.to_str()),
                 );
                 // A retired file may still be used as an asset or resolve to a live document.
-                if !referenced.contains(target)
+                if !referenced.protects_existing(target)
                     && retired_level_fingerprint(target, &document_dir) == Some(fingerprint)
                 {
                     let _ = fs::remove_file(target);
@@ -2454,6 +2482,42 @@ mod save_transaction_tests {
     }
 
     #[test]
+    fn guarded_save_respects_a_writer_projecting_external_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Map.ldtk");
+        let mut project = Project::new();
+        project.set_external_levels(true).unwrap();
+        project.save(&path).unwrap();
+        let target = dir.path().join("Map/Level_0.ldtkl");
+        let previous = fs::read(&target).unwrap();
+        let original = fs::read(&path).unwrap();
+        let (mut project, snapshot) = Project::load_with_snapshot(&path).unwrap();
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        // Replacing only the root also changes the file used to coordinate writers.
+        project.json["backupLimit"] = json!(8);
+        let root_result =
+            project.save_with_snapshot_and_progress(&path, Some(&snapshot), |_, _, _, _| {});
+        let first = project.level_keys()[0];
+        project.level_mut(first).unwrap()["bgColor"] = json!("#123456");
+        let result =
+            project.save_with_snapshot_and_progress(&path, Some(&snapshot), |_, _, _, _| {});
+        drop(lock);
+        assert!(root_result.is_err() && result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&target).unwrap(), previous);
+        project
+            .save_with_snapshot_and_progress(&path, Some(&snapshot), |_, _, _, _| {})
+            .unwrap();
+        assert_ne!(fs::read(&target).unwrap(), previous);
+        assert_ne!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
     fn guarded_save_preserves_a_new_output_path_created_during_staging() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Map.ldtk");
@@ -3324,9 +3388,9 @@ impl Project {
         let referenced_files = OnceCell::new();
         let is_referenced = |path: &Path| {
             referenced_files
-                .get_or_init(|| self.referenced_file_paths().map(FilesToKeep::new))
+                .get_or_init(|| self.export_references())
                 .as_ref()
-                .map(|files| files.contains(path))
+                .map(|files| files.protects_existing(path))
                 .map_err(|error| Error::Invalid(error.to_string()))
         };
         let collect = |report: &mut SaveReport, dir: &Path, extensions: &[&str], result| {

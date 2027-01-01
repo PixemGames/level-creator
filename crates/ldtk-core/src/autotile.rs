@@ -534,6 +534,31 @@ type AutoTilesByCell = BTreeMap<i32, Vec<AutoTile>>;
 type Bucket = [i32; 2]; // [row, column], sorted in source scan order.
 type SourceAreas = BTreeMap<i32, Vec<Bucket>>;
 
+/// Mixed documents may contain a stale legacy field. Use it only when the
+/// current list is absent or empty. A stamp groups all its cells, including holes.
+fn legacy_tile_rects(rule: &Value) -> Option<std::slice::Chunks<'_, Value>> {
+    let ids = rule.get("tileIds")?.as_array()?;
+    if !arr(&rule["tileRectsIds"]).is_empty() {
+        return None;
+    }
+    let width = if rule["tileMode"] == "Stamp" {
+        ids.len().max(1)
+    } else {
+        1
+    };
+    Some(ids.chunks(width))
+}
+
+pub(crate) fn normalize_rule_tiles(rule: &mut Value) {
+    if let Some(rects) = legacy_tile_rects(rule) {
+        rule["tileRectsIds"] =
+            Value::Array(rects.map(|rect| Value::Array(rect.to_vec())).collect());
+    }
+    if let Some(fields) = rule.as_object_mut() {
+        fields.remove("tileIds");
+    }
+}
+
 struct Rule<'a> {
     json: &'a Value,
     // Non-wildcard conditions in source order, relative to the rule center.
@@ -622,20 +647,13 @@ impl<'a> Rule<'a> {
                 .map(Some)
                 .ok_or_else(|| Error::Invalid("invalid auto-layer tile ID".into()))
         };
-        let rects = if v["tileIds"].is_array() {
-            let ids = arr(&v["tileIds"])
-                .iter()
-                .map(tile_id)
-                .collect::<Result<Vec<_>>>()?;
-            if v["tileMode"] == "Stamp" {
-                vec![ids]
-            } else {
-                ids.into_iter().map(|x| vec![x]).collect()
-            }
+        let parse_rect = |rect: &[Value]| rect.iter().map(tile_id).collect::<Result<Vec<_>>>();
+        let rects = if let Some(legacy) = legacy_tile_rects(v) {
+            legacy.map(parse_rect).collect::<Result<Vec<_>>>()?
         } else {
             arr(&v["tileRectsIds"])
                 .iter()
-                .map(|r| arr(r).iter().map(tile_id).collect::<Result<Vec<_>>>())
+                .map(|r| parse_rect(arr(r)))
                 .collect::<Result<Vec<_>>>()?
         };
         // Wildcards and negative conditions do not require a source bucket.

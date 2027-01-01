@@ -355,12 +355,11 @@ pub fn bounds(project: &Project, selected: LevelKey, world: bool) -> [f32; 4] {
 }
 
 pub fn asset_path(project: &Project, relative: &str) -> PathBuf {
+    // Use the same lexical key as the resource watcher, including for ../ references
+    // to virtual atlases where filesystem canonicalization is unavailable.
     project
-        .path
-        .as_deref()
-        .and_then(|p| p.parent())
-        .unwrap_or(std::path::Path::new("."))
-        .join(relative)
+        .make_absolute_file_path(relative)
+        .unwrap_or_else(|_| PathBuf::from(relative))
 }
 
 pub(crate) struct AsyncPaintPreview {

@@ -244,6 +244,31 @@ fn rule_group_and_layer_clips_apply_source_rule_tidy_before_pasting() {
 }
 
 #[test]
+fn paste_keeps_stamp_cells_together_and_respects_current_rule_data() {
+    let mut p = Project::new();
+    let layer = p.add_layer("Ground", "IntGrid", 16).unwrap();
+    let group = p.add_auto_rule_group(layer, "Walls").unwrap();
+    let rule = p.add_auto_rule(layer, group, 1).unwrap();
+    let mut clip = p.copy_auto_rule(layer, group, Some(rule)).unwrap();
+    clip.value["tileMode"] = json!("Stamp");
+    clip.value["tileIds"] = json!([1, null, 3]);
+    clip.value.as_object_mut().unwrap().remove("tileRectsIds");
+    for (current, expected) in [
+        (None, json!([[1, null, 3]])),
+        (Some(json!([])), json!([[1, null, 3]])),
+        (Some(json!([[2, null, 4]])), json!([[2, null, 4]])),
+    ] {
+        if let Some(rects) = current {
+            clip.value["tileRectsIds"] = rects;
+        }
+        p.paste_auto_rule(layer, group, &clip, Some(rule)).unwrap();
+        let pasted = &p.layer_def(layer).unwrap()["autoRuleGroups"][0]["rules"][1];
+        assert_eq!(pasted["tileRectsIds"], expected);
+        assert!(pasted.get("tileIds").is_none());
+    }
+}
+
+#[test]
 fn duplicate_remap_preserves_pattern_sign_and_checks_tile_coordinates() {
     let mut p = Project::new();
     let layer = p.add_layer("Ground", "IntGrid", 16).unwrap();
@@ -255,7 +280,7 @@ fn duplicate_remap_preserves_pattern_sign_and_checks_tile_coordinates() {
         layer,
         group,
         rule,
-        &json!({"pattern":[0,-1,0,1,1,0,0,0,0],"tileRectsIds":[[0,1]],"outOfBoundsValue":1}),
+        &json!({"pattern":[0,-1,0,1,1,0,0,0,0],"tileRectsIds":[[0,null,1]],"outOfBoundsValue":1}),
     )
     .unwrap();
     let uid = p
@@ -272,7 +297,7 @@ fn duplicate_remap_preserves_pattern_sign_and_checks_tile_coordinates() {
         copy["rules"][0]["pattern"],
         json!([0, -2, 0, 2, 2, 0, 0, 0, 0])
     );
-    assert_eq!(copy["rules"][0]["tileRectsIds"], json!([[5, 6]]));
+    assert_eq!(copy["rules"][0]["tileRectsIds"], json!([[5, null, 6]]));
     assert_eq!(copy["rules"][0]["outOfBoundsValue"], 2);
     let before = p.json.clone();
     assert!(

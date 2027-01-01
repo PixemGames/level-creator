@@ -1,6 +1,12 @@
 use super::*;
 use std::collections::VecDeque;
 
+pub(super) struct PendingAtlasSave {
+    path: PathBuf,
+    snapshot: ldtk_core::FilesystemSnapshot,
+    backup_copy: Option<Project>,
+}
+
 pub(super) enum Continuation {
     None,
     Save(PathBuf, ldtk_core::FilesystemSnapshot),
@@ -73,7 +79,16 @@ impl EditorApp {
     fn hook_continuation(&mut self, ctx: &egui::Context, continuation: Continuation) {
         match continuation {
             Continuation::None => {}
-            Continuation::Save(path, snapshot) => self.save_async_at(path, Some(snapshot)),
+            Continuation::Save(path, snapshot) => {
+                let backup_copy = self.project.as_deref().filter(|p| p.is_backup()).cloned();
+                self.save_after_atlases = Some(PendingAtlasSave {
+                    path,
+                    snapshot,
+                    backup_copy,
+                });
+                self.refresh_save_atlases(ctx);
+                self.continue_atlas_save(ctx);
+            }
             Continuation::AfterSave(saved_name) => {
                 if let Some(name) = saved_name {
                     self.report_saved_project(name);
@@ -221,6 +236,28 @@ impl EditorApp {
         true
     }
 
+    // Keep the original destination checks and run BeforeSave only once.
+    pub(super) fn continue_atlas_save(&mut self, ctx: &egui::Context) {
+        let Some(mut save) = self.save_after_atlases.take() else {
+            return;
+        };
+        if !self.pump_resource_checks(ctx, save.backup_copy.as_mut())
+            || !self.atlas_remaps.is_empty()
+        {
+            // Keep the document open if a remap failed or still needs approval.
+            self.pending = None;
+            self.playtest.cancel_launch();
+            return;
+        }
+        if self.resource_checks.values().any(|uids| !uids.is_empty()) {
+            self.save_after_atlases = Some(save);
+        } else if let Some(copy) = save.backup_copy {
+            self.write_project_async(save.path, Some(save.snapshot), copy);
+        } else {
+            self.save_async_at(save.path, Some(save.snapshot));
+        }
+    }
+
     pub(super) fn save_async_at(
         &mut self,
         path: PathBuf,
@@ -230,12 +267,31 @@ impl EditorApp {
             return;
         }
         self.finish_stroke();
+        let Some(project) = self.project.as_deref().cloned() else {
+            return;
+        };
+        self.write_project_async(path, snapshot, project);
+    }
+
+    fn write_project_async(
+        &mut self,
+        path: PathBuf,
+        mut snapshot: Option<ldtk_core::FilesystemSnapshot>,
+        mut project: Project,
+    ) {
         if self.reject_conflicting_save_folder(&path) {
             return;
         }
-        let Some(mut project) = self.project.as_deref().cloned() else {
-            return;
-        };
+        // These fingerprints correspond to the decoded images, including
+        // replacements from BeforeSave. Keep the earlier destination checks.
+        if let (Some(destination), Some(source)) = (&mut snapshot, &self.file_snapshot) {
+            destination.guard_save_inputs(
+                source,
+                resources::atlas_paths(&project)
+                    .into_iter()
+                    .map(|(path, _)| path),
+            );
+        }
         self.last_chance = None;
         let (tx, rx) = mpsc::channel();
         self.saving = Some(rx);
