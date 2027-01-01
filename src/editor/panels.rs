@@ -1363,15 +1363,10 @@ impl EditorApp {
                             ui,
                             &label,
                             ui.interact(label_rect, label_id, egui::Sense::click()),
-                            definition["doc"].as_str(),
+                            &definition,
                             using_default,
                             row_error,
                         );
-                        if definition_names::display_name(&definition).is_some() {
-                            label.clone().choice_tooltip(
-                                definition_names::choice(&definition, name).as_ref(),
-                            );
-                        }
                         egui::Popup::context_menu(&label)
                             .frame(source_controls::context_menu_frame(ui.style()))
                             .show(|ui| {

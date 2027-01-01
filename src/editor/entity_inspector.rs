@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(left.top() - strip.bottom(), 2.);
         assert_eq!(panel.bottom() - left.bottom(), 20.);
     }
-    fn label(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+    fn find_label(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
         fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(t) if t.galley.job.text == label => {
@@ -754,11 +754,10 @@ mod tests {
                 _ => None,
             }
         }
-        output
-            .shapes
-            .iter()
-            .find_map(|s| find(&s.shape, label))
-            .unwrap_or_else(|| panic!("missing label {label}"))
+        output.shapes.iter().find_map(|s| find(&s.shape, label))
+    }
+    fn label(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        find_label(output, label).unwrap_or_else(|| panic!("missing label {label}"))
     }
     fn icon_rect(output: &egui::FullOutput, ctx: &egui::Context, path: &str) -> Rect {
         let manager = ctx.tex_manager();
@@ -839,6 +838,45 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn inspector_field_name_and_help_badge_show_one_tooltip_at_a_time() {
+        let mut f = Fixture::new();
+        f.ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.;
+            style.animation_time = 0.;
+        });
+        let name = "提示文案键";
+        let doc = "填写主角提示文案键";
+        f.app
+            .project
+            .as_mut()
+            .unwrap()
+            .update_field_definition(
+                f.field,
+                &json!({"doc":doc, "levelEditor":{"displayName":name}}),
+            )
+            .unwrap();
+        let output = f.warm();
+        let text = label(&output, name);
+        let badge = label(&output, "?");
+        let choice = format!("{name}{}Name", definition_names::ID_SEPARATOR);
+        for (point, expected, hidden) in [
+            (text, choice.as_str(), doc),
+            (badge, doc, choice.as_str()),
+            (text, choice.as_str(), doc),
+        ] {
+            f.time += 1.;
+            f.frame(vec![egui::Event::PointerMoved(point)]);
+            let output = f.warm();
+            label(&output, expected);
+            assert!(
+                find_label(&output, hidden).is_none(),
+                "unexpected tooltip {hidden}"
+            );
+        }
+    }
+
     #[test]
     fn inspector_header_stays_right_aligned_with_the_bundled_fallback_font() {
         let mut f = Fixture::new();

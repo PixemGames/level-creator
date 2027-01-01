@@ -1365,11 +1365,12 @@ pub(super) fn field_instance_label(
     ui: &mut egui::Ui,
     name: &str,
     response: egui::Response,
-    help: Option<&str>,
+    definition: &Value,
     using_default: bool,
     has_error: bool,
 ) -> egui::Response {
     let rect = response.rect;
+    let help = definition["doc"].as_str();
     let reserve = if help.is_some() { 40. } else { 8. };
     let mut label = RichText::new(name).color(theme::TEXT);
     if has_error {
@@ -1401,7 +1402,12 @@ pub(super) fn field_instance_label(
     } else {
         false
     };
-    if truncated && !help_hovered {
+    // The help badge sits inside the clickable label. Give it sole ownership of its tooltip.
+    if help_hovered {
+        response
+    } else if definition_names::display_name(definition).is_some() {
+        response.choice_tooltip(definition_names::choice(definition, name))
+    } else if truncated {
         response.detail_tooltip(name)
     } else {
         response
@@ -3137,7 +3143,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let (_, response) =
                             ui.allocate_exact_size(egui::vec2(72., 24.), Sense::click());
-                        field_instance_label(ui, name, response, None, false, false);
+                        field_instance_label(ui, name, response, &Value::Null, false, false);
                     });
                 },
             );
