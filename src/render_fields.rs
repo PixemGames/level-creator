@@ -163,6 +163,99 @@ struct Row {
     value_brighten: f32,
 }
 
+struct RegionTitle {
+    label: Rect,
+    bounds: Rect,
+    shapes: std::ops::Range<usize>,
+    identifier: Option<String>,
+    active: bool,
+}
+
+impl RegionTitle {
+    fn place(&self, painter: &Painter, left: f32) {
+        let delta = vec2(left - self.bounds.left(), 0.);
+        if self.active || delta.x != 0. {
+            painter.ctx().graphics_mut(|g| {
+                let list = g.entry(painter.layer_id());
+                for i in self.shapes.clone() {
+                    let mut raised = None;
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                        if delta.x != 0. {
+                            s.shape.translate(delta);
+                        }
+                        // Foreground tiles must not cover the layer being edited.
+                        if self.active {
+                            raised = Some((
+                                s.clip_rect,
+                                std::mem::replace(&mut s.shape, egui::Shape::Noop),
+                            ));
+                        }
+                    });
+                    if let Some((clip, shape)) = raised {
+                        list.add(clip, shape);
+                    }
+                }
+            });
+        }
+        super::identifier_hint(
+            painter,
+            self.label.translate(delta),
+            self.identifier.as_deref(),
+        );
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RegionTitles(Vec<RegionTitle>);
+
+impl RegionTitles {
+    // Use screen bounds so neighboring rows also separate when zoomed out.
+    // A merge can move a group left into its predecessor, so recheck that edge.
+    pub(super) fn finish(&mut self, painter: &Painter, scale: f32) {
+        self.0
+            .sort_by(|a, b| a.bounds.top().total_cmp(&b.bounds.top()));
+        let gap = 6. * scale;
+        let mut groups: Vec<(usize, f32, f32)> = Vec::new();
+        let mut remaining = self.0.as_mut_slice();
+        while let Some(first) = remaining.first() {
+            let mut bottom = first.bounds.bottom();
+            let mut len = 1;
+            while len < remaining.len() && remaining[len].bounds.top() < bottom {
+                bottom = bottom.max(remaining[len].bounds.bottom());
+                len += 1;
+            }
+            let (row, rest) = remaining.split_at_mut(len);
+            remaining = rest;
+            row.sort_by(|a, b| a.label.center().x.total_cmp(&b.label.center().x));
+            groups.clear();
+            for (i, title) in row.iter().enumerate() {
+                let mut start = i;
+                let mut left = title.bounds.left();
+                let mut width = title.bounds.width();
+                while let Some(&(prev, x, w)) = groups.last() {
+                    if x + w + gap <= left {
+                        break;
+                    }
+                    groups.pop();
+                    start = prev;
+                    width += w + gap;
+                    left = (row[start].label.center().x + title.label.center().x - width) * 0.5;
+                }
+                groups.push((start, left, width));
+            }
+            let mut end = row.len();
+            for &(start, mut x, _) in groups.iter().rev() {
+                for title in &row[start..end] {
+                    title.place(painter, x);
+                    x += title.bounds.width() + gap;
+                }
+                end = start;
+            }
+        }
+        self.0.clear();
+    }
+}
+
 // Text and icons are measured in local font units. Fitting a group to a
 // level only changes the scaled, pixel-rounded bounds, not its line breaks.
 struct MeasuredRow {
@@ -803,36 +896,44 @@ impl Scene<'_, '_> {
         bounds
     }
 
-    fn paint_region_icon(&mut self, painter: &Painter, def: &Value, bounds: Rect, scale: f32) {
-        use egui::emath::GuiRounding;
-
+    fn region_tile(def: &Value) -> Option<&Value> {
         let tile = &def["uiTileRect"];
         if number(tile, "w", 0.) <= 0. || number(tile, "h", 0.) <= 0. {
-            return;
+            return None;
         }
         // Shapes and nine-slice frames represent areas. Ordinary sprites
         // already show their artwork and shouldn't repeat it above the tile.
         match text(def, "renderMode", "Rectangle") {
-            "Rectangle" | "Ellipse" => {}
-            "Tile" if def["tileRenderMode"] == "NineSlice" => {}
-            _ => return,
+            "Rectangle" | "Ellipse" => Some(tile),
+            "Tile" if def["tileRenderMode"] == "NineSlice" => Some(tile),
+            _ => None,
         }
-        let Some((texture, uv, source)) =
-            super::preview_tile_texture(self.ctx, self.project, tile, self.assets)
-        else {
-            return;
-        };
+    }
+
+    fn paint_region_icon(
+        &mut self,
+        painter: &Painter,
+        tile: &Value,
+        bounds: Rect,
+        scale: f32,
+    ) -> Option<Rect> {
+        use egui::emath::GuiRounding;
+
+        let (texture, uv, source) =
+            super::preview_tile_texture(self.ctx, self.project, tile, self.assets)?;
         // Keep the caption and its backing centered on the area.
         let size = source * (super::LABEL_SIZE * scale / source.max_elem());
         let center = bounds.left_center() - vec2(4. * scale + size.x * 0.5, 0.);
         let dst = Rect::from_center_size(center, size).round_to_pixels(self.ctx.pixels_per_point());
         painter.image(texture.id(), dst, uv, Color32::WHITE);
+        Some(dst)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn entity_fields(
         &mut self,
         painter: &Painter,
+        titles: &mut RegionTitles,
         entity: &Value,
         def: &Value,
         layer_def: &Value,
@@ -846,6 +947,24 @@ impl Scene<'_, '_> {
         let rect = self.screen(transform.rect(bounds));
         let mut text_painter = painter.clone();
         text_painter.multiply_opacity(alpha);
+        let tile = Self::region_tile(def);
+        let mut record_title =
+            |label: Rect, icon: Option<Rect>, start: usize, identifier: Option<&str>| {
+                if text_painter.opacity() <= 0. {
+                    return;
+                }
+                if let Some(icon) = icon {
+                    titles.0.push(RegionTitle {
+                        label,
+                        bounds: label.union(icon),
+                        shapes: start..super::blur::begin(&text_painter),
+                        identifier: identifier.map(str::to_owned),
+                        active,
+                    });
+                } else {
+                    super::identifier_hint(&text_painter, label, identifier);
+                }
+            };
         let mut name_height = 0.;
         if def["showName"] == true && rect.expand(60.).intersects(self.canvas) {
             let name = crate::app::definition_names::display_name(entity)
@@ -855,20 +974,25 @@ impl Scene<'_, '_> {
                 .chars()
                 .take(16)
                 .collect::<String>();
+            let start = tile.map_or(0, |_| super::blur::begin(&text_painter));
+            let gap = if tile.is_some() { 5. } else { 2. };
             let bounds = super::caption(
                 &text_painter,
                 &name,
                 self.smart_color_bright(entity, def, true),
                 self.options.ui_scale,
-                rect.center_top() - vec2(0., 2. * self.options.ui_scale),
+                rect.center_top() - vec2(0., gap * self.options.ui_scale),
                 1.,
                 false,
             );
-            self.paint_region_icon(&text_painter, def, bounds, self.options.ui_scale);
+            let icon = tile.and_then(|tile| {
+                self.paint_region_icon(&text_painter, tile, bounds, self.options.ui_scale)
+            });
             name_height = bounds.height();
-            super::identifier_hint(
-                &text_painter,
+            record_title(
                 bounds,
+                icon,
+                start,
                 def["identifier"].as_str().filter(|id| *id != name),
             );
         }
@@ -907,7 +1031,7 @@ impl Scene<'_, '_> {
                 };
                 // When the name is hidden, a single value above the area
                 // can serve as its title. Leave secondary fields alone.
-                let mut title_scale = None;
+                let mut title_icon = None;
                 if let [row] = rows.as_slice()
                     && row.label.is_empty()
                     && row.error.is_none()
@@ -915,12 +1039,13 @@ impl Scene<'_, '_> {
                     && !value.is_empty()
                 {
                     if pos == "Above" && def["showName"] != true {
-                        title_scale = Some(row.scale);
+                        title_icon = tile.map(|tile| (tile, row.scale));
                     }
                     if !self.options.fields_table
                         && !value.contains('\n')
                         && value.chars().count() <= 24
                     {
+                        let start = title_icon.map_or(0, |_| super::blur::begin(&text_painter));
                         let bounds = super::caption(
                             &text_painter,
                             value,
@@ -930,10 +1055,10 @@ impl Scene<'_, '_> {
                             align,
                             false,
                         );
-                        if let Some(scale) = title_scale {
-                            self.paint_region_icon(&text_painter, def, bounds, scale);
-                        }
-                        super::identifier_hint(&text_painter, bounds, row.identifier.as_deref());
+                        let icon = title_icon.and_then(|(tile, scale)| {
+                            self.paint_region_icon(&text_painter, tile, bounds, scale)
+                        });
+                        record_title(bounds, icon, start, row.identifier.as_deref());
                         continue;
                     }
                 }
@@ -942,6 +1067,13 @@ impl Scene<'_, '_> {
                         row.scale = super::label_scale(self.ctx, row.scale);
                     }
                 }
+                let title = title_icon.map(|scale| {
+                    (
+                        scale,
+                        rows[0].identifier.take(),
+                        super::blur::begin(&text_painter),
+                    )
+                });
                 let bounds = self.paint_rows(
                     &text_painter,
                     self.measure_rows(rows, text_width(self.ctx, false)),
@@ -949,8 +1081,9 @@ impl Scene<'_, '_> {
                     align,
                     color,
                 );
-                if let Some(scale) = title_scale {
-                    self.paint_region_icon(&text_painter, def, bounds, scale);
+                if let Some(((tile, scale), identifier, start)) = title {
+                    let icon = self.paint_region_icon(&text_painter, tile, bounds, scale);
+                    record_title(bounds, icon, start, identifier.as_deref());
                 }
             }
         }

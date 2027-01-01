@@ -2118,6 +2118,7 @@ pub fn draw(
                 count += scene.world_layers(&layer_painter, key, level, origin, None);
             }
         } else {
+            let mut titles = fields::RegionTitles::default();
             for (index, layer) in layers.iter().enumerate().rev() {
                 let uid = layer["layerDefUid"].as_i64().unwrap_or(-1);
                 let def = project.layer_def(uid).unwrap_or(&Value::Null);
@@ -2166,9 +2167,21 @@ pub fn draw(
                     }
                     for (entity, definition, color) in annotations {
                         scene.entity_fields(
-                            painter, entity, definition, def, transform, color, key, draw_alpha,
+                            painter,
+                            &mut titles,
+                            entity,
+                            definition,
+                            def,
+                            transform,
+                            color,
+                            key,
+                            draw_alpha,
                             active,
                         );
+                    }
+                    // A filtered layer is captured and removed from the paint list below.
+                    if options.single_layer {
+                        titles.finish(painter, options.ui_scale);
                     }
                 } else {
                     // LayerRender anchors the mask at the layer root before applying tile offsets.
@@ -2215,6 +2228,7 @@ pub fn draw(
                     );
                 }
             }
+            titles.finish(painter, options.ui_scale);
         }
         if key == options.selected && !options.world {
             if let Some(preview) = options.async_paint

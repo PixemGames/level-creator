@@ -149,8 +149,10 @@ impl<'a> Scene<'_, 'a> {
         if let Some((def, color)) =
             self.entity_body(painter, entity, layer_def, transform, layer_alpha, active)
         {
+            let mut titles = super::fields::RegionTitles::default();
             self.entity_fields(
                 painter,
+                &mut titles,
                 entity,
                 def,
                 layer_def,
@@ -160,6 +162,7 @@ impl<'a> Scene<'_, 'a> {
                 layer_alpha,
                 active,
             );
+            titles.finish(painter, self.options.ui_scale);
         }
     }
 

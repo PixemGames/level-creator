@@ -3074,6 +3074,130 @@ fn region_caption_uses_the_ui_icon_once_on_the_name_or_upper_value() {
 }
 
 #[test]
+fn overlapping_area_titles_share_a_row_without_covering_icons_or_other_titles() {
+    use serde_json::json;
+    let mut p = Project::new();
+    p.add_layer("Areas", "Entities", 16).unwrap();
+    let key = p.level_keys()[0];
+    p.json["defs"]["tilesets"] = json!([{"uid":100,"embedAtlas":"LdtkIcons","tileGridSize":16}]);
+    for (i, name) in ["Light", "Dust", "Water"].into_iter().enumerate() {
+        let uid = p.add_entity_def(name, 32, 32).unwrap();
+        p.add_entity(key, 0, uid, if i == 2 { 128 } else { 96 }, 96)
+            .unwrap();
+        let def = &mut p.json["defs"]["entities"][i];
+        def["uiTileRect"] = json!({"tilesetUid":100,"x":32,"y":16,"w":16,"h":16});
+        def["showName"] = json!(i != 1);
+        if i == 1 {
+            def["fieldDefs"] = json!([{"uid":101,"__type":"Int","identifier":"Count",
+                "editorAlwaysShow":true,"editorDisplayMode":"ValueOnly","editorDisplayPos":"Above",
+                "defaultOverride":{"params":[12]}}]);
+        }
+    }
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let mut assets = Assets::default();
+    let atlas = assets.embedded(&ctx).unwrap();
+    let hidden = HashSet::new();
+    let mut opts = options(&hidden, key);
+    let view = Viewport {
+        center: [128., 128.],
+        zoom: 1.,
+    };
+    for table in [false, true] {
+        opts.fields_table = table;
+        for scale in [1., 1.5] {
+            opts.ui_scale = scale;
+            let (_, out) = frame(&ctx, &p, &view, &opts, &mut assets);
+            let mut titles: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    let egui::Shape::Mesh(icon) = &s.shape else {
+                        return None;
+                    };
+                    if icon.texture_id != atlas.id() {
+                        return None;
+                    }
+                    let icon = icon.calc_bounds();
+                    let label = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if (r.rect.left() - icon.right() - 4. * scale).abs() <= 0.51
+                                    && (r.rect.center().y - icon.center().y).abs() <= 0.51 =>
+                            {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        })
+                        .expect("title stays next to its icon");
+                    Some(icon.union(label))
+                })
+                .collect();
+            titles.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            assert_eq!(titles.len(), 3);
+            for pair in titles.windows(2) {
+                assert!(pair[0].right() < pair[1].left(), "{titles:?}");
+                assert!(pair[0].y_range().intersects(pair[1].y_range()));
+            }
+        }
+    }
+}
+
+#[test]
+fn zoomed_out_area_titles_respect_other_layers_visibility() {
+    use serde_json::json;
+    let mut p = Project::new();
+    let key = p.level_keys()[0];
+    p.json["defs"]["tilesets"] = json!([{"uid":100,"embedAtlas":"LdtkIcons","tileGridSize":16}]);
+    for (i, name) in ["Upper", "Lower"].into_iter().enumerate() {
+        p.add_layer(&format!("Layer{i}"), "Entities", 16).unwrap();
+        let uid = p.add_entity_def(name, 32, 32).unwrap();
+        p.add_entity(key, 0, uid, 96, 96 + 32 * i as i32).unwrap();
+        let def = &mut p.json["defs"]["entities"][i];
+        def["showName"] = json!(true);
+        def["uiTileRect"] = json!({"tilesetUid":100,"x":32,"y":16,"w":16,"h":16});
+    }
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let mut assets = Assets::default();
+    let hidden = HashSet::new();
+    let opts = options(&hidden, key);
+    let mut render = |p: &Project, zoom| {
+        let view = Viewport {
+            center: [128., 128.],
+            zoom,
+        };
+        let (_, out) = frame(&ctx, p, &view, &opts, &mut assets);
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == "Lower" || t.galley.text() == "Upper" =>
+                {
+                    Some((
+                        t.galley.text().to_owned(),
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let apart = render(&p, 2.);
+    assert!((apart["Upper"].center().x - apart["Lower"].center().x).abs() < 1.);
+    let near = render(&p, 0.5);
+    assert!(!near["Upper"].intersects(near["Lower"]));
+    p.json["defs"]["layers"][1]["inactiveOpacity"] = json!(0.);
+    let transparent = render(&p, 0.5);
+    assert!(!transparent.contains_key("Upper"));
+    p.layer_mut(key, 1).unwrap()["visible"] = json!(false);
+    assert_eq!(transparent["Lower"], render(&p, 0.5)["Lower"]);
+    assert_ne!(transparent["Lower"].left(), near["Lower"].left());
+}
+
+#[test]
 fn canvas_caption_keeps_its_size_and_backing_at_screen_edges() {
     let clip = Rect::from_min_size(Pos2::ZERO, egui::vec2(300., 200.));
     for dpi in [1., 2.] {
