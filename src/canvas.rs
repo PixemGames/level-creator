@@ -137,6 +137,39 @@ fn identifier_hint(painter: &Painter, bounds: Rect, identifier: Option<&str>) {
     }
 }
 
+type PreviewTile = (egui::TextureHandle, Rect, egui::Vec2);
+
+pub(crate) fn preview_tile_texture(
+    ctx: &egui::Context,
+    project: &Project,
+    tile: &Value,
+    assets: &mut Assets,
+) -> Option<PreviewTile> {
+    let def = tile["tilesetUid"]
+        .as_i64()
+        .and_then(|id| project.tileset(id))?;
+    let texture = if let Some(path) = def["relPath"].as_str() {
+        assets.texture(ctx, &asset_path(project, path))
+    } else if !def["embedAtlas"].is_null() {
+        assets.embedded(ctx)
+    } else {
+        None
+    }?;
+    let size = texture.size_vec2();
+    let src = Rect::from_min_size(
+        egui::pos2(number(tile, "x", 0.), number(tile, "y", 0.)),
+        egui::vec2(number(tile, "w", 16.), number(tile, "h", 16.)),
+    );
+    if !src.is_positive() || !Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(src) {
+        return None;
+    }
+    let uv = Rect::from_min_max(
+        egui::pos2(src.left() / size.x, src.top() / size.y),
+        egui::pos2(src.right() / size.x, src.bottom() / size.y),
+    );
+    Some((texture, uv, src.size()))
+}
+
 fn caption(
     painter: &Painter,
     label: &str,

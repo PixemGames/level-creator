@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::chrome::ActionTooltip as _;
+use crate::canvas::preview_tile_texture;
 use serde_json::json;
 mod home_layout;
 mod palette_cells;
@@ -1910,37 +1911,6 @@ pub(super) fn paint_tile(
     let dst = Rect::from_center_size(rect.center(), size * scale);
     painter.image(texture.id(), dst, uv, Color32::WHITE);
     true
-}
-
-fn preview_tile_texture(
-    ctx: &egui::Context,
-    project: &Project,
-    tile: &Value,
-    assets: &mut Assets,
-) -> Option<(egui::TextureHandle, Rect, Vec2)> {
-    let def = tile["tilesetUid"]
-        .as_i64()
-        .and_then(|id| project.tileset(id))?;
-    let texture = if let Some(path) = def["relPath"].as_str() {
-        assets.texture(ctx, &canvas::asset_path(project, path))
-    } else if !def["embedAtlas"].is_null() {
-        assets.embedded(ctx)
-    } else {
-        None
-    }?;
-    let size = texture.size_vec2();
-    let src = Rect::from_min_size(
-        egui::pos2(number(tile, "x", 0.), number(tile, "y", 0.)),
-        egui::vec2(number(tile, "w", 16.), number(tile, "h", 16.)),
-    );
-    if !src.is_positive() || !Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(src) {
-        return None;
-    }
-    let uv = Rect::from_min_max(
-        egui::pos2(src.left() / size.x, src.top() / size.y),
-        egui::pos2(src.right() / size.x, src.bottom() / size.y),
-    );
-    Some((texture, uv, src.size()))
 }
 
 pub(super) fn paint_entity_definition_icon(

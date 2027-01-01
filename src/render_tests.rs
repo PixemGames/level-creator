@@ -2973,6 +2973,107 @@ fn canvas_displays_chinese_world_level_field_and_enum_labels() {
 }
 
 #[test]
+fn region_caption_uses_the_ui_icon_once_on_the_name_or_upper_value() {
+    use serde_json::json;
+
+    let mut project = Project::new();
+    project.add_layer("Areas", "Entities", 16).unwrap();
+    let uid = project.add_entity_def("Area", 96, 48).unwrap();
+    let key = project.level_keys()[0];
+    project.add_entity(key, 0, uid, 96, 96).unwrap();
+    project.json["defs"]["tilesets"] =
+        json!([{"uid":100,"embedAtlas":"LdtkIcons","tileGridSize":16}]);
+    let def = &mut project.json["defs"]["entities"][0];
+    def["levelEditor"]["displayName"] = json!("提示区域");
+    def["uiTileRect"] = json!({"tilesetUid":100,"x":32,"y":16,"w":16,"h":16});
+    def["fieldDefs"] = json!([
+        {"uid":101,"__type":"Int","identifier":"Count","editorAlwaysShow":true,
+         "editorDisplayMode":"ValueOnly","editorDisplayPos":"Above"},
+        {"uid":102,"__type":"Int","identifier":"Index","editorAlwaysShow":true,
+         "editorDisplayMode":"ValueOnly","editorDisplayPos":"Beneath"}
+    ]);
+    project.layer_mut(key, 0).unwrap()["entityInstances"][0]["fieldInstances"] =
+        json!([{"defUid":101,"__value":12},{"defUid":102,"__value":34}]);
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let mut assets = Assets::default();
+    let atlas = assets.embedded(&ctx).unwrap();
+    let hidden = HashSet::new();
+    let mut opts = options(&hidden, key);
+    let view = Viewport {
+        center: [128., 128.],
+        zoom: 1.,
+    };
+    let icons = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == atlas.id() => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let check_icon = |out: &egui::FullOutput, scale: f32| {
+        let icons = icons(out);
+        assert_eq!(icons.len(), 1);
+        let icon = icons[0];
+        assert_eq!(icon.size(), egui::Vec2::splat(16. * scale));
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.left() - icon.right() - 4. * scale).abs() <= 0.51
+                        && (r.rect.center().y - icon.center().y).abs() <= 0.51 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("area icon should sit outside the left edge of the title backing")
+    };
+    for (show, title) in [(true, "提示区域"), (false, "12")] {
+        project.json["defs"]["entities"][0]["showName"] = json!(show);
+        for scale in [1., 1.5] {
+            opts.ui_scale = scale;
+            let (_, out) = frame(&ctx, &project, &view, &opts, &mut assets);
+            let text = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == title => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let backing = check_icon(&out, scale);
+            assert!(backing.contains_rect(text));
+            assert!(backing.center().distance(text.center()) < 0.01);
+        }
+    }
+    opts.fields_table = true;
+    let (_, out) = frame(&ctx, &project, &view, &opts, &mut assets);
+    check_icon(&out, opts.ui_scale);
+    opts.fields_table = false;
+    for patch in [
+        json!({"renderMode":"Tile","tileRenderMode":"FitInside"}),
+        json!({"renderMode":"Rectangle","uiTileRect":{"tilesetUid":100,"x":511,"y":0,"w":16,"h":16}}),
+        json!({"uiTileRect":null}),
+    ] {
+        for (key, value) in patch.as_object().unwrap() {
+            project.json["defs"]["entities"][0][key] = value.clone();
+        }
+        let (_, out) = frame(&ctx, &project, &view, &opts, &mut assets);
+        assert!(icons(&out).is_empty());
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()=="12"))
+        );
+    }
+}
+
+#[test]
 fn canvas_caption_keeps_its_size_and_backing_at_screen_edges() {
     let clip = Rect::from_min_size(Pos2::ZERO, egui::vec2(300., 200.));
     for dpi in [1., 2.] {

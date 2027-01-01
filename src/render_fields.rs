@@ -580,7 +580,7 @@ impl Scene<'_, '_> {
         anchor: Pos2,
         align_y: f32,
         base_color: Color32,
-    ) {
+    ) -> Rect {
         let gpu_outline = !self.options.fields_table && super::outline::available();
         let opacity = painter.opacity();
         let mut unfiltered = painter.clone();
@@ -595,13 +595,11 @@ impl Scene<'_, '_> {
             ..
         } = layout;
         let min = anchor - vec2(size.x * 0.5, size.y * align_y);
+        let mut bounds = Rect::from_min_size(min, size);
         if !self.options.fields_table && rows.iter().any(|r| r.row.has_text) {
             let pad = vec2(5., 2.) * self.options.ui_scale;
-            painter.rect_filled(
-                Rect::from_min_size(min - pad, size + pad * 2.),
-                2.,
-                super::label_backing(base_color),
-            );
+            bounds = Rect::from_min_size(min - pad, size + pad * 2.);
+            painter.rect_filled(bounds, 2., super::label_backing(base_color));
         }
         let painter = &unfiltered;
         if self.options.fields_table && !rows.is_empty() {
@@ -612,18 +610,15 @@ impl Scene<'_, '_> {
             };
             let pad = vec2(4. * self.options.ui_scale, 2. * self.options.ui_scale)
                 / self.ctx.pixels_per_point();
-            painter.rect_filled(
-                Rect::from_min_size(
-                    min - pad + vec2(0., 1. / self.ctx.pixels_per_point()),
-                    size + pad * 2.,
-                ),
-                0.,
-                background(35),
+            bounds = Rect::from_min_size(
+                min - pad + vec2(0., 1. / self.ctx.pixels_per_point()),
+                size + pad * 2.,
             );
+            painter.rect_filled(bounds, 0., background(35));
             if label_width > 0. {
                 painter.rect_filled(
                     Rect::from_min_size(
-                        min - pad + vec2(0., 1. / self.ctx.pixels_per_point()),
+                        bounds.min,
                         vec2(
                             label_width * self.options.ui_scale + pad.x * 2.,
                             size.y + pad.y * 2.,
@@ -805,7 +800,35 @@ impl Scene<'_, '_> {
                     0.
                 };
         }
+        bounds
     }
+
+    fn paint_region_icon(&mut self, painter: &Painter, def: &Value, bounds: Rect, scale: f32) {
+        use egui::emath::GuiRounding;
+
+        let tile = &def["uiTileRect"];
+        if number(tile, "w", 0.) <= 0. || number(tile, "h", 0.) <= 0. {
+            return;
+        }
+        // Shapes and nine-slice frames represent areas. Ordinary sprites
+        // already show their artwork and shouldn't repeat it above the tile.
+        match text(def, "renderMode", "Rectangle") {
+            "Rectangle" | "Ellipse" => {}
+            "Tile" if def["tileRenderMode"] == "NineSlice" => {}
+            _ => return,
+        }
+        let Some((texture, uv, source)) =
+            super::preview_tile_texture(self.ctx, self.project, tile, self.assets)
+        else {
+            return;
+        };
+        // Keep the caption and its backing centered on the area.
+        let size = source * (super::LABEL_SIZE * scale / source.max_elem());
+        let center = bounds.left_center() - vec2(4. * scale + size.x * 0.5, 0.);
+        let dst = Rect::from_center_size(center, size).round_to_pixels(self.ctx.pixels_per_point());
+        painter.image(texture.id(), dst, uv, Color32::WHITE);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn entity_fields(
         &mut self,
@@ -841,6 +864,7 @@ impl Scene<'_, '_> {
                 1.,
                 false,
             );
+            self.paint_region_icon(&text_painter, def, bounds, self.options.ui_scale);
             name_height = bounds.height();
             super::identifier_hint(
                 &text_painter,
@@ -881,41 +905,53 @@ impl Scene<'_, '_> {
                     "Center" => (rect.center(), 0.5),
                     _ => (rect.center_bottom() + gap, 0.),
                 };
-                // Most zones have a single enum value. Render it directly
-                // at native DPI, retaining the flow layout for rich fields.
-                if !self.options.fields_table
-                    && let [row] = rows.as_slice()
+                // When the name is hidden, a single value above the area
+                // can serve as its title. Leave secondary fields alone.
+                let mut title_scale = None;
+                if let [row] = rows.as_slice()
                     && row.label.is_empty()
                     && row.error.is_none()
                     && let [Part::Text(value)] = row.parts.as_slice()
                     && !value.is_empty()
-                    && !value.contains('\n')
-                    && value.chars().count() <= 24
                 {
-                    let bounds = super::caption(
-                        &text_painter,
-                        value,
-                        full_brightness(row.color),
-                        row.scale,
-                        anchor,
-                        align,
-                        false,
-                    );
-                    super::identifier_hint(&text_painter, bounds, row.identifier.as_deref());
-                    continue;
+                    if pos == "Above" && def["showName"] != true {
+                        title_scale = Some(row.scale);
+                    }
+                    if !self.options.fields_table
+                        && !value.contains('\n')
+                        && value.chars().count() <= 24
+                    {
+                        let bounds = super::caption(
+                            &text_painter,
+                            value,
+                            full_brightness(row.color),
+                            row.scale,
+                            anchor,
+                            align,
+                            false,
+                        );
+                        if let Some(scale) = title_scale {
+                            self.paint_region_icon(&text_painter, def, bounds, scale);
+                        }
+                        super::identifier_hint(&text_painter, bounds, row.identifier.as_deref());
+                        continue;
+                    }
                 }
                 for row in &mut rows {
                     if row.has_text {
                         row.scale = super::label_scale(self.ctx, row.scale);
                     }
                 }
-                self.paint_rows(
+                let bounds = self.paint_rows(
                     &text_painter,
                     self.measure_rows(rows, text_width(self.ctx, false)),
                     anchor,
                     align,
                     color,
                 );
+                if let Some(scale) = title_scale {
+                    self.paint_region_icon(&text_painter, def, bounds, scale);
+                }
             }
         }
         if let Some(iid) = entity["iid"].as_str()
