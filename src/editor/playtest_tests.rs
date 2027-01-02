@@ -49,8 +49,15 @@ fn godot_first_window_uses_the_local_client_and_respects_saved_geometry() {
             .macos_window
             .is_none()
     );
-    let initial =
-        |args: &str, screen| spec.resolution(root, &command_args::checked(args).unwrap(), screen);
+    let initial = |args: &str, (w, h, scale)| {
+        spec.resolution(
+            root,
+            &command_args::checked(args).unwrap(),
+            [w, h],
+            [w, h],
+            scale,
+        )
+    };
     let normal = "-- --play {file} --world";
     assert_eq!(
         initial("-- --playtest {playtestFile}", (1512, 919, 2)).as_deref(),
@@ -92,7 +99,9 @@ fn godot_first_window_uses_the_local_client_and_respects_saved_geometry() {
             .resolution(
                 root,
                 &command_args::checked(normal).unwrap(),
-                (1512, 919, 2)
+                [1512, 945],
+                [1512, 919],
+                2,
             )
             .is_none()
     );
@@ -104,6 +113,36 @@ fn godot_first_window_uses_the_local_client_and_respects_saved_geometry() {
     )
     .unwrap();
     assert!(initial(normal, (1512, 919, 2)).is_none());
+}
+
+#[test]
+fn godot_adaptive_window_fits_integer_steps_before_backing_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = command_args::checked("-- --play {file}").unwrap();
+    let mut spec: MacWindow = serde_json::from_value(json!({
+        "width":1280, "height":720, "reserveHeight":60, "userDir":"DemoPlaytest",
+        "adaptive":{"unit":[640,360],"maxPercent":75,"compact":[960,540]}
+    }))
+    .unwrap();
+    for (full, usable, scale, expected) in [
+        ([1512, 945], [1512, 919], 2, "2560x1440"),
+        ([1920, 1080], [1920, 1030], 1, "1280x720"),
+        ([2560, 1440], [2560, 1390], 1, "1920x1080"),
+        ([3840, 2160], [3840, 2100], 1, "2560x1440"),
+        ([2560, 1440], [2560, 1139], 1, "1280x720"),
+        ([1280, 800], [1280, 780], 1, "1280x720"),
+        ([1366, 768], [1366, 738], 1, "960x540"),
+        ([1440, 900], [1279, 858], 2, "1920x1080"),
+        ([900, 600], [900, 570], 2, "1800x1020"),
+    ] {
+        assert_eq!(
+            spec.resolution(dir.path(), &args, full, usable, scale)
+                .as_deref(),
+            Some(expected)
+        );
+    }
+    spec.adaptive.as_mut().unwrap().unit[0] = 0;
+    assert!(spec.points([1920, 1080], [1920, 1030]).is_none());
 }
 
 #[test]

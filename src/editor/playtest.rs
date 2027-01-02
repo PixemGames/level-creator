@@ -164,15 +164,56 @@ struct MacWindow {
     height: u32,
     reserve_height: u32,
     user_dir: String,
+    adaptive: Option<AdaptiveWindow>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdaptiveWindow {
+    unit: [u32; 2],
+    max_percent: u32,
+    compact: [u32; 2],
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl MacWindow {
+    fn points(&self, full: [u32; 2], usable: [u32; 2]) -> Option<[u32; 2]> {
+        let width = usable[0];
+        let height = usable[1].checked_sub(self.reserve_height)?;
+        let Some(policy) = &self.adaptive else {
+            return Some([self.width.min(width), self.height.min(height)]);
+        };
+        let [w, h] = policy.unit;
+        let [small_w, small_h] = policy.compact;
+        if !(1..=100).contains(&policy.max_percent)
+            || w == 0
+            || h == 0
+            || !(1..=self.width).contains(&small_w)
+            || !(1..=self.height).contains(&small_h)
+        {
+            return None;
+        }
+        if width < self.width || height < self.height {
+            return Some([small_w.min(width), small_h.min(height)]);
+        }
+        // Compute the preferred multiple from the entire display, then fit the
+        // work area. A dock should not drop a full step if the window still fits.
+        let limit = |edge: u32| edge.checked_mul(policy.max_percent).map(|v| v / 100);
+        let step = (width.min(limit(full[0])?) / w).min(height.min(limit(full[1])?) / h);
+        if w * step < self.width || h * step < self.height {
+            return Some([self.width, self.height]);
+        }
+        Some([w * step, h * step])
+    }
+
     fn resolution(
         &self,
         support: &Path,
         args: &[String],
-        (width, height, scale): (u32, u32, u32),
+        full: [u32; 2],
+        usable: [u32; 2],
+        scale: u32,
     ) -> Option<String> {
         // Never override custom engine flags or Godot's own persisted client pixels.
         if !matches!(args, [sep, flag, file, ..] if sep == "--" && matches!(flag.as_str(), "--play" | "--playtest") && matches!(file.as_str(), "{file}" | "{playtestFile}"))
@@ -190,11 +231,9 @@ impl MacWindow {
         {
             return None;
         }
-        let w = self.width.min(width).checked_mul(scale)?;
-        let h = self
-            .height
-            .min(height.checked_sub(self.reserve_height)?)
-            .checked_mul(scale)?;
+        let [width, height] = self.points(full, usable)?;
+        let w = width.checked_mul(scale)?;
+        let h = height.checked_mul(scale)?;
         (w > 0 && h > 0).then(|| format!("{w}x{h}"))
     }
 
@@ -202,7 +241,9 @@ impl MacWindow {
     fn initial_resolution(&self, args: &[String]) -> Option<String> {
         let support = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
         let screens = objc2_app_kit::NSScreen::screens(objc2::MainThreadMarker::new()?);
-        let area = screens.firstObject()?.visibleFrame().size;
+        let primary = screens.firstObject()?;
+        let full = primary.frame().size;
+        let area = primary.visibleFrame().size;
         // Godot 4.8 uses the maximum backing scale even on a mixed-DPI desktop.
         let scale = (0..screens.count())
             .map(|i| screens.objectAtIndex(i).backingScaleFactor() as u32)
@@ -210,7 +251,9 @@ impl MacWindow {
         self.resolution(
             &support,
             args,
-            (area.width as u32, area.height as u32, scale),
+            [full.width as u32, full.height as u32],
+            [area.width as u32, area.height as u32],
+            scale,
         )
     }
 }
